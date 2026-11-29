@@ -25,7 +25,7 @@
 - `opencode/plugins/`：OpenCode 插件源码，一个插件一个目录；文档与维护约定见 `docs/opencode/plugins/README.md`。
 - `tests/`：bats 与插件测试，约定见 `docs/tests.md`。
 - `docs/git-workflow.md` 记录分支模型、Actions 合并流程与发版规则，处理 git 相关事务时必须遵守该文档的约定。
-- `local/`：本地调研与计划，不入库。
+- `local/`：不入库的本地目录，应注意入库文件不要引用该目录下的内容。
 
 ## 语言约定
 - 默认情况下，文档、注释、提交信息用中文。
