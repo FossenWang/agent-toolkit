@@ -4,6 +4,8 @@
 # 个人本地指令文件
 /AGENTS.local.md
 
+/.vscode
+
 node_modules/
 dist/
 coverage/

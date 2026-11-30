@@ -1,5 +1,12 @@
 # agent-toolkit
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-on-dark.svg">
+    <img src="assets/logo-on-light.svg" alt="agent-toolkit" width="340">
+  </picture>
+</p>
+
 [![CI](https://github.com/FossenWang/agent-toolkit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FossenWang/agent-toolkit/actions/workflows/ci.yml)
 
 个人在用的 agent 工具合集：skill 与 OpenCode 插件。只收通用、可复用的部分，不绑定特定机器、内网或模型账号。
