@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { Plugin } from "@opencode/plugin"
 
 // warm-sessions 代码骨架：统一事件流 + 每会话 reducer。
@@ -49,6 +50,8 @@ type State = {
   pingAnchor?: number
   /** 最近一次真实请求；从 context / 事件重建，不持久化。 */
   realAnchor?: number
+  /** 已开始、尚未成功结束的真实请求 dispatch 时间；不持久化。 */
+  pendingAt?: number
   /** 运行时停止原因；不持久化。 */
   stopReason?: StopReason
   /** 丢弃重排后的旧 ping 结果；不持久化。 */
@@ -59,7 +62,7 @@ type State = {
 
 // ------------------------------------------------------------------ 输入事件
 
-type Event =
+type EventPayload =
   | { type: "intent.enable"; at: number }
   | { type: "intent.disable"; at: number; reason: "off" | "archived" }
   | {
@@ -81,6 +84,12 @@ type Event =
   | { type: "ping.failed"; at: number; generation: number; error?: string }
   | { type: "session.archived"; at: number }
   | { type: "session.deleted"; at: number }
+
+/**
+ * 输入事件。id 用来去重：外部事件用 OpenCode 的 eventID；
+ * hook/timer 事件必须用稳定 key，不能每次随机生成，否则 reload 重叠会重复处理。
+ */
+type Event = EventPayload & { id: string }
 
 // ------------------------------------------------------------------ 效果
 
@@ -144,12 +153,15 @@ const reduce = (config: Config, state: State, event: Event): Result => {
       void event
       return { state, effects: [] }
     case "request.started":
-      // TODO：realAnchor=at；刷新 12h 窗口；cancelTimer + schedule(at+间隔)。
+      // TODO：pendingAt=at；cancelTimer；不刷新锚点/窗口。
       void event
       return { state, effects: [] }
     case "request.succeeded":
+      // TODO：有 tokens 才 realAnchor=pendingAt、刷新窗口、schedule；清 pendingAt。
+      void event
+      return { state, effects: [] }
     case "request.failed":
-      // TODO：可选适配器；精确 usage / 失败处理待定。
+      // TODO：丢弃 pendingAt；不刷新锚点/窗口；失败/中断不作为缓存证据。
       void event
       return { state, effects: [] }
     case "compaction.started":
@@ -187,19 +199,23 @@ type SessionRuntime = {
   state: State
   queue: Event[]
   draining: boolean
+  /** 最近处理过的 eventID；reload 重叠时去重。TODO：限制大小。 */
+  seen: Set<string>
   timer?: ReturnType<typeof setTimeout>
 }
 
 type Warm = {
   readonly ctx: Ctx
   readonly config: Config
+  /** 本次插件实例标识；旧实例的 timer/事件不得生效。 */
+  readonly instance: string
   readonly sessions: Map<SessionID, SessionRuntime>
 }
 
 const runtimeOf = (warm: Warm, sessionID: SessionID): SessionRuntime => {
   const existing = warm.sessions.get(sessionID)
   if (existing) return existing
-  const created: SessionRuntime = { state: freshState(), queue: [], draining: false }
+  const created: SessionRuntime = { state: freshState(), queue: [], draining: false, seen: new Set() }
   warm.sessions.set(sessionID, created)
   return created
 }
@@ -209,7 +225,8 @@ const runEffect = async (warm: Warm, sessionID: SessionID, effect: Effect): Prom
 
   switch (effect.type) {
     case "schedule":
-      // TODO：清旧 timer，按 effect.at 排一次 timer.fired。
+      // TODO：清旧 timer，按 effect.at 排一次 timer.fired；
+      // 回调里校验 warm.instance 仍是当前实例，并生成稳定 eventID。
       void runtime
       void effect
       return
@@ -225,7 +242,8 @@ const runEffect = async (warm: Warm, sessionID: SessionID, effect: Effect): Prom
       // TODO：ctx.storage.remove(keyOf(sessionID))。
       return
     case "ping":
-      // TODO：ctx.session.generate；结果投递 ping.succeeded/failed，带 generation。
+      // TODO：ctx.session.generate；结果投递 ping.succeeded/failed，带 generation
+      // 和稳定 eventID（例如 instance + sessionID + generation + result）。
       void effect
       return
     case "setTitle":
@@ -242,6 +260,8 @@ const runEffect = async (warm: Warm, sessionID: SessionID, effect: Effect): Prom
 /** 事件入口：同一会话 FIFO，串行归约；效果异步执行。 */
 const dispatch = (warm: Warm, sessionID: SessionID, event: Event): void => {
   const runtime = runtimeOf(warm, sessionID)
+  if (runtime.seen.has(event.id)) return
+  runtime.seen.add(event.id)
   runtime.queue.push(event)
   if (runtime.draining) return
 
@@ -277,8 +297,15 @@ export default Plugin.define({
     const warm: Warm = {
       ctx,
       config: readConfig(ctx.options),
+      instance: randomUUID(),
       sessions: new Map(),
     }
+
+    let localEventSeq = 0
+    const localEvent = (payload: EventPayload, id?: string): Event => ({
+      ...payload,
+      id: id ?? `${warm.instance}:${++localEventSeq}`,
+    })
 
     await restore(warm)
 
@@ -291,33 +318,37 @@ export default Plugin.define({
           const at = Date.now()
 
           if (argument === "off") {
-            dispatch(warm, input.sessionID, { type: "intent.disable", at, reason: "off" })
+            dispatch(warm, input.sessionID, localEvent({ type: "intent.disable", at, reason: "off" }))
             return
           }
           if (argument !== "") {
             // TODO：无效参数需要用户可见的错误；先不处理。
             return
           }
-          dispatch(warm, input.sessionID, { type: "intent.enable", at })
+          dispatch(warm, input.sessionID, localEvent({ type: "intent.enable", at }))
         },
       })
     })
 
     await ctx.session.hook("context", async (event) => {
-      dispatch(warm, event.sessionID, { type: "request.started", at: Date.now() })
+      // TODO：hook 没有 eventID；reload 去重需要稳定 key，例如 sessionID + 最后一条消息 id。
+      dispatch(warm, event.sessionID, localEvent({ type: "request.started", at: Date.now() }))
     })
 
     await ctx.session.hook("compaction", async (event) => {
-      dispatch(warm, event.sessionID, { type: "compaction.started", at: Date.now() })
+      // TODO：同上，compaction hook 也需要稳定去重 key。
+      dispatch(warm, event.sessionID, localEvent({ type: "compaction.started", at: Date.now() }))
     })
 
     await ctx.session.hook("generate", async () => {
       // 自己的 ping 也会触发 generate hook；这里不处理。
     })
 
-    // TODO(设计 §5)：可选事件适配器
-    // session.archived -> dispatch({ type: "session.archived" })
-    // session.deleted  -> dispatch({ type: "session.deleted" })
+    // TODO(设计 §5)：事件适配器
+    // session.archived -> dispatch(localEvent({ type: "session.archived", at }, event.id))
+    // session.deleted  -> dispatch(localEvent({ type: "session.deleted", at }, event.id))
+    // step.ended/failed -> request.succeeded/failed（带 usage；中断 tokens=null）
+    // 外部事件的 event.id 用作去重键。
 
     return () => {
       for (const runtime of warm.sessions.values()) {
