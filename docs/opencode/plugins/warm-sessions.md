@@ -1,6 +1,6 @@
 # warm-sessions — 按会话保温 prompt cache
 
-> 状态：MVP 设计已确认，尚未实现。`opencode/plugins/warm-sessions/index.ts` 目前仍是骨架。
+> 状态：MVP 设计已确认，事件模型已补齐，尚未实现。`opencode/plugins/warm-sessions/index.ts` 目前仍是骨架。
 
 ## 目标
 
@@ -66,50 +66,143 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 | Stopped | 已开启，但缓存无法证明存活 | 无 | 💤 |
 | Off | 未开启，或已关闭/归档 | 无 | 无标记 |
 
+## 架构：统一事件流 + 事件归约
+
+所有触发方式——命令、归档、hook、OpenCode 事件、timer、ping 结果、启动扫描——先**归一化**成同一种内部输入事件，再进入每会话的 **reducer**。不同来源只是不同的适配器；核心不关心事件来自哪里。
+
+### 术语
+
+| 词 | 含义 |
+| --- | --- |
+| 输入事件 | reducer 的输入，包含 `intent` / `fact` / `result` 三类 |
+| 外部事件 | `ctx.event.subscribe` 收到的 OpenCode 事件，只是来源之一 |
+| 统一事件流 | 所有来源归一化后进入同一套内部事件模型；不是传输总线 |
+| 事件归一化 | 适配器把命令、hook、外部事件、异步结果翻译成输入事件 |
+| 事件归约 | 每会话 reducer 把事件折叠成“新状态 + 效果” |
+| 会话聚合 | 每个会话一个状态边界，独立归约 |
+| 效果 | reducer 返回的待执行动作，由 runtime 执行 |
+| 事件溯源 | 持久化事件日志并 replay；本设计**不做** |
+
+“事件”在这里指**输入事件**，不是外部 OpenCode 事件，也不是事件溯源里的持久化事件。
+
+### 输入事件
+
+```text
+intent  用户或系统表达的意图，例如 enable / disable
+fact    已经发生的事实，例如 request.started / timer.fired
+result  异步操作的结果，例如 ping.succeeded / ping.failed
+```
+
+### 事件目录
+
+| 事件 | 类型 | 来源 | 说明 |
+| --- | --- | --- | --- |
+| `intent.enable` | intent | `/keep-warm` | 开启当前会话 |
+| `intent.disable` | intent | `/keep-warm off` / 归档 | `reason: off | archived` |
+| `state.restored` | fact | 启动 scan + `session.context` | 带持久化快照、真实锚点、compaction 下界、当前时刻 |
+| `request.started` | fact | `context` hook | 真实模型请求开始，带 `at` |
+| `request.succeeded` | result | 可选：`session.step.ended` | 真实请求成功，带 usage |
+| `request.failed` | result | 可选：`session.step.failed` | 真实请求失败/中断，带 usage（如有） |
+| `compaction.started` | fact | `compaction` hook | 开始压缩，带 `at` |
+| `compaction.ended` | fact | 可选：`session.compaction.ended` | 压缩结束，带 `at` |
+| `timer.fired` | fact | timer 适配器 | 到期；busy 时适配器等空闲后再投递，带实际 `now` |
+| `ping.succeeded` | result | ping 效果 | 带 `at`、usage、generation |
+| `ping.failed` | result | ping 效果 | 带 `at`、error、generation |
+| `session.archived` | fact | 可选：`session.archived` | 归一化为 `intent.disable(archived)` |
+| `session.deleted` | fact | 可选：`session.deleted` | 结束生命周期并清理 |
+
+`session.archived` 和 `intent.disable` 走同一条 reducer 分支：归档就是关闭。
+
+`request.succeeded/failed`、`compaction.ended`、`session.archived/deleted` 是可选适配器。先接 hook 还是先接事件不影响 reducer；核心事件集不变。
+
+### Reducer
+
+```text
+reduce(state, event) -> { state, effects }
+```
+
+- **纯函数**：同样的 state + event 永远得到同样的结果。
+- 不读当前时间、不读数据库、不发请求；时间和 usage 都放在事件里。
+- 只决定“状态怎么变、下一步要做什么”，不执行效果。
+- `intent.disable` 和 `session.archived` 可以走同一个分支：归档就是关闭。
+
+示例：
+
+```text
+state:  { enabled: true, pingAnchor: 8:08, realAnchor: 8:08 }
+event:  timer.fired { now: 8:33 }
+result: { state: 不变 }
+        effects: [ ping(generation=1) ]
+
+event:  ping.succeeded { at: 8:33, usage: { total: 12000, read: 11900 } }
+result: { state: { pingAnchor: 8:33 } }
+        effects: [ persist({ enabled: true, anchor: 8:33 }), schedule(8:58) ]
+```
+
+### 效果
+
+| 效果 | 执行者 | 说明 |
+| --- | --- | --- |
+| `schedule(at)` | timer 适配器 | 排下一次 `timer.fired` |
+| `cancelTimer` | timer 适配器 | 取消当前 timer |
+| `persist(snapshot)` | storage 适配器 | 只写 `{ enabled, anchor }` |
+| `removeStored` | storage 适配器 | 会话删除时清理 |
+| `ping(generation)` | session 适配器 | 调 `session.generate`，结果作为 `ping.succeeded/failed` 投回 |
+| `setTitle(mark)` | session 适配器 | ☀️ / 💤 / 无标记 |
+| `log(event)` | 日志适配器 | 记录 enable/disable/schedule/stop/ping |
+
+### 每会话串行
+
+- 每个会话一个 FIFO 事件队列；同一会话的事件按顺序归约，避免并发改状态。
+- 不同会话互不影响。
+- 效果可以异步执行；ping 结果作为新事件回到队列。ping 事件带 `generation`，重排后到达的旧结果直接丢弃。
+- 这不是事件溯源：不持久化事件日志，不支持 replay；持久化的是当前快照。
+
 ## 运行期
 
-每个 enabled 会话一个**一次性 timer + tick**，不使用长循环，也不使用全局调度器。
+`timer + tick` 仍然存在，但它只是 timer 适配器；整体按事件流处理。
 
 ### 开启 / 重启恢复
 
-1. 读取持久化记录；`enabled:false` 的 tombstone 跳过。
-2. 从 `session.context` 找最近一条有缓存证据的 step：成功结束，或失败/中断但上报了 tokens。
-3. 早于最新 completed compaction 的 ping 锚点作废。
-4. 计算有效锚点；如果锚点已过期、窗口已过、或没有锚点，落 Stopped。
-5. 否则排下一次 tick 在 `有效锚点 + 间隔`。
+1. 启动 scan 读取持久化快照。
+2. 读 `session.context` 得到真实锚点和最新 completed compaction。
+3. 投递 `state.restored`；reducer 计算有效锚点。
+4. 能排期就返回 `schedule(锚点 + 间隔)`，否则进入 Stopped。
+5. `/keep-warm` 投递 `intent.enable`，走同一套判断。
 
 开启命令只做判断，不伪造锚点、不立即 ping。
 
-### tick
+### timer
 
-tick 到期时按顺序判断：
+timer 到期时：
 
-1. 12 小时窗口是否结束。
-2. 会话是否 busy。busy 时按官方行为：等请求结束，再判断缓存是否还活着；不并发发 ping。
-3. 缓存是否已过期；过期就 Stopped，不 ping。
-4. 发 ping。
+1. 如果会话 busy，timer 适配器按官方行为等待请求结束。
+2. 等空闲后投递 `timer.fired { now }`，带实际时刻。
+3. reducer 检查 12h 窗口和缓存存活：
+   - 窗口结束 → Stopped(`idle`)
+   - 缓存已过期 → Stopped(`expired`)
+   - 否则返回 `ping(generation)` 效果。
 
 ### ping 结果
 
-- 成功：更新缓存锚点，排下一次 tick。
-- 失败：按官方，只记日志、不更新锚点、等下一个间隔再试；12 小时窗口继续倒计时。
+- 成功：reducer 更新 ping 锚点，返回 `persist` + `schedule`。
+- 失败：按官方，只记日志、不更新锚点、排下一个间隔再试；12h 窗口继续倒计时。
 - `total == 0`：没有拿到用量，无法证明缓存还活着，停。
 - `total > 0 && read == 0`：确定 miss，停。
 - `write > read`：官方 miss 判据，停。
 - 部分下降的比例阈值：待专门调研后再定。
-
-停止后不会立刻 ping；等下一条真实请求重新建立锚点。
+- 停止后不会立刻 ping；等下一条真实请求重新建立锚点。
 
 ### 真实请求
 
-真实请求刷新缓存锚点和 12 小时窗口，并重排 timer。具体通过哪个 hook、何时观察，属于实现细节。
+`request.started` 刷新真实请求锚点和 12 小时窗口，并重排 timer。具体由 hook 适配器还是事件适配器提供，是适配器接入顺序的问题，不影响 reducer。
 
 ### compaction
 
 compaction 结束后前缀已经换了，旧缓存不再代表当前上下文：
 
-- 落 Stopped(`compacted`)；
-- 取消 timer；
+- 投递 `compaction.started`；
+- reducer 落 Stopped(`compacted`)，返回 `cancelTimer` + `setTitle(💤)`；
 - 不主动 ping；
 - 等下一条真实请求。
 
@@ -149,10 +242,21 @@ session:<sessionID> -> { enabled: boolean, anchor?: number }
 - `enabled` 是显式字段，不靠 key 是否存在来推断。
 - `/keep-warm off` 保留 tombstone：`enabled:false`，`anchor` 保留。再次开启时可以复用最后一次 ping 锚点；如果缓存已冷，仍然落 Stopped。
 - 真实请求锚点不持久化，从 `session.context` 重建。
-- 不持久化 stop reason、窗口锚点、统计字段。
+- 不持久化 stop reason、窗口锚点、统计字段、事件日志。
 - 启动时 `scan` 前缀 `session:`，只恢复当前实例能观察到的会话；跳过 disabled 记录。
 - 持久化的 ping 锚点如果早于最新 completed compaction，作废。
 - 会话删除时删除 key；归档按 Off 处理。
+
+### 会话聚合状态
+
+| 字段 | 含义 | 持久化 |
+| --- | --- | --- |
+| `enabled` | 用户意图 | 是 |
+| `pingAnchor` | 最后一次成功 ping | 是 |
+| `realAnchor` | 最近真实请求锚点 | 否，从 context 重建 / 事件更新 |
+| `stopReason` | 运行时停止原因 | 否，仅用于日志和标题 |
+| `generation` | 丢弃旧 ping 结果 | 否 |
+| `lastUsage` | 部分 miss 判定基线 | 否，待调研后定 |
 
 ## 配置
 
@@ -169,18 +273,22 @@ MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 ## 明确不做
 
 - TTL 自动间隔、provider/model 级 warming 配置。
-- 长循环、全局调度器、事件对账状态机。
-- 完整历史 hydrate、epoch/generation 之外的状态机。
+- 事件日志、事件回放、事件溯源；事件只作为 reducer 输入，不落盘、不 replay。
+- 跨事件对账状态机、第二份真相；会话历史仍是事实来源。
+- 长循环、全局调度器。
 - 自定义日志文件、统计字段存储。
 - synthetic 消息提示（会改变上下文前缀）。
 - 持久化 stop reason。
 
-旧实现的 1700 行不是这次设计的基础；这次只保留“缓存锚点 + 一次性 timer + 按会话开关”。
+旧实现的 1700 行不是这次设计的基础；这次只保留“缓存锚点 + 统一事件流 + 每会话 reducer”。
 
 ## 待研究
 
 - **部分 miss 的比例判据**：需要先用真实 ping usage 调研缓存块粒度、部分失效的表现和成本，再决定阈值；在结论出来前只按确定性失效停止。
-- busy 时如何等待（具体 API / 轮询方式）、启动时 location 过滤、tick 的 generation、timer 清理、context 解析、存储版本字段：实现时定。
+- **适配器接入顺序**：先接 hook 还是先接 step/archived/deleted 事件；核心 reducer 不变。
+- **是否引入 `request.succeeded/failed`**：用于精确 usage 和失败回退；不引入则真实请求从 `request.started` 乐观刷新。
+- **删除/归档清理**：懒清理 vs 事件即时清理。
+- busy 时如何等待、tick 的 generation、context 解析、存储版本字段：实现时定。
 
 ## 验收标准
 
@@ -191,3 +299,5 @@ MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 - `/keep-warm off` 保留 tombstone；归档等于 Off；删除会清理。
 - ping 永远不与真实请求并发。
 - 只处理顶层会话。
+- 相同事件序列经过 reducer 得到相同状态和效果；reducer 不读 I/O、不读当前时间。
+- 命令关闭和归档走同一条 disable 分支；旧 ping 结果带 generation，重排后不会污染新状态。
