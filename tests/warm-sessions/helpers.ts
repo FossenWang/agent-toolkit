@@ -1,0 +1,213 @@
+import plugin from "../../opencode/plugins/warm-sessions/index.ts"
+
+export type Ctx = Parameters<typeof plugin.setup>[0]
+
+export type Usage = {
+  input: number
+  output: number
+  reasoning: number
+  cache: { read: number; write: number }
+}
+
+export type FakeOptions = {
+  messages?: any[]
+  usage?: Usage
+  title?: string
+  interval?: string
+  duration?: string
+  getThrows?: boolean
+  parentID?: string
+  archived?: number
+  busy?: number
+  idle?: number
+  initial?: Record<string, unknown>
+  waitMs?: number
+  getDelayMs?: number
+}
+
+export type QueuedEvent = {
+  id: string
+  type: string
+  data: Record<string, any>
+}
+
+const memoryStorage = (initial: Record<string, unknown> = {}) => {
+  const map = new Map<string, unknown>(Object.entries(initial))
+  return {
+    get: async (key: string) => map.get(key),
+    set: async (key: string, value: unknown) => {
+      map.set(key, value)
+    },
+    remove: async (key: string) => {
+      map.delete(key)
+    },
+    scan: async ({
+      prefix,
+      limit = 100,
+      after,
+    }: {
+      prefix: string
+      limit?: number
+      after?: string
+    }) => {
+      const rows = [...map.entries()]
+        .filter(([key]) => key.startsWith(prefix) && (after === undefined || key > after))
+        .sort(([a], [b]) => a.localeCompare(b))
+        .slice(0, limit)
+        .map(([key, value]) => ({ key, value }))
+      return { entries: rows, ...(rows.length === limit && rows.length > 0 ? { next: rows[rows.length - 1]!.key } : {}) }
+    },
+  }
+}
+
+const queue = () => {
+  let items: QueuedEvent[] = []
+  let waiters: (() => void)[] = []
+  let closed = false
+
+  const wake = () => waiters.splice(0).forEach((resolve) => resolve())
+
+  return {
+    push(event: QueuedEvent) {
+      items.push(event)
+      wake()
+    },
+    close() {
+      closed = true
+      wake()
+    },
+    async *iterate(signal?: AbortSignal) {
+      while (!closed && !signal?.aborted) {
+        if (items.length === 0) {
+          await new Promise<void>((resolve) => waiters.push(resolve))
+          continue
+        }
+        yield items.shift()!
+      }
+    },
+  }
+}
+
+export const createFake = async (options: FakeOptions = {}) => {
+  const storage = memoryStorage(options.initial)
+  const events = queue()
+  const hooks = new Map<string, (event: any) => Promise<void> | void>()
+  const commands = new Map<string, (input: any) => Promise<void>>()
+  const updates: { sessionID: string; title?: string }[] = []
+  let generated = 0
+  let waited = 0
+  let title = options.title
+
+  const info = {
+    id: "ses_test",
+    parentID: options.parentID,
+    time: {
+      created: 0,
+      updated: 0,
+      ...(options.busy === undefined ? {} : { busy: options.busy }),
+      ...(options.idle === undefined ? {} : { idle: options.idle }),
+      ...(options.archived === undefined ? {} : { archived: options.archived }),
+    },
+    location: { directory: "/project" },
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  }
+
+  const session = {
+    hook: async (name: string, callback: (event: any) => Promise<void> | void) => {
+      hooks.set(name, callback)
+      return { dispose: async () => undefined }
+    },
+    get: async () => {
+      if (options.getDelayMs) await Bun.sleep(options.getDelayMs)
+      if (options.getThrows) throw new Error("Session not found")
+      return { ...info, title }
+    },
+    context: async () => options.messages ?? [],
+    generate: async () => {
+      generated += 1
+      return {
+        text: "OK",
+        tokens: options.usage ?? { input: 100, output: 1, reasoning: 0, cache: { read: 1000, write: 0 } },
+        cost: 0,
+      }
+    },
+    update: async (input: { sessionID: string; title?: string }) => {
+      updates.push(input)
+      if (input.title !== undefined) title = input.title
+    },
+    wait: async () => {
+      waited += 1
+      if (options.waitMs) await Bun.sleep(options.waitMs)
+    },
+  }
+
+  const fake = {
+    options: {
+      ...(options.interval === undefined ? {} : { interval: options.interval }),
+      ...(options.duration === undefined ? {} : { duration: options.duration }),
+    },
+    location: { directory: "/project" },
+    storage,
+    command: {
+      transform: async (callback: (editor: { add: (definition: any) => void }) => void) => {
+        callback({
+          add: (definition: { name: string; execute: (input: any) => Promise<void> }) => {
+            commands.set(definition.name, definition.execute)
+          },
+        })
+        return { dispose: async () => undefined }
+      },
+    },
+    session,
+    event: {
+      subscribe: ({ signal }: { signal?: AbortSignal }) => events.iterate(signal),
+    },
+  }
+
+  const cleanup = await plugin.setup(fake as unknown as Ctx)
+
+  const run = async (event: { type: string; data: Record<string, any>; id: string }) => {
+    events.push(event)
+    await Bun.sleep(5)
+  }
+
+  const command = async (text = "") => {
+    const execute = commands.get("keep-warm")
+    if (!execute) throw new Error("keep-warm command not registered")
+    await execute({ sessionID: "ses_test", prompt: { text }, delivery: "steer" })
+  }
+
+  const hook = async (name: string, event: any = { sessionID: "ses_test", messages: [] }) => {
+    const callback = hooks.get(name)
+    if (!callback) throw new Error(`${name} hook not registered`)
+    await callback(event)
+  }
+
+  return {
+    storage,
+    updates,
+    events,
+    command,
+    hook,
+    run,
+    cleanup: () => {
+      events.close()
+      cleanup?.()
+    },
+    get generated() {
+      return generated
+    },
+    get waited() {
+      return waited
+    },
+  }
+}
+
+export const waitFor = async (check: () => boolean | Promise<boolean>, timeout = 2000) => {
+  const start = Date.now()
+  while (Date.now() - start < timeout) {
+    if (await check()) return
+    await Bun.sleep(5)
+  }
+  throw new Error("waitFor timeout")
+}
