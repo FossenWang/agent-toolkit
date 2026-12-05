@@ -16,8 +16,19 @@ const assistant = (created: number, tokens: typeof usage | null = usage) => ({
   model: { id: "model", providerID: "provider" },
 })
 
+type Anchor = { at: number; input: number; read: number; write: number }
+
+const anchorOf = (at: number, tokens = usage): Anchor => ({
+  at,
+  input: tokens.input,
+  read: tokens.cache.read,
+  write: tokens.cache.write,
+})
+
 const stored = async (fake: Awaited<ReturnType<typeof createFake>>) => {
-  return (await fake.storage.get(key)) as { enabled?: boolean; anchor?: number } | undefined
+  return (await fake.storage.get(key)) as
+    | { enabled?: boolean; anchor?: Anchor }
+    | undefined
 }
 
 const withFake = async (options: FakeOptions, body: (fake: Awaited<ReturnType<typeof createFake>>) => Promise<void>) => {
@@ -44,7 +55,7 @@ describe("warm-sessions", () => {
     await withFake({ messages: [assistant(created)], interval: "30ms", duration: "1h" }, async (fake) => {
       await fake.command()
       await waitFor(() => fake.generated >= 1)
-      await waitFor(async () => typeof (await stored(fake))?.anchor === "number")
+      await waitFor(async () => typeof (await stored(fake))?.anchor?.at === "number")
       await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
     })
   })
@@ -173,7 +184,7 @@ describe("warm-sessions", () => {
     await withFake(
       {
         messages: [assistant(created)],
-        initial: { [key]: { enabled: true, anchor: created } },
+        initial: { [key]: { enabled: true, anchor: anchorOf(created) } },
         interval: "30ms",
         duration: "1h",
       },
@@ -188,13 +199,35 @@ describe("warm-sessions", () => {
     await withFake(
       {
         messages: [assistant(created)],
-        initial: { [key]: { enabled: false, anchor: created } },
+        initial: { [key]: { enabled: false, anchor: anchorOf(created) } },
         interval: "20ms",
         duration: "1h",
       },
       async (fake) => {
         await Bun.sleep(100)
         expect(fake.generated).toBe(0)
+      },
+    )
+  })
+
+  test("重启恢复后使用持久化的 ping 锚点作为部分 miss 基线", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [assistant(created)],
+        initial: {
+          [key]: {
+            enabled: true,
+            anchor: { at: created + 10, input: 100, read: 1000, write: 0 },
+          },
+        },
+        interval: "40ms",
+        duration: "1h",
+        usage: { input: 100, output: 1, reasoning: 0, cache: { read: 700, write: 0 } },
+      },
+      async (fake) => {
+        await waitFor(() => fake.generated >= 1)
+        await waitFor(() => fake.updates.some((update) => update.title === "💤"))
       },
     )
   })

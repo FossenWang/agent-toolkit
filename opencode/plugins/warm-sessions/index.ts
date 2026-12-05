@@ -33,34 +33,50 @@ type WarmConfig = {
   minHitRate: number
 }
 
+type CacheAnchor = {
+  at: number
+  input: number
+  read: number
+  write: number
+}
+
 type StoredState = {
   enabled: boolean
-  anchor?: number
+  /** 最后一次成功 ping 的缓存锚点。 */
+  anchor?: CacheAnchor
 }
 
 type StopReason = "no_request" | "expired" | "idle" | "compacted" | "cache_miss"
 
+type PingMissLog = {
+  read: number
+  expected: number
+  coverage: number
+  minHitRate: number
+}
+
+type PingResult =
+  | { kind: "no_baseline" }
+  | { kind: "miss"; log: PingMissLog }
+  | { kind: "warm" }
+
 type SessionState = {
   enabled: boolean
-  /** 最后一次成功 ping；持久化。 */
-  pingAnchor?: number
-  /** 最近一次成功真实请求的 dispatch 时间；从 context / 事件重建，不持久化。 */
-  realAnchor?: number
+  /** 最后一次成功 ping 的缓存锚点；持久化。 */
+  pingAnchor?: CacheAnchor
+  /** 最近一次真实请求的缓存锚点；从 context / 事件重建，不持久化。 */
+  requestAnchor?: CacheAnchor
   /** 已开始、尚未成功结束的真实请求；不持久化。 */
   pendingAt?: number
   stopReason?: StopReason
   /** 丢弃重排后的旧 ping 结果。 */
   generation: number
-  /** 上一次真实请求或 ping 的 usage；部分 miss 的基线。 */
-  lastUsage?: TokenUsageInfo
-  /** 是否见过非零 cache usage；避免把不上报 cache 的 provider 误判为 miss。 */
-  sawCache: boolean
 }
 
 type EventPayload =
-  | { type: "intent.enable"; at: number; stored?: StoredState; realAnchor?: number }
+  | { type: "intent.enable"; at: number; stored?: StoredState; requestAnchor?: CacheAnchor }
   | { type: "intent.disable"; at: number; reason: "off" | "archived" }
-  | { type: "state.restored"; at: number; stored?: StoredState; realAnchor?: number }
+  | { type: "state.restored"; at: number; stored?: StoredState; requestAnchor?: CacheAnchor }
   | { type: "request.started"; at: number }
   | { type: "request.succeeded"; at: number; usage?: TokenUsageInfo }
   | { type: "request.failed"; at: number; usage?: TokenUsageInfo }
@@ -101,54 +117,79 @@ type WarmPlugin = {
 
 const keyOf = (sessionID: string) => `${SESSION_PREFIX}${sessionID}`
 
+const isCacheAnchor = (value: unknown): value is CacheAnchor => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  return (
+    typeof record.at === "number" &&
+    Number.isFinite(record.at) &&
+    typeof record.input === "number" &&
+    Number.isFinite(record.input) &&
+    typeof record.read === "number" &&
+    Number.isFinite(record.read) &&
+    typeof record.write === "number" &&
+    Number.isFinite(record.write)
+  )
+}
+
 const isStoredState = (value: unknown): value is StoredState => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false
   const record = value as Record<string, unknown>
   return (
     typeof record.enabled === "boolean" &&
-    (record.anchor === undefined || (typeof record.anchor === "number" && Number.isFinite(record.anchor)))
+    (record.anchor === undefined || isCacheAnchor(record.anchor))
   )
 }
 
-const staleStoredAnchor = (stored: StoredState, compactionAt: number | undefined): StoredState =>
-  compactionAt === undefined || stored.anchor === undefined || stored.anchor >= compactionAt
-    ? stored
-    : { enabled: stored.enabled }
+/** 没有请求锚点时，持久化的 ping 锚点可能属于旧前缀，必须丢弃。 */
+const cleanStored = (
+  stored: StoredState | undefined,
+  requestAnchor: CacheAnchor | undefined,
+): StoredState | undefined => {
+  if (stored === undefined) return undefined
+  return {
+    enabled: stored.enabled,
+    ...(requestAnchor === undefined || stored.anchor === undefined ? {} : { anchor: stored.anchor }),
+  }
+}
 
 const snapshotOf = (state: SessionState): StoredState => ({
   enabled: state.enabled,
   ...(state.pingAnchor === undefined ? {} : { anchor: state.pingAnchor }),
 })
 
-const effectiveAnchor = (state: SessionState): number | undefined => {
-  const anchors = [state.realAnchor, state.pingAnchor].filter((value): value is number => value !== undefined)
-  return anchors.length === 0 ? undefined : Math.max(...anchors)
+const effectiveCacheAnchor = (state: SessionState): CacheAnchor | undefined => {
+  const anchors = [state.requestAnchor, state.pingAnchor].filter(
+    (anchor): anchor is CacheAnchor => anchor !== undefined,
+  )
+  return anchors.length === 0 ? undefined : anchors.reduce((a, b) => (a.at >= b.at ? a : b))
 }
 
 const cacheAlive = (state: SessionState, now: number, config: WarmConfig, grace = 0): boolean => {
-  const anchor = effectiveAnchor(state)
-  return anchor !== undefined && now < anchor + config.intervalMs + grace
+  const anchor = effectiveCacheAnchor(state)
+  return anchor !== undefined && now < anchor.at + config.intervalMs + grace
 }
 
 const isBusy = (info: SessionInfo): boolean =>
   info.time.busy !== undefined && (info.time.idle === undefined || info.time.busy > info.time.idle)
 
-const totalOf = (usage: TokenUsageInfo): number => usage.input + usage.cache.read + usage.cache.write
-
-const reportsCache = (usage: TokenUsageInfo): boolean => usage.cache.read > 0 || usage.cache.write > 0
-
-/** 部分 miss：当前 read 相对上一次 total 的比例低于阈值。 */
-const partialMiss = (
+const evaluatePing = (
+  anchor: CacheAnchor | undefined,
   usage: TokenUsageInfo,
-  lastUsage: TokenUsageInfo | undefined,
-  sawCache: boolean,
   minHitRate: number,
-): { rate: number; expected: number } | undefined => {
-  if (!sawCache || lastUsage === undefined || !reportsCache(usage)) return undefined
-  const expected = totalOf(lastUsage)
-  if (expected <= 0) return undefined
-  const rate = usage.cache.read / expected
-  return rate < minHitRate ? { rate, expected } : undefined
+): PingResult => {
+  const expected = anchor === undefined ? 0 : anchor.input + anchor.read + anchor.write
+  if (expected <= 0) return { kind: "no_baseline" }
+
+  const coverage = usage.cache.read / expected
+  if (coverage < minHitRate) {
+    return {
+      kind: "miss",
+      log: { read: usage.cache.read, expected, coverage, minHitRate },
+    }
+  }
+
+  return { kind: "warm" }
 }
 
 const log = (event: string, fields?: Record<string, unknown>) => {
@@ -175,7 +216,7 @@ const sessionOf = (warm: WarmPlugin, sessionID: string): WarmSession => {
 
   const created: WarmSession = {
     id: sessionID,
-    state: { enabled: false, generation: 0, sawCache: false },
+    state: { enabled: false, generation: 0 },
     events: [],
     processing: false,
     seen: new Set(),
@@ -309,16 +350,16 @@ function stop(warm: WarmPlugin, session: WarmSession, reason: StopReason, at: nu
 function evaluate(warm: WarmPlugin, session: WarmSession, now: number): void {
   const { state } = session
   if (!state.enabled) return
-  if (state.realAnchor === undefined) return stop(warm, session, "no_request", now)
-  if (now >= state.realAnchor + warm.config.durationMs) return stop(warm, session, "idle", now)
+  if (state.requestAnchor === undefined) return stop(warm, session, "no_request", now)
+  if (now >= state.requestAnchor.at + warm.config.durationMs) return stop(warm, session, "idle", now)
 
-  const anchor = effectiveAnchor(state)
-  if (anchor === undefined || now >= anchor + warm.config.intervalMs) {
+  const anchor = effectiveCacheAnchor(state)
+  if (anchor === undefined || now >= anchor.at + warm.config.intervalMs) {
     return stop(warm, session, "expired", now)
   }
 
   state.stopReason = undefined
-  const at = anchor + warm.config.intervalMs
+  const at = anchor.at + warm.config.intervalMs
   schedule(warm, session, at)
   setTitle(warm, session, WARM_MARK)
   log("schedule", { at })
@@ -347,7 +388,7 @@ function onIntentEnable(
   const { state } = session
   state.enabled = true
   state.pingAnchor = event.stored?.anchor
-  state.realAnchor = event.realAnchor
+  state.requestAnchor = event.requestAnchor
   state.pendingAt = undefined
   state.stopReason = undefined
   state.generation += 1
@@ -372,7 +413,7 @@ function onStateRestored(
   const { state } = session
   state.enabled = event.stored?.enabled ?? false
   state.pingAnchor = event.stored?.anchor
-  state.realAnchor = event.realAnchor
+  state.requestAnchor = event.requestAnchor
   state.pendingAt = undefined
   state.stopReason = undefined
   state.generation += 1
@@ -409,11 +450,14 @@ function onRequestSucceeded(
     return
   }
 
-  state.realAnchor = state.pendingAt
+  state.requestAnchor = {
+    at: state.pendingAt,
+    input: event.usage.input,
+    read: event.usage.cache.read,
+    write: event.usage.cache.write,
+  }
   state.pendingAt = undefined
   state.stopReason = undefined
-  state.lastUsage = event.usage
-  state.sawCache = state.sawCache || reportsCache(event.usage)
   evaluate(warm, session, event.at)
 }
 
@@ -438,8 +482,8 @@ function onCompactionStarted(
   if (!session.state.enabled) return
 
   stop(warm, session, "compacted", event.at)
-  session.state.lastUsage = undefined
-  session.state.sawCache = false
+  session.state.requestAnchor = undefined
+  session.state.pingAnchor = undefined
 }
 
 function onTimerFired(
@@ -450,8 +494,8 @@ function onTimerFired(
   const { state } = session
   if (!state.enabled) return
   if (state.pendingAt !== undefined) return
-  if (state.realAnchor === undefined) return stop(warm, session, "no_request", event.now)
-  if (event.now >= state.realAnchor + warm.config.durationMs) return stop(warm, session, "idle", event.now)
+  if (state.requestAnchor === undefined) return stop(warm, session, "no_request", event.now)
+  if (event.now >= state.requestAnchor.at + warm.config.durationMs) return stop(warm, session, "idle", event.now)
   if (!cacheAlive(state, event.now, warm.config, TIMER_GRACE_MS)) {
     return stop(warm, session, "expired", event.now)
   }
@@ -470,25 +514,25 @@ function onPingSucceeded(
   if (!state.enabled || event.generation !== state.generation) return
 
   const { usage } = event
-  if (totalOf(usage) === 0 || usage.cache.read === 0 || usage.cache.write > usage.cache.read) {
+  const anchor = effectiveCacheAnchor(state)
+  const result = evaluatePing(anchor, usage, warm.config.minHitRate)
+
+  if (result.kind === "no_baseline") {
+    return stop(warm, session, "no_request", event.at)
+  }
+
+  if (result.kind === "miss") {
+    log("cache_miss", result.log)
     return stop(warm, session, "cache_miss", event.at)
   }
 
-  const partial = partialMiss(usage, state.lastUsage, state.sawCache, warm.config.minHitRate)
-  if (partial !== undefined) {
-    log("partial_miss", {
-      read: usage.cache.read,
-      expected: partial.expected,
-      rate: partial.rate,
-      minHitRate: warm.config.minHitRate,
-    })
-    return stop(warm, session, "cache_miss", event.at)
+  state.pingAnchor = {
+    at: event.at,
+    input: usage.input,
+    read: usage.cache.read,
+    write: usage.cache.write,
   }
-
-  state.pingAnchor = event.at
   state.stopReason = undefined
-  state.lastUsage = usage
-  state.sawCache = state.sawCache || reportsCache(usage)
   state.generation += 1
 
   persist(warm, session, snapshotOf(state))
@@ -594,28 +638,23 @@ function processEvents(warm: WarmPlugin, session: WarmSession): void {
 // ------------------------------------------------------------------ 适配器
 
 function deriveContext(messages: ReadonlyArray<SessionMessageInfo>): {
-  realAnchor?: number
-  compactionAt?: number
+  requestAnchor?: CacheAnchor
 } {
-  let boundary = -1
-  let compactionAt: number | undefined
-
-  for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index]
-    if (message?.type === "compaction" && message.status === "completed") {
-      boundary = index
-      compactionAt = message.time.created
-    }
-  }
-
-  for (let index = messages.length - 1; index > boundary; index -= 1) {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
     if (message?.type === "assistant" && message.tokens != null) {
-      return { realAnchor: message.time.created, compactionAt }
+      return {
+        requestAnchor: {
+          at: message.time.created,
+          input: message.tokens.input,
+          read: message.tokens.cache.read,
+          write: message.tokens.cache.write,
+        },
+      }
     }
   }
 
-  return { compactionAt }
+  return {}
 }
 
 async function restoreSession(warm: WarmPlugin, sessionID: string, stored: StoredState): Promise<void> {
@@ -650,7 +689,7 @@ async function restoreSession(warm: WarmPlugin, sessionID: string, stored: Store
   }
 
   const facts = deriveContext(messages)
-  const clean = staleStoredAnchor(stored, facts.compactionAt)
+  const clean = cleanStored(stored, facts.requestAnchor)
   const session = sessionOf(warm, sessionID)
   const now = Date.now()
 
@@ -659,7 +698,7 @@ async function restoreSession(warm: WarmPlugin, sessionID: string, stored: Store
     type: "state.restored",
     at: now,
     stored: clean,
-    realAnchor: facts.realAnchor,
+    requestAnchor: facts.requestAnchor,
   })
 }
 
@@ -710,7 +749,7 @@ async function enable(warm: WarmPlugin, sessionID: string): Promise<void> {
   const stored = isStoredState(storedValue) ? storedValue : undefined
   const messages = await warm.ctx.session.context({ sessionID })
   const facts = deriveContext(messages)
-  const clean = stored === undefined ? undefined : staleStoredAnchor(stored, facts.compactionAt)
+  const clean = cleanStored(stored, facts.requestAnchor)
   const session = sessionOf(warm, sessionID)
   const now = Date.now()
 
@@ -719,7 +758,7 @@ async function enable(warm: WarmPlugin, sessionID: string): Promise<void> {
     type: "intent.enable",
     at: now,
     stored: clean,
-    realAnchor: facts.realAnchor,
+    requestAnchor: facts.requestAnchor,
   })
 }
 
