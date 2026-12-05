@@ -1,6 +1,6 @@
 # warm-sessions — 按会话保温 prompt cache
 
-> 状态：MVP 主路径已实现（enable / timer / ping / 证据锚点 / compaction / off / 比例 miss），剩余细节见 `local/TODO.md`。实现为每会话事件队列 + 命名 handler + 直接 I/O；设计已用两轮真实探针校准。
+> 状态：MVP 主路径已实现（enable / timer / ping / 证据锚点 / compaction / off / 命中率 miss），剩余细节见 `local/TODO.md`。实现为每会话事件队列 + 命名 handler + 直接 I/O；设计已用两轮真实探针校准。
 
 ## 目标
 
@@ -18,7 +18,7 @@
 - ping 是真实的 `session.generate` 请求，不写会话历史；
 - 不在模型请求进行时发 ping；
 - ping 失败只记日志，不改变会话，按原间隔再试；
-- `write > read` 视为缓存失效。
+- ping 命中率明显下降视为缓存失效；官方 `write > read` 在标准 ping 下已被命中率判据覆盖。
 
 MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，也不接管官方 `warming` 配置项。
 
@@ -39,11 +39,11 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 
 保温对象是**当前前缀缓存**，不是请求。请求只是缓存写入的载体。
 
-- **缓存锚点**：当前前缀缓存最近一次被写入的时刻。真实请求和成功 ping 都会更新它。
+- **缓存锚点（CacheAnchor）**：一次缓存写入的证据，包含时间 `at` 和 prompt usage：`{ at, input, read, write }`。真实请求和成功 ping 各自产生一个。
 - **缓存寿命**：MVP 只走无 TTL 路径，等于配置的 ping 间隔，默认 25 分钟。
-- **缓存存活**：`now < 缓存锚点 + 缓存寿命`。
-- **有效锚点**：`max(真实请求锚点, 持久化的最后一次成功 ping 锚点)`。
-- **12 小时窗口**：从最近一次真实请求锚点算；ping 不延长。窗口是成本上限，时间到即停，即使缓存还活着。
+- **缓存存活**：`now < 有效缓存锚点.at + 缓存寿命`。
+- **有效缓存锚点**：`max(请求锚点, ping 锚点)`，按 `at` 取更晚的一个。
+- **12 小时窗口**：从最近一次请求锚点算；ping 不延长。窗口是成本上限，时间到即停，即使缓存还活着。
 - **状态**：Off / Scheduled / Stopped。Stopped 是运行时结果，不持久化 stop reason；重启时重新评估。
 
 ### 时间示例
@@ -89,9 +89,9 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 
 ```ts
 type EventPayload =
-  | { type: "intent.enable"; at: number; stored?: StoredState; realAnchor?: number }
+  | { type: "intent.enable"; at: number; stored?: StoredState; requestAnchor?: CacheAnchor }
   | { type: "intent.disable"; at: number; reason: "off" | "archived" }
-  | { type: "state.restored"; at: number; stored?: StoredState; realAnchor?: number }
+  | { type: "state.restored"; at: number; stored?: StoredState; requestAnchor?: CacheAnchor }
   | { type: "request.started"; at: number }
   | { type: "request.succeeded"; at: number; usage?: TokenUsageInfo }
   | { type: "request.failed"; at: number; usage?: TokenUsageInfo }
@@ -175,10 +175,7 @@ timer 到期时：
 
 - 成功：更新 ping 锚点，`persist` + `schedule`。
 - 失败：只记日志、不更新锚点、排下一个间隔再试；12h 窗口继续倒计时。
-- `total == 0`：没有拿到用量，无法证明缓存还活着，停。
-- `total > 0 && read == 0`：确定 miss，停。
-- `write > read`：官方 miss 判据，停。
-- 部分 miss：`read / 上一次 total < minHitRate`，默认 `0.8`，停；阈值暂定，待实测校准。
+- 命中率不足：`read / 当前缓存锚点 total < minHitRate`，默认 `0.8`，停；`read == 0` 也由这一条覆盖，不单独判断。官方 `write > read` 在标准 ping 下同样被覆盖。
 - 停止后不会立刻 ping；等下一条真实请求重新建立锚点。
 
 ### 真实请求
@@ -186,7 +183,7 @@ timer 到期时：
 运行期按证据刷新：
 
 - `request.started`：记录 `pendingAt`，取消当前 timer；不刷新锚点和窗口。
-- `request.succeeded` 且带 tokens：`realAnchor = pendingAt`，刷新 12 小时窗口，排下一次 timer。
+- `request.succeeded` 且带 tokens：`requestAnchor = { at: pendingAt, ...usage }`，刷新 12 小时窗口，排下一次 timer。
 - `request.failed` / 中断：丢弃 `pendingAt`，按旧锚点重新评估；失败请求没有缓存证据。
 
 探针已确认中断请求 `tokens = null`，乐观刷新会把没有缓存证据的请求算进去。
@@ -196,9 +193,11 @@ timer 到期时：
 compaction 结束后前缀已经换了，旧缓存不再代表当前上下文：
 
 - 投递 `compaction.started`；探针显示 `compaction` hook 比 `session.compaction.started` 更早，适合作为即时来源。
-- handler 落 Stopped(`compacted`)，`cancelTimer` + `setTitle(💤)`，并清空部分 miss 基线；
+- handler 落 Stopped(`compacted`)，`cancelTimer` + `setTitle(💤)`，并清空内存中的请求锚点和 ping 锚点；
 - 不主动 ping；
 - 等下一条真实请求。
+
+`session.context` 已经按最后一次 completed compaction 截断，恢复时不需要再扫描 compaction；只需要从后往前找最后一条带 tokens 的 assistant。
 
 探针实测：compaction 后 context 已重置，但此时再发 ping 仍可能读到旧的 cache read。**ping 的 read 不能证明当前上下文前缀还活着**，所以 compaction 必须直接停，不能靠 ping 结果判断。
 
@@ -208,10 +207,7 @@ compaction 结束后前缀已经换了，旧缓存不再代表当前上下文：
 | --- | --- |
 | 12 小时窗口结束 | Stopped(`idle`) |
 | compaction | Stopped(`compacted`) |
-| ping 返回 `total == 0` | Stopped(`cache_miss`) |
-| `total > 0 && read == 0` | Stopped(`cache_miss`) |
-| `write > read` | Stopped(`cache_miss`) |
-| 部分 miss：`read / 上一次 total < minHitRate` | Stopped(`cache_miss`)，默认 `0.8`，暂定 |
+| 命中率不足：`read / 当前缓存锚点 total < minHitRate`（含 `read == 0`） | Stopped(`cache_miss`)，默认 `0.8`，暂定 |
 | ping 请求本身失败 | 不停止；按官方重试 |
 | 手动关闭 | Off |
 | 归档 | Off |
@@ -220,40 +216,92 @@ compaction 结束后前缀已经换了，旧缓存不再代表当前上下文：
 
 原则：**不确定的钱一律不花**。无法证明缓存还活着，就不发下一次 ping。
 
+### Miss 判据
+
+#### 官方实现：`read < write`
+
+官方 warming 的 miss 判据是：
+
+```text
+cache.read < cache.write
+```
+
+来源：`local/reference/opencode-warming/warming.ts:123-130`。
+
+这是**官方实现的特殊写法**，不是通用模型。它的问题：
+
+1. DeepSeek 的 `cache.write` 恒为 0，`read < write` 永远不成立。
+2. 它只比较 write 和 read，不比较“读到了多少已知前缀”，抓不到部分失效。
+3. `write > read` 也可能只是新内容很多，不代表旧前缀失效。
+4. `read == 0`、`total == 0` 需要额外规则。
+5. 它没有 expected 的概念，无法回答“上一次 prompt 还有多少被缓存”。
+
+#### warm-sessions：已知前缀覆盖率
+
+warm-sessions 只测一个量：
+
+- `E` = 当前缓存锚点的 total = `input + read + write`
+- `R` = 本次 ping 的 `cache.read`
+- `coverage = R / E`
+- `miss = coverage < minHitRate`
+
+零命中、`total == 0`、官方 `write > read` 都是 coverage 低的表现：
+
+- `R == 0`：`coverage == 0`，直接满足 `0 < minHitRate`
+- `total == 0`：等价于 `R == 0`
+- 官方 `write > read`：标准 ping 下 `P = input + read + write ≈ E`，`write > read` 推出 `P > 2R`，所以 `R / E < 0.5`；默认 `minHitRate = 0.8`，必然命中
+- baseline 缺失或 baseline total `<= 0`：没有可测的前缀，不进入覆盖率判断，按 `no_request` 保守停止
+
+因此判断逻辑只有一条：
+
+- 有可用 baseline 时，计算 `coverage`
+- `coverage < minHitRate` → miss
+- 否则继续保温
+
+baseline 缺失不是 miss，而是“这次 ping 不应该再被采纳”，按 `no_request` 处理。
+
+不单独判断 `read == 0`、`total == 0`、`write > read`。
+
+停止仍然是保守策略：不是断言“缓存一定失效”，而是“没有足够证据继续保温”。
+
 ## 持久化
 
 使用 `ctx.storage`，布局 A：每个会话一个 key。
 
 ```text
-session:<sessionID> -> { enabled: boolean, anchor?: number }
+session:<sessionID> -> {
+  enabled: boolean
+  anchor?: CacheAnchor
+}
 ```
+
+`CacheAnchor` 是 `{ at: number, input: number, read: number, write: number }`。
 
 | 字段 | 含义 | 写入时机 |
 | --- | --- | --- |
 | `enabled` | 用户是否开启保温 | 开启 / 关闭 / 归档 |
-| `anchor` | 最后一次成功 ping 的时间戳 | 每次 ping 成功 |
+| `anchor` | 最后一次成功 ping 的缓存锚点 | 每次 ping 成功 |
 
 说明：
 
 - `enabled` 是显式字段，不靠 key 是否存在来推断。
 - `/keep-warm off` 保留 tombstone：`enabled:false`，`anchor` 保留。再次开启时可以复用最后一次 ping 锚点；如果缓存已冷，仍然落 Stopped。
-- 真实请求锚点不持久化，从 `session.context` 重建。
+- 请求锚点不持久化，从 `session.context` 重建。
 - 不持久化 stop reason、窗口锚点、统计字段、事件日志。
 - 启动时 `scan` 前缀 `session:`，只恢复当前实例能观察到的会话；跳过 disabled 记录。
-- 持久化的 ping 锚点如果早于最新 completed compaction，作废。
-- 会话删除时删除 key，并结束该会话的 mailbox/runtime；归档按 Off 处理。
+- 如果 context 里没有请求锚点，持久化的 ping 锚点作废（可能属于旧前缀）。
+- 会话删除时删除 key，并结束该会话的队列和 timer；归档按 Off 处理。
 
 ### 会话聚合状态
 
 | 字段 | 含义 | 持久化 |
 | --- | --- | --- |
 | `enabled` | 用户意图 | 是 |
-| `pingAnchor` | 最后一次成功 ping | 是 |
-| `realAnchor` | 最近真实请求锚点 | 否，从 context 重建 / 事件更新 |
+| `pingAnchor` | 最后一次成功 ping 的 `CacheAnchor` | 是 |
+| `requestAnchor` | 最近真实请求的 `CacheAnchor` | 否，从 context 重建 / 事件更新 |
 | `pendingAt` | 已经开始、尚未成功结束的真实请求 dispatch 时间 | 否 |
 | `stopReason` | 运行时停止原因 | 否，仅用于日志和标题 |
 | `generation` | 丢弃旧 ping 结果 | 否 |
-| `lastUsage` | 上一次请求 / ping 的 usage，部分 miss 基线 | 否 |
 
 ## 配置
 
@@ -264,7 +312,7 @@ session:<sessionID> -> { enabled: boolean, anchor?: number }
 | `prompt` | 官方 keep-alive prompt | ping 使用的提示词 |
 | `interval` | `25m` | ping 间隔；无 TTL 路径下同时作为假定缓存寿命 |
 | `duration` | `12h` | 保温窗口，从最近一次真实请求算 |
-| `minHitRate` | `0.8` | 部分 miss 比例阈值；暂定，待实测校准 |
+| `minHitRate` | `0.8` | 命中率阈值；暂定，待实测校准 |
 
 MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 
@@ -347,13 +395,13 @@ off 后标题：warm-real-deepseek（标记移除）
 - 归档状态下直接 `session.generate`（不经 command）的行为
 - 多次 compaction、`native` 形式、自动 compaction
 - reload 重叠窗口内 timer 的实际行为（实现已加 active token + generation 重查，待真机 reload 验证）
-- 部分 miss 的更多样本
+- 命中率 miss 的更多样本
 
 探针源码不保留；下一次需要时按当时的问题重新实现。
 
 ## 待研究
 
-- **部分 miss 的比例判据**：已先实现 `cache.read / 上一次 total < minHitRate`，默认 `0.8`；阈值是暂定值。仍需更多缓存块粒度、部分失效和成本样本校准；样本优先从已有会话数据（DB / 日志）取，暂不跑新探针。
+- **命中率判据**：已先实现 `cache.read / 当前缓存锚点 total < minHitRate`，默认 `0.8`；阈值是暂定值。仍需更多缓存块粒度、部分失效和成本样本校准；样本优先从已有会话数据（DB / 日志）取，暂不跑新探针。
 - **失败/中断后的 timer 恢复**：已定；`request.failed` 清 pending，再按旧锚点重新评估，锚点仍存活就重排，否则停止。
 - **适配器接入顺序**：已定用 `request.succeeded/failed` 做证据刷新；`context` hook 及时、`step.started` 发布晚约 2.9 秒、`usage.recorded` 对插件不可见。`step.ended/failed` 适配器先接，`execution.*` 只用于 busy。
 - **reload 重叠**：已实现 active instance token + eventID 去重 + timer 入口 generation 重查；仍需真机 reload 验证旧 timer / 旧写不会生效。
@@ -364,7 +412,7 @@ off 后标题：warm-real-deepseek（标记移除）
 ## 验收标准
 
 - `/keep-warm` 后按 `锚点 + 间隔` 排期；开启时已过期则 Stopped，不发 ping。
-- ping 成功会续上锚点；`total=0`、`read=0`、`write>read`、部分 miss 低于 `minHitRate` 会停止，且不再发 ping。
+- ping 成功会续上锚点；零命中或命中率不足会停止，且不再发 ping。
 - compaction 后停止，等下一条真实请求。
 - 重启后从会话事实重新评估；tombstone 能在缓存仍存活时恢复。
 - `/keep-warm off` 保留 tombstone；归档等于 Off；删除会清理。
