@@ -93,12 +93,12 @@ type EventPayload =
   | { type: "intent.disable"; at: number; reason: "off" | "archived" }
   | { type: "state.restored"; at: number; stored?: StoredState; requestAnchor?: CacheAnchor }
   | { type: "request.started"; at: number }
-  | { type: "request.succeeded"; at: number; usage?: TokenUsageInfo }
-  | { type: "request.failed"; at: number; usage?: TokenUsageInfo }
+  | { type: "request.succeeded"; at: number; usage: TokenUsageInfo }
+  | { type: "request.failed"; at: number }
   | { type: "compaction.started"; at: number }
   | { type: "timer.fired"; now: number }
-  | { type: "ping.succeeded"; at: number; generation: number; usage: TokenUsageInfo }
-  | { type: "ping.failed"; at: number; generation: number; error?: string }
+  | { type: "ping.succeeded"; at: number; version: number; usage: TokenUsageInfo }
+  | { type: "ping.failed"; at: number; version: number; error?: string }
   | { type: "session.archived"; at: number }
   | { type: "session.deleted"; at: number }
 
@@ -143,7 +143,8 @@ const handlers = {
 - 不同会话互不影响。
 - 事件去重：外部事件带稳定 `eventID`，runtime 保留最近 N 个，重复直接丢弃。
 - 跨实例重复由按目录的 active instance token 挡住：旧实例的入口直接 no-op。
-- `fireTimer` 在 `session.get` / `session.wait` 之后、投递 `timer.fired` 前重查 `timerVersion`，旧 timer 不会在取消后 ping。
+- `fireTimer` 在 `session.get` / `session.wait` 之后、投递 `timer.fired` 前重查状态版本，旧 timer 不会在取消后 ping。
+- 状态版本：每个会话一个 `version`，每次状态迁移递增。timer 在排期时捕获，ping 在发起时携带；等待结束或结果返回后版本不一致就丢弃。
 - 这不是事件溯源：不持久化事件日志，不支持 replay。
 
 ## 运行期
@@ -170,7 +171,7 @@ timer 到期时：
    - 没有请求锚点 → Stopped(`no_request`)
    - 窗口结束 → Stopped(`idle`)
    - 缓存已过期 → Stopped(`expired`)
-   - 否则调用 `ping(generation)`。
+   - 否则调用 `ping(version)`。
 
 ### ping 结果
 
@@ -317,7 +318,7 @@ session:<sessionID> -> {
 | `requestAnchor` | 最近真实请求的 `CacheAnchor` | 否，从 context 重建 / 事件更新 |
 | `pendingAt` | 已经开始、尚未成功结束的真实请求 dispatch 时间 | 否 |
 | `stopReason` | 运行时停止原因 | 否，仅用于日志和标题 |
-| `generation` | 丢弃旧 ping 结果 | 否 |
+| `version` | 状态版本；timer 和 ping 靠它判断异步结果是否过期 | 否 |
 
 ## 配置
 
@@ -410,7 +411,7 @@ off 后标题：warm-real-deepseek（标记移除）
 - 真正的 provider 错误（非用户中断）的 `step.failed` 形态
 - 归档状态下直接 `session.generate`（不经 command）的行为
 - 多次 compaction、`native` 形式、自动 compaction
-- reload 重叠窗口内 timer 的实际行为（实现已加 active token + generation 重查，待真机 reload 验证）
+- reload 重叠窗口内 timer 的实际行为（实现已加 active token + 状态版本重查，待真机 reload 验证）
 - 命中率 miss 的更多样本
 
 探针源码不保留；下一次需要时按当时的问题重新实现。
@@ -420,7 +421,7 @@ off 后标题：warm-real-deepseek（标记移除）
 - **命中率判据**：已先实现 `cache.read / 当前缓存锚点 total < minHitRate`，默认 `0.8`；阈值是暂定值。仍需更多缓存块粒度、部分失效和成本样本校准；样本优先从已有会话数据（DB / 日志）取，暂不跑新探针。
 - **失败/中断后的 timer 恢复**：已定；`request.failed` 清 pending，再按旧锚点重新评估，锚点仍存活就重排，否则停止。
 - **适配器接入顺序**：已定用 `request.succeeded/failed` 做证据刷新；`context` hook 及时、`step.started` 发布晚约 2.9 秒、`usage.recorded` 对插件不可见。`step.ended/failed` 适配器先接，`execution.*` 只用于 busy。
-- **reload 重叠**：已实现 active instance token + eventID 去重 + timer 入口 generation 重查；仍需真机 reload 验证旧 timer / 旧写不会生效。
+- **reload 重叠**：已实现 active instance token + eventID 去重 + timer 入口状态版本重查；仍需真机 reload 验证旧 timer / 旧写不会生效。
 - **删除/归档清理**：事件形态已验证；懒清理 vs 事件即时清理仍待定。
 - 真正的 provider 错误（非中断）、归档状态下直接 generate、`native` / 自动 compaction：还没验证。
 - 存储版本字段暂不引入；锚点清理已按 compaction 下界处理。
@@ -435,6 +436,6 @@ off 后标题：warm-real-deepseek（标记移除）
 - ping 永远不与真实请求并发。
 - 只处理顶层会话。
 - 同一会话的事件按 FIFO 串行处理；handler 同步执行，长 I/O 脱离队列；不同会话互不阻塞。
-- 命令关闭和归档走同一条 disable 分支；旧 ping 结果带 generation，重排后不会污染新状态。
+- 命令关闭和归档走同一条 disable 分支；旧 ping 结果带状态版本，重排后不会污染新状态。
 - 中断/失败的 assistant 没有 tokens 时，不作为缓存证据；`request.started` 不刷新锚点，只有 `request.succeeded` 带 tokens 才刷新。
 - reload 重叠期间重复的 eventID 只处理一次；旧实例的 timer 不会在新实例上生效。
