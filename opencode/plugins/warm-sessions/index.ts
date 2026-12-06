@@ -77,8 +77,8 @@ type SessionState = {
   /** 已开始、尚未成功结束的真实请求；不持久化。 */
   pendingAt?: number
   stopReason?: StopReason
-  /** 丢弃重排后的旧 ping 结果。 */
-  generation: number
+  /** 状态版本：每次状态迁移递增，异步结果携带它判断是否过期。 */
+  version: number
 }
 
 type EventPayload =
@@ -86,12 +86,12 @@ type EventPayload =
   | { type: "intent.disable"; at: number; reason: "off" | "archived" }
   | { type: "state.restored"; at: number; stored?: StoredState; requestAnchor?: CacheAnchor }
   | { type: "request.started"; at: number }
-  | { type: "request.succeeded"; at: number; usage?: TokenUsageInfo }
-  | { type: "request.failed"; at: number; usage?: TokenUsageInfo }
+  | { type: "request.succeeded"; at: number; usage: TokenUsageInfo }
+  | { type: "request.failed"; at: number }
   | { type: "compaction.started"; at: number }
   | { type: "timer.fired"; now: number }
-  | { type: "ping.succeeded"; at: number; generation: number; usage: TokenUsageInfo }
-  | { type: "ping.failed"; at: number; generation: number; error?: string }
+  | { type: "ping.succeeded"; at: number; version: number; usage: TokenUsageInfo }
+  | { type: "ping.failed"; at: number; version: number; error?: string }
   | { type: "session.archived"; at: number }
   | { type: "session.deleted"; at: number }
 
@@ -109,7 +109,6 @@ type WarmSession = {
   closed: boolean
 
   timer?: ReturnType<typeof setTimeout>
-  timerVersion: number
 
   writes: Promise<void>
 }
@@ -235,16 +234,75 @@ const sessionOf = (warm: WarmPlugin, sessionID: string): WarmSession => {
 
   const created: WarmSession = {
     id: sessionID,
-    state: { enabled: false, generation: 0 },
+    state: { enabled: false, version: 0 },
     events: [],
     processing: false,
     seen: new Set(),
     closed: false,
-    timerVersion: 0,
     writes: Promise.resolve(),
   }
   warm.sessions.set(sessionID, created)
   return created
+}
+
+// ------------------------------------------------------------------ 状态迁移
+
+type AdoptFacts = {
+  enabled: boolean
+  pingAnchor?: CacheAnchor
+  requestAnchor?: CacheAnchor
+}
+
+function adopt(state: SessionState, facts: AdoptFacts): void {
+  state.enabled = facts.enabled
+  state.pingAnchor = facts.pingAnchor
+  state.requestAnchor = facts.requestAnchor
+  state.pendingAt = undefined
+  state.stopReason = undefined
+  state.version += 1
+}
+
+function beginRequest(state: SessionState, at: number): void {
+  state.pendingAt = at
+  state.version += 1
+}
+
+function commitRequest(state: SessionState, anchor: CacheAnchor): void {
+  state.requestAnchor = anchor
+  state.pendingAt = undefined
+  state.stopReason = undefined
+  state.version += 1
+}
+
+function abandonRequest(state: SessionState): void {
+  state.pendingAt = undefined
+  state.stopReason = undefined
+  state.version += 1
+}
+
+function commitPing(state: SessionState, anchor: CacheAnchor): void {
+  state.pingAnchor = anchor
+  state.stopReason = undefined
+  state.version += 1
+}
+
+function markStopped(state: SessionState, reason: StopReason): void {
+  state.stopReason = reason
+  state.pendingAt = undefined
+  state.version += 1
+}
+
+function dropEvidence(state: SessionState): void {
+  state.requestAnchor = undefined
+  state.pingAnchor = undefined
+  state.version += 1
+}
+
+function markDisabled(state: SessionState): void {
+  state.enabled = false
+  state.pendingAt = undefined
+  state.stopReason = undefined
+  state.version += 1
 }
 
 // ------------------------------------------------------------------ I/O
@@ -257,7 +315,8 @@ function queueWrite(warm: WarmPlugin, session: WarmSession, task: () => Promise<
     })
 }
 
-function persist(warm: WarmPlugin, session: WarmSession, snapshot: StoredState): void {
+function persist(warm: WarmPlugin, session: WarmSession): void {
+  const snapshot = snapshotOf(session.state)
   queueWrite(warm, session, () => warm.ctx.storage.set(keyOf(session.id), snapshot))
 }
 
@@ -279,15 +338,14 @@ function setTitle(warm: WarmPlugin, session: WarmSession, mark?: typeof WARM_MAR
   })
 }
 
-function cancelTimer(session: WarmSession): void {
+function clearTimer(session: WarmSession): void {
   if (session.timer !== undefined) clearTimeout(session.timer)
   session.timer = undefined
-  session.timerVersion += 1
 }
 
-function schedule(warm: WarmPlugin, session: WarmSession, at: number): void {
-  cancelTimer(session)
-  const version = session.timerVersion
+function setTimer(warm: WarmPlugin, session: WarmSession, at: number): void {
+  clearTimer(session)
+  const version = session.state.version
   const delay = Math.max(0, at - Date.now())
   session.timer = setTimeout(() => {
     void fireTimer(warm, session, version)
@@ -295,7 +353,7 @@ function schedule(warm: WarmPlugin, session: WarmSession, at: number): void {
 }
 
 async function fireTimer(warm: WarmPlugin, session: WarmSession, version: number): Promise<void> {
-  if (!isActive(warm) || session.closed || session.timerVersion !== version) return
+  if (session.closed) return
 
   let info: SessionInfo
   try {
@@ -314,7 +372,7 @@ async function fireTimer(warm: WarmPlugin, session: WarmSession, version: number
     }
   }
 
-  if (!isActive(warm) || session.closed || session.timerVersion !== version) return
+  if (!isActive(warm) || session.closed || session.state.version !== version) return
 
   addEvent(warm, session, {
     id: `${warm.instance}:timer:${session.id}:${version}`,
@@ -323,24 +381,24 @@ async function fireTimer(warm: WarmPlugin, session: WarmSession, version: number
   })
 }
 
-function ping(warm: WarmPlugin, session: WarmSession, generation: number): void {
+function ping(warm: WarmPlugin, session: WarmSession, version: number): void {
   const at = Date.now()
   void (async () => {
     try {
       const result = await warm.ctx.session.generate({ sessionID: session.id, prompt: warm.config.prompt })
       addEvent(warm, session, {
-        id: `${warm.instance}:ping:${session.id}:${generation}:ok`,
+        id: `${warm.instance}:ping:${session.id}:${version}:ok`,
         type: "ping.succeeded",
         at,
-        generation,
+        version,
         usage: result.tokens,
       })
     } catch (error) {
       addEvent(warm, session, {
-        id: `${warm.instance}:ping:${session.id}:${generation}:fail`,
+        id: `${warm.instance}:ping:${session.id}:${version}:fail`,
         type: "ping.failed",
         at,
-        generation,
+        version,
         error: String(error),
       })
     }
@@ -350,7 +408,7 @@ function ping(warm: WarmPlugin, session: WarmSession, generation: number): void 
 function closeSession(warm: WarmPlugin, session: WarmSession): void {
   session.closed = true
   session.events.length = 0
-  cancelTimer(session)
+  clearTimer(session)
   if (warm.sessions.get(session.id) === session) warm.sessions.delete(session.id)
 }
 
@@ -363,20 +421,17 @@ function stop(
   at: number,
   fields?: Record<string, unknown>,
 ): void {
-  session.state.stopReason = reason
-  session.state.pendingAt = undefined
-  session.state.generation += 1
+  markStopped(session.state, reason)
 
-  cancelTimer(session)
+  clearTimer(session)
   setTitle(warm, session, STOP_MARK)
   log("stop", { reason, at, ...fields })
 }
 
 /** 从锚点续上下一发；调用方保证锚点新鲜。 */
 function armNext(warm: WarmPlugin, session: WarmSession, anchor: CacheAnchor): void {
-  session.state.stopReason = undefined
   const at = anchor.at + warm.config.intervalMs
-  schedule(warm, session, at)
+  setTimer(warm, session, at)
   setTitle(warm, session, WARM_MARK)
   log("schedule", { at })
 }
@@ -392,13 +447,10 @@ function resume(warm: WarmPlugin, session: WarmSession, now: number): void {
 
 function deactivate(warm: WarmPlugin, session: WarmSession, reason: "off" | "archived", at: number): void {
   const { state } = session
-  state.enabled = false
-  state.pendingAt = undefined
-  state.stopReason = undefined
-  state.generation += 1
+  markDisabled(state)
 
-  cancelTimer(session)
-  persist(warm, session, snapshotOf(state))
+  clearTimer(session)
+  persist(warm, session)
   setTitle(warm, session, undefined)
   log("disable", { reason, at })
 }
@@ -411,13 +463,13 @@ function onIntentEnable(
   event: EventOf<"intent.enable">,
 ): void {
   const { state } = session
-  state.enabled = true
-  state.pingAnchor = event.stored?.anchor
-  state.requestAnchor = event.requestAnchor
-  state.pendingAt = undefined
-  state.generation += 1
+  adopt(state, {
+    enabled: true,
+    pingAnchor: event.stored?.anchor,
+    requestAnchor: event.requestAnchor,
+  })
 
-  persist(warm, session, snapshotOf(state))
+  persist(warm, session)
   resume(warm, session, event.at)
 }
 
@@ -435,11 +487,11 @@ function onStateRestored(
   event: EventOf<"state.restored">,
 ): void {
   const { state } = session
-  state.enabled = event.stored?.enabled ?? false
-  state.pingAnchor = event.stored?.anchor
-  state.requestAnchor = event.requestAnchor
-  state.pendingAt = undefined
-  state.generation += 1
+  adopt(state, {
+    enabled: event.stored?.enabled ?? false,
+    pingAnchor: event.stored?.anchor,
+    requestAnchor: event.requestAnchor,
+  })
 
   if (state.enabled) resume(warm, session, event.at)
 }
@@ -452,9 +504,8 @@ function onRequestStarted(
   const { state } = session
   if (!state.enabled) return
 
-  state.pendingAt = event.at
-  state.generation += 1
-  cancelTimer(session)
+  beginRequest(state, event.at)
+  clearTimer(session)
 }
 
 function onRequestSucceeded(
@@ -466,21 +517,13 @@ function onRequestSucceeded(
   if (!state.enabled) return
   if (state.pendingAt === undefined) return
 
-  if (event.usage === undefined) {
-    state.pendingAt = undefined
-    state.generation += 1
-    resume(warm, session, event.at)
-    return
-  }
-
   const anchor = {
     at: state.pendingAt,
     input: event.usage.input,
     read: event.usage.cache.read,
     write: event.usage.cache.write,
   }
-  state.requestAnchor = anchor
-  state.pendingAt = undefined
+  commitRequest(state, anchor)
   armNext(warm, session, anchor)
 }
 
@@ -492,8 +535,8 @@ function onRequestFailed(
   const { state } = session
   if (!state.enabled) return
 
-  state.pendingAt = undefined
-  state.generation += 1
+  // 失败不产生锚点：失败的 step 可能被 retry 替换，且旧锚点仍是未来前缀的一部分。
+  abandonRequest(state)
   resume(warm, session, event.at)
 }
 
@@ -505,8 +548,7 @@ function onCompactionStarted(
   if (!session.state.enabled) return
 
   stop(warm, session, "compacted", event.at)
-  session.state.requestAnchor = undefined
-  session.state.pingAnchor = undefined
+  dropEvidence(session.state)
 }
 
 function onTimerFired(
@@ -527,9 +569,8 @@ function onTimerFired(
   )
   if (result.kind === "stop") return stop(warm, session, result.reason, event.now)
 
-  state.generation += 1
-  ping(warm, session, state.generation)
-  log("ping", { generation: state.generation })
+  ping(warm, session, state.version)
+  log("ping", { version: state.version })
 }
 
 function onPingSucceeded(
@@ -538,7 +579,7 @@ function onPingSucceeded(
   event: EventOf<"ping.succeeded">,
 ): void {
   const { state } = session
-  if (!state.enabled || event.generation !== state.generation) return
+  if (!state.enabled || event.version !== state.version) return
 
   const { usage } = event
   const anchor = effectiveCacheAnchor(state)
@@ -554,10 +595,9 @@ function onPingSucceeded(
     read: usage.cache.read,
     write: usage.cache.write,
   }
-  state.pingAnchor = pingAnchor
-  state.generation += 1
+  commitPing(state, pingAnchor)
 
-  persist(warm, session, snapshotOf(state))
+  persist(warm, session)
   armNext(warm, session, pingAnchor)
 }
 
@@ -567,7 +607,7 @@ function onPingFailed(
   event: EventOf<"ping.failed">,
 ): void {
   const { state } = session
-  if (!state.enabled || event.generation !== state.generation) return
+  if (!state.enabled || event.version !== state.version) return
 
   stop(warm, session, "ping_failed", event.at, { error: event.error })
 }
@@ -585,9 +625,7 @@ function onSessionDeleted(
   session: WarmSession,
   event: EventOf<"session.deleted">,
 ): void {
-  session.state.enabled = false
-  session.state.pendingAt = undefined
-  session.state.generation += 1
+  markDisabled(session.state)
 
   removeStored(warm, session)
   log("deleted", { at: event.at })
@@ -657,24 +695,20 @@ function processEvents(warm: WarmPlugin, session: WarmSession): void {
 
 // ------------------------------------------------------------------ 适配器
 
-function deriveContext(messages: ReadonlyArray<SessionMessageInfo>): {
-  requestAnchor?: CacheAnchor
-} {
+function getRequestAnchor(messages: ReadonlyArray<SessionMessageInfo>): CacheAnchor | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
-    if (message?.type === "assistant" && message.tokens != null) {
-      return {
-        requestAnchor: {
-          at: message.time.created,
-          input: message.tokens.input,
-          read: message.tokens.cache.read,
-          write: message.tokens.cache.write,
-        },
-      }
+    if (message?.type !== "assistant" || message.tokens == null) continue
+
+    return {
+      at: message.time.created,
+      input: message.tokens.input,
+      read: message.tokens.cache.read,
+      write: message.tokens.cache.write,
     }
   }
 
-  return {}
+  return undefined
 }
 
 async function restoreSession(warm: WarmPlugin, sessionID: string, stored: StoredState): Promise<void> {
@@ -708,8 +742,8 @@ async function restoreSession(warm: WarmPlugin, sessionID: string, stored: Store
     return
   }
 
-  const facts = deriveContext(messages)
-  const clean = cleanStored(stored, facts.requestAnchor)
+  const requestAnchor = getRequestAnchor(messages)
+  const clean = cleanStored(stored, requestAnchor)
   const session = sessionOf(warm, sessionID)
   const now = Date.now()
 
@@ -718,7 +752,7 @@ async function restoreSession(warm: WarmPlugin, sessionID: string, stored: Store
     type: "state.restored",
     at: now,
     stored: clean,
-    requestAnchor: facts.requestAnchor,
+    requestAnchor,
   })
 }
 
@@ -768,8 +802,8 @@ async function enable(warm: WarmPlugin, sessionID: string): Promise<void> {
   const storedValue = await warm.ctx.storage.get(keyOf(sessionID))
   const stored = isStoredState(storedValue) ? storedValue : undefined
   const messages = await warm.ctx.session.context({ sessionID })
-  const facts = deriveContext(messages)
-  const clean = cleanStored(stored, facts.requestAnchor)
+  const requestAnchor = getRequestAnchor(messages)
+  const clean = cleanStored(stored, requestAnchor)
   const session = sessionOf(warm, sessionID)
   const now = Date.now()
 
@@ -778,7 +812,7 @@ async function enable(warm: WarmPlugin, sessionID: string): Promise<void> {
     type: "intent.enable",
     at: now,
     stored: clean,
-    requestAnchor: facts.requestAnchor,
+    requestAnchor,
   })
 }
 
@@ -889,7 +923,6 @@ export default Plugin.define({
               id: event.id,
               type: "request.failed",
               at: Date.now(),
-              usage: event.data.tokens,
             })
           } else if (event.type === "session.archived") {
             const session = warm.sessions.get(event.data.sessionID)
@@ -927,7 +960,7 @@ export default Plugin.define({
       if (isActive(warm)) activeInstances().delete(ctx.location.directory)
       for (const session of warm.sessions.values()) {
         session.closed = true
-        cancelTimer(session)
+        clearTimer(session)
       }
       warm.sessions.clear()
     }
