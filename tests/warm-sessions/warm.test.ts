@@ -301,6 +301,21 @@ describe("warm-sessions", () => {
     )
   })
 
+  test("ping 失败直接停止，不再排期", async () => {
+    const created = Date.now()
+    await withFake(
+      { messages: [assistant(created)], interval: "30ms", duration: "1h", generateThrows: true },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.generated >= 1)
+        await waitFor(() => fake.updates.some((update) => update.title === "💤"))
+
+        await Bun.sleep(120)
+        expect(fake.generated).toBe(1)
+      },
+    )
+  })
+
   test("busy 时等 session.wait 再 ping", async () => {
     const created = Date.now()
     await withFake(

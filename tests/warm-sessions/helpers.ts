@@ -16,6 +16,7 @@ export type FakeOptions = {
   interval?: string
   duration?: string
   getThrows?: boolean
+  generateThrows?: boolean
   parentID?: string
   archived?: number
   busy?: number
@@ -125,6 +126,7 @@ export const createFake = async (options: FakeOptions = {}) => {
     context: async () => options.messages ?? [],
     generate: async () => {
       generated += 1
+      if (options.generateThrows) throw new Error("provider error")
       return {
         text: "OK",
         tokens: options.usage ?? { input: 100, output: 1, reasoning: 0, cache: { read: 1000, write: 0 } },

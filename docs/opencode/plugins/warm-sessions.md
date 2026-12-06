@@ -17,7 +17,7 @@
 
 - ping 是真实的 `session.generate` 请求，不写会话历史；
 - 不在模型请求进行时发 ping；
-- ping 失败只记日志，不改变会话，按原间隔再试；
+- ping 请求最终失败时停止（Stopped(`ping_failed`）），失败请求不产生缓存证据；
 - ping 命中率明显下降视为缓存失效；官方 `write > read` 在标准 ping 下已被命中率判据覆盖。
 
 MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，也不接管官方 `warming` 配置项。
@@ -167,6 +167,7 @@ timer 到期时：
 1. 如果会话 busy，timer 适配器按官方行为等待请求结束。
 2. 等空闲后投递 `timer.fired { now }`，带实际时刻。
 3. handler 检查 12h 窗口和缓存存活：
+   - 没有请求锚点 → Stopped(`no_request`)
    - 窗口结束 → Stopped(`idle`)
    - 缓存已过期 → Stopped(`expired`)
    - 否则调用 `ping(generation)`。
@@ -174,7 +175,7 @@ timer 到期时：
 ### ping 结果
 
 - 成功：更新 ping 锚点，`persist` + `schedule`。
-- 失败：只记日志、不更新锚点、排下一个间隔再试；12h 窗口继续倒计时。
+- 失败：直接 Stopped(`ping_failed`)，不再排期；失败请求没有缓存证据，不更新锚点。
 - 命中率不足：`read / 当前缓存锚点 total < minHitRate`，默认 `0.8`，停；`read == 0` 也由这一条覆盖，不单独判断。官方 `write > read` 在标准 ping 下同样被覆盖。
 - 停止后不会立刻 ping；等下一条真实请求重新建立锚点。
 
@@ -208,13 +209,28 @@ compaction 结束后前缀已经换了，旧缓存不再代表当前上下文：
 | 12 小时窗口结束 | Stopped(`idle`) |
 | compaction | Stopped(`compacted`) |
 | 命中率不足：`read / 当前缓存锚点 total < minHitRate`（含 `read == 0`） | Stopped(`cache_miss`)，默认 `0.8`，暂定 |
-| ping 请求本身失败 | 不停止；按官方重试 |
+| ping 请求最终失败 | Stopped(`ping_failed`) |
 | 手动关闭 | Off |
 | 归档 | Off |
 | 会话删除 | 生命周期结束 |
 | 插件卸载 | 取消所有 timer |
 
 原则：**不确定的钱一律不花**。无法证明缓存还活着，就不发下一次 ping。
+
+### 缓存存活判据
+
+ping 前用时间判断，ping 后用结果判断，两者对称：
+
+- ping 前：请求锚点存在、未越过 12h 窗口、有效缓存锚点未越过间隔（timer 路径额外给 5 秒 grace）。
+- ping 后：本次 `read` 占已知前缀的比例达到 `minHitRate`。
+
+ping 前只看时间，因为此时还没有新的 usage；任一条件不满足就停，不补 ping。
+
+12h 窗口从请求锚点算，间隔从有效缓存锚点算。timer 的 5 秒 grace 只吸收 `setTimeout` 抖动：timer 目标时刻正好落在间隔边界上，没有 grace 会把正常触发误判为过期。
+
+ping 成功时不走时间判断：旧锚点按定义已经到间隔边界，再拿它判断会误杀刚刚被证明存活的缓存。成功只更新锚点并直接排下一次。
+
+ping 失败即停：失败没有产生缓存证据，按“无法证明缓存还活着”处理，不排下一次。
 
 ### Miss 判据
 

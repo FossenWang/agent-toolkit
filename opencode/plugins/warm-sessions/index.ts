@@ -46,7 +46,7 @@ type StoredState = {
   anchor?: CacheAnchor
 }
 
-type StopReason = "no_request" | "expired" | "idle" | "compacted" | "cache_miss"
+type StopReason = "no_request" | "expired" | "idle" | "compacted" | "cache_miss" | "ping_failed"
 
 type PingMissLog = {
   read: number
@@ -56,9 +56,17 @@ type PingMissLog = {
 }
 
 type PingResult =
-  | { kind: "no_baseline" }
-  | { kind: "miss"; log: PingMissLog }
   | { kind: "warm" }
+  | { kind: "stop"; reason: "no_request" | "cache_miss"; log?: PingMissLog }
+
+type WarmWindow = {
+  durationMs: number
+  intervalMs: number
+}
+
+type WarmthResult =
+  | { kind: "warm"; anchor: CacheAnchor }
+  | { kind: "stop"; reason: "no_request" | "idle" | "expired" }
 
 type SessionState = {
   enabled: boolean
@@ -165,11 +173,6 @@ const effectiveCacheAnchor = (state: SessionState): CacheAnchor | undefined => {
   return anchors.length === 0 ? undefined : anchors.reduce((a, b) => (a.at >= b.at ? a : b))
 }
 
-const cacheAlive = (state: SessionState, now: number, config: WarmConfig, grace = 0): boolean => {
-  const anchor = effectiveCacheAnchor(state)
-  return anchor !== undefined && now < anchor.at + config.intervalMs + grace
-}
-
 const isBusy = (info: SessionInfo): boolean =>
   info.time.busy !== undefined && (info.time.idle === undefined || info.time.busy > info.time.idle)
 
@@ -179,17 +182,33 @@ const evaluatePing = (
   minHitRate: number,
 ): PingResult => {
   const expected = anchor === undefined ? 0 : anchor.input + anchor.read + anchor.write
-  if (expected <= 0) return { kind: "no_baseline" }
+  if (expected <= 0) return { kind: "stop", reason: "no_request" }
 
   const coverage = usage.cache.read / expected
   if (coverage < minHitRate) {
     return {
-      kind: "miss",
+      kind: "stop",
+      reason: "cache_miss",
       log: { read: usage.cache.read, expected, coverage, minHitRate },
     }
   }
 
   return { kind: "warm" }
+}
+
+const evaluateWarmth = (
+  requestAnchor: CacheAnchor | undefined,
+  anchor: CacheAnchor | undefined,
+  now: number,
+  window: WarmWindow,
+  grace: number,
+): WarmthResult => {
+  if (requestAnchor === undefined) return { kind: "stop", reason: "no_request" }
+  if (now >= requestAnchor.at + window.durationMs) return { kind: "stop", reason: "idle" }
+  if (anchor === undefined || now >= anchor.at + window.intervalMs + grace) {
+    return { kind: "stop", reason: "expired" }
+  }
+  return { kind: "warm", anchor }
 }
 
 const log = (event: string, fields?: Record<string, unknown>) => {
@@ -337,32 +356,38 @@ function closeSession(warm: WarmPlugin, session: WarmSession): void {
 
 // ------------------------------------------------------------------ 状态判断
 
-function stop(warm: WarmPlugin, session: WarmSession, reason: StopReason, at: number): void {
+function stop(
+  warm: WarmPlugin,
+  session: WarmSession,
+  reason: StopReason,
+  at: number,
+  fields?: Record<string, unknown>,
+): void {
   session.state.stopReason = reason
   session.state.pendingAt = undefined
   session.state.generation += 1
 
   cancelTimer(session)
   setTitle(warm, session, STOP_MARK)
-  log("stop", { reason, at })
+  log("stop", { reason, at, ...fields })
 }
 
-function evaluate(warm: WarmPlugin, session: WarmSession, now: number): void {
-  const { state } = session
-  if (!state.enabled) return
-  if (state.requestAnchor === undefined) return stop(warm, session, "no_request", now)
-  if (now >= state.requestAnchor.at + warm.config.durationMs) return stop(warm, session, "idle", now)
-
-  const anchor = effectiveCacheAnchor(state)
-  if (anchor === undefined || now >= anchor.at + warm.config.intervalMs) {
-    return stop(warm, session, "expired", now)
-  }
-
-  state.stopReason = undefined
+/** 从锚点续上下一发；调用方保证锚点新鲜。 */
+function armNext(warm: WarmPlugin, session: WarmSession, anchor: CacheAnchor): void {
+  session.state.stopReason = undefined
   const at = anchor.at + warm.config.intervalMs
   schedule(warm, session, at)
   setTitle(warm, session, WARM_MARK)
   log("schedule", { at })
+}
+
+/** 用现有锚点尝试继续保温；锚点可能已经过期。 */
+function resume(warm: WarmPlugin, session: WarmSession, now: number): void {
+  const { state } = session
+  const result = evaluateWarmth(state.requestAnchor, effectiveCacheAnchor(state), now, warm.config, 0)
+  if (result.kind === "stop") return stop(warm, session, result.reason, now)
+
+  armNext(warm, session, result.anchor)
 }
 
 function deactivate(warm: WarmPlugin, session: WarmSession, reason: "off" | "archived", at: number): void {
@@ -390,11 +415,10 @@ function onIntentEnable(
   state.pingAnchor = event.stored?.anchor
   state.requestAnchor = event.requestAnchor
   state.pendingAt = undefined
-  state.stopReason = undefined
   state.generation += 1
 
   persist(warm, session, snapshotOf(state))
-  evaluate(warm, session, event.at)
+  resume(warm, session, event.at)
 }
 
 function onIntentDisable(
@@ -415,10 +439,9 @@ function onStateRestored(
   state.pingAnchor = event.stored?.anchor
   state.requestAnchor = event.requestAnchor
   state.pendingAt = undefined
-  state.stopReason = undefined
   state.generation += 1
 
-  if (state.enabled) evaluate(warm, session, event.at)
+  if (state.enabled) resume(warm, session, event.at)
 }
 
 function onRequestStarted(
@@ -446,19 +469,19 @@ function onRequestSucceeded(
   if (event.usage === undefined) {
     state.pendingAt = undefined
     state.generation += 1
-    evaluate(warm, session, event.at)
+    resume(warm, session, event.at)
     return
   }
 
-  state.requestAnchor = {
+  const anchor = {
     at: state.pendingAt,
     input: event.usage.input,
     read: event.usage.cache.read,
     write: event.usage.cache.write,
   }
+  state.requestAnchor = anchor
   state.pendingAt = undefined
-  state.stopReason = undefined
-  evaluate(warm, session, event.at)
+  armNext(warm, session, anchor)
 }
 
 function onRequestFailed(
@@ -471,7 +494,7 @@ function onRequestFailed(
 
   state.pendingAt = undefined
   state.generation += 1
-  evaluate(warm, session, event.at)
+  resume(warm, session, event.at)
 }
 
 function onCompactionStarted(
@@ -494,11 +517,15 @@ function onTimerFired(
   const { state } = session
   if (!state.enabled) return
   if (state.pendingAt !== undefined) return
-  if (state.requestAnchor === undefined) return stop(warm, session, "no_request", event.now)
-  if (event.now >= state.requestAnchor.at + warm.config.durationMs) return stop(warm, session, "idle", event.now)
-  if (!cacheAlive(state, event.now, warm.config, TIMER_GRACE_MS)) {
-    return stop(warm, session, "expired", event.now)
-  }
+
+  const result = evaluateWarmth(
+    state.requestAnchor,
+    effectiveCacheAnchor(state),
+    event.now,
+    warm.config,
+    TIMER_GRACE_MS,
+  )
+  if (result.kind === "stop") return stop(warm, session, result.reason, event.now)
 
   state.generation += 1
   ping(warm, session, state.generation)
@@ -517,26 +544,21 @@ function onPingSucceeded(
   const anchor = effectiveCacheAnchor(state)
   const result = evaluatePing(anchor, usage, warm.config.minHitRate)
 
-  if (result.kind === "no_baseline") {
-    return stop(warm, session, "no_request", event.at)
+  if (result.kind === "stop") {
+    return stop(warm, session, result.reason, event.at, result.log)
   }
 
-  if (result.kind === "miss") {
-    log("cache_miss", result.log)
-    return stop(warm, session, "cache_miss", event.at)
-  }
-
-  state.pingAnchor = {
+  const pingAnchor = {
     at: event.at,
     input: usage.input,
     read: usage.cache.read,
     write: usage.cache.write,
   }
-  state.stopReason = undefined
+  state.pingAnchor = pingAnchor
   state.generation += 1
 
   persist(warm, session, snapshotOf(state))
-  evaluate(warm, session, event.at)
+  armNext(warm, session, pingAnchor)
 }
 
 function onPingFailed(
@@ -547,9 +569,7 @@ function onPingFailed(
   const { state } = session
   if (!state.enabled || event.generation !== state.generation) return
 
-  state.generation += 1
-  log("ping_failed", { at: event.at, error: event.error })
-  schedule(warm, session, event.at + warm.config.intervalMs)
+  stop(warm, session, "ping_failed", event.at, { error: event.error })
 }
 
 function onSessionArchived(
