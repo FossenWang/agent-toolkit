@@ -1,3 +1,6 @@
+import { promises as fs } from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import plugin from "../../opencode/plugins/warm-sessions/index.ts"
 
 export type Ctx = Parameters<typeof plugin.setup>[0]
@@ -19,11 +22,18 @@ export type FakeOptions = {
   generateThrows?: boolean
   parentID?: string
   archived?: number
+  /** 插件实例自己的 location。 */
+  location?: string
+  /** session.get 返回的 session 所在 location；默认与插件相同。 */
+  sessionLocation?: string
+  /** 让 session.get 抛出指定错误（用于区分 404 与其它故障）。 */
+  getError?: unknown
   busy?: number
   idle?: number
   initial?: Record<string, unknown>
   waitMs?: number
   getDelayMs?: number
+  storage?: ReturnType<typeof memoryStorage>
 }
 
 export type QueuedEvent = {
@@ -89,15 +99,23 @@ const queue = () => {
   }
 }
 
+export const createStorage = (initial: Record<string, unknown> = {}) => memoryStorage(initial)
+
 export const createFake = async (options: FakeOptions = {}) => {
-  const storage = memoryStorage(options.initial)
+  const storage = options.storage ?? memoryStorage(options.initial)
+  const dataHome = await fs.mkdtemp(path.join(os.tmpdir(), "warm-sessions-test-"))
+  const previousDataHome = process.env.XDG_DATA_HOME
+  process.env.XDG_DATA_HOME = dataHome
   const events = queue()
   const hooks = new Map<string, (event: any) => Promise<void> | void>()
   const commands = new Map<string, (input: any) => Promise<void>>()
   const updates: { sessionID: string; title?: string }[] = []
   let generated = 0
   let waited = 0
+  let gets = 0
   let title = options.title
+
+  let sessionLocation = options.sessionLocation ?? options.location ?? "/project"
 
   const info = {
     id: "ses_test",
@@ -109,7 +127,7 @@ export const createFake = async (options: FakeOptions = {}) => {
       ...(options.idle === undefined ? {} : { idle: options.idle }),
       ...(options.archived === undefined ? {} : { archived: options.archived }),
     },
-    location: { directory: "/project" },
+    location: { directory: sessionLocation },
     tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
   }
 
@@ -119,8 +137,10 @@ export const createFake = async (options: FakeOptions = {}) => {
       return { dispose: async () => undefined }
     },
     get: async () => {
+      gets += 1
       if (options.getDelayMs) await Bun.sleep(options.getDelayMs)
       if (options.getThrows) throw new Error("Session not found")
+      if (options.getError !== undefined) throw options.getError
       return { ...info, title }
     },
     context: async () => options.messages ?? [],
@@ -148,7 +168,7 @@ export const createFake = async (options: FakeOptions = {}) => {
       ...(options.interval === undefined ? {} : { interval: options.interval }),
       ...(options.duration === undefined ? {} : { duration: options.duration }),
     },
-    location: { directory: "/project" },
+    location: { directory: options.location ?? "/project" },
     storage,
     command: {
       transform: async (callback: (editor: { add: (definition: any) => void }) => void) => {
@@ -167,6 +187,7 @@ export const createFake = async (options: FakeOptions = {}) => {
   }
 
   const cleanup = await plugin.setup(fake as unknown as Ctx)
+  let cleaned = false
 
   const run = async (event: { type: string; data: Record<string, any>; id: string }) => {
     events.push(event)
@@ -192,15 +213,27 @@ export const createFake = async (options: FakeOptions = {}) => {
     command,
     hook,
     run,
-    cleanup: () => {
+    cleanup: async () => {
+      if (cleaned) return
+      cleaned = true
       events.close()
-      cleanup?.()
+      await cleanup?.()
+      if (previousDataHome === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = previousDataHome
+      await fs.rm(dataHome, { recursive: true, force: true })
     },
     get generated() {
       return generated
     },
     get waited() {
       return waited
+    },
+    setSessionLocation: (directory: string) => {
+      sessionLocation = directory
+      info.location.directory = directory
+    },
+    get getCount() {
+      return gets
     },
   }
 }
