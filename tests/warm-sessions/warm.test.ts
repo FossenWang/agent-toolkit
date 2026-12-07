@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { createFake, waitFor, type FakeOptions } from "./helpers.ts"
+import { createFake, createStorage, waitFor, type FakeOptions } from "./helpers.ts"
 
 const sessionID = "ses_test"
 const key = `session:${sessionID}`
@@ -36,7 +36,7 @@ const withFake = async (options: FakeOptions, body: (fake: Awaited<ReturnType<ty
   try {
     await body(fake)
   } finally {
-    fake.cleanup()
+    await fake.cleanup()
   }
 }
 
@@ -235,30 +235,18 @@ describe("warm-sessions", () => {
   test("timer 在 session.get 期间被 compaction 取消，不 ping", async () => {
     const created = Date.now()
     await withFake(
-      { messages: [assistant(created)], interval: "200ms", duration: "1h", getDelayMs: 100 },
+      { messages: [assistant(created)], interval: "20ms", duration: "1h", getDelayMs: 700 },
       async (fake) => {
+        const baseline = fake.getCount
         await fake.command()
-        await Bun.sleep(120)
+        // enable 自己会 get 一次；等到 timer 也进入 session.get（慢 get 还没返回）再取消。
+        await waitFor(() => fake.getCount >= baseline + 2, 5000)
         await fake.hook("compaction", { sessionID, messages: [{ id: "msg_compaction_race" }] })
-        await waitFor(() => fake.updates.some((update) => update.title === "💤"), 1000)
-        await Bun.sleep(300)
+        await waitFor(() => fake.updates.some((update) => update.title === "💤"), 3000)
+        await Bun.sleep(900)
         expect(fake.generated).toBe(0)
       },
     )
-  })
-
-  test("旧实例被新实例取代后不再处理事件", async () => {
-    const old = await createFake({ messages: [assistant(Date.now())], interval: "1h", duration: "1h" })
-    const current = await createFake({ messages: [] })
-    try {
-      await old.command()
-      await Bun.sleep(50)
-      expect(old.generated).toBe(0)
-      expect(await stored(old)).toBeUndefined()
-    } finally {
-      old.cleanup()
-      current.cleanup()
-    }
   })
 
   test("session.deleted 清理已知会话的 timer 和 storage", async () => {
@@ -332,5 +320,152 @@ describe("warm-sessions", () => {
         await waitFor(() => fake.generated >= 1)
       },
     )
+  })
+
+  test("只管理 session 所在 location 的会话", async () => {
+    const shared = createStorage()
+    const created = Date.now()
+    const first = await createFake({
+      messages: [assistant(created)],
+      interval: "30ms",
+      duration: "1h",
+      storage: shared,
+      location: "/a",
+      sessionLocation: "/a",
+    })
+    let other: Awaited<ReturnType<typeof createFake>> | undefined
+    try {
+      await first.command()
+      await waitFor(() => first.generated >= 1)
+
+      other = await createFake({
+        messages: [assistant(created)],
+        interval: "30ms",
+        duration: "1h",
+        storage: shared,
+        location: "/b",
+        sessionLocation: "/a",
+      })
+      await Bun.sleep(200)
+
+      expect(other.generated).toBe(0)
+      expect((await stored(other))?.enabled).toBe(true)
+    } finally {
+      await first.cleanup()
+      await other?.cleanup()
+    }
+  })
+
+  test("已归档会话上开启被拒绝，并保持归档", async () => {
+    await withFake({ messages: [], archived: Date.now() }, async (fake) => {
+      await expect(fake.command()).rejects.toThrow("已归档")
+      expect(await stored(fake)).toBeUndefined()
+    })
+  })
+
+  test("启动时发现归档会话会写 tombstone", async () => {
+    const created = Date.now()
+    let fake: Awaited<ReturnType<typeof createFake>> | undefined
+    try {
+      fake = await createFake({
+        messages: [assistant(created)],
+        initial: { [key]: { enabled: true, anchor: anchorOf(created) } },
+        archived: Date.now(),
+      })
+      await waitFor(async () => (await stored(fake!))?.enabled === false)
+      expect((await stored(fake))?.anchor).toBeDefined()
+    } finally {
+      await fake?.cleanup()
+    }
+  })
+
+  test("session.get 抛非 404 错误时保留存储记录", async () => {
+    const created = Date.now()
+    let fake: Awaited<ReturnType<typeof createFake>> | undefined
+    try {
+      fake = await createFake({
+        messages: [assistant(created)],
+        initial: { [key]: { enabled: true, anchor: anchorOf(created) } },
+        getError: new Error("database is busy"),
+      })
+      expect(await stored(fake)).toBeDefined()
+    } finally {
+      await fake?.cleanup()
+    }
+  })
+
+  test("session.get 抛 Session.NotFoundError 时删除存储记录", async () => {
+    const created = Date.now()
+    let fake: Awaited<ReturnType<typeof createFake>> | undefined
+    try {
+      fake = await createFake({
+        messages: [assistant(created)],
+        initial: { [key]: { enabled: true, anchor: anchorOf(created) } },
+        getError: { _tag: "Session.NotFoundError", sessionID },
+      })
+      expect(await stored(fake)).toBeUndefined()
+    } finally {
+      await fake?.cleanup()
+    }
+  })
+
+  test("cleanup 会先把已入队的 off 写入落盘", async () => {
+    const shared = createStorage()
+    const created = Date.now()
+    const fake = await createFake({ messages: [assistant(created)], interval: "1h", duration: "1h", storage: shared })
+    await fake.command()
+    await waitFor(async () => (await stored(fake))?.enabled === true)
+
+    await fake.command("off")
+    await fake.cleanup()
+
+    const record = (await shared.get(key)) as { enabled?: boolean } | undefined
+    expect(record?.enabled).toBe(false)
+  })
+
+  test("move 后源实例停止，目标 location 接管", async () => {
+    const shared = createStorage()
+    const created = Date.now()
+    const source = await createFake({
+      messages: [assistant(created)],
+      interval: "30ms",
+      duration: "1h",
+      storage: shared,
+      location: "/a",
+      sessionLocation: "/a",
+    })
+    let target: Awaited<ReturnType<typeof createFake>> | undefined
+    const targetMessages = [assistant(Date.now())]
+    try {
+      await source.command()
+      await waitFor(() => source.generated >= 1)
+
+      target = await createFake({
+        messages: targetMessages,
+        interval: "30ms",
+        duration: "1h",
+        storage: shared,
+        location: "/b",
+        sessionLocation: "/a",
+      })
+      await Bun.sleep(80)
+      expect(target!.generated).toBe(0)
+
+      targetMessages[0]!.time.created = Date.now()
+      source.setSessionLocation("/b")
+      target!.setSessionLocation("/b")
+      await source.run({ id: "evt_moved", type: "session.moved", data: { sessionID } })
+      await target!.run({ id: "evt_moved", type: "session.moved", data: { sessionID } })
+
+      await waitFor(() => target!.generated >= 1)
+      // 源实例可能有一次已经在飞的 ping，等它落地再确认不再新增。
+      await Bun.sleep(120)
+      const stoppedAt = source.generated
+      await Bun.sleep(150)
+      expect(source.generated).toBe(stoppedAt)
+    } finally {
+      await source.cleanup()
+      await target?.cleanup()
+    }
   })
 })
