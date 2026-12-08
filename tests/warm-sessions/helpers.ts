@@ -3,6 +3,33 @@ import os from "node:os"
 import path from "node:path"
 import plugin from "../../opencode/plugins/warm-sessions/index.ts"
 
+/**
+ * 测试期捕获插件日志。
+ * 多个 fake 并存时共用同一捕获，最后一个 cleanup 才恢复原 console.info。
+ */
+const originalInfo = console.info
+let sinks: Set<(args: unknown[]) => void> | undefined
+
+const acquireConsole = (sink: (args: unknown[]) => void): void => {
+  if (sinks === undefined) {
+    sinks = new Set()
+    console.info = (...args: unknown[]) => {
+      if (process.env.WARM_SESSIONS_LOGS === "1") originalInfo(...args)
+      for (const current of sinks ?? []) current(args)
+    }
+  }
+  sinks.add(sink)
+}
+
+const releaseConsole = (sink: (args: unknown[]) => void): void => {
+  if (sinks === undefined) return
+  sinks.delete(sink)
+  if (sinks.size === 0) {
+    console.info = originalInfo
+    sinks = undefined
+  }
+}
+
 export type Ctx = Parameters<typeof plugin.setup>[0]
 
 export type Usage = {
@@ -186,7 +213,17 @@ export const createFake = async (options: FakeOptions = {}) => {
     },
   }
 
-  const cleanup = await plugin.setup(fake as unknown as Ctx)
+  const logs: unknown[][] = []
+  const sink = (args: unknown[]) => logs.push(args)
+  acquireConsole(sink)
+
+  let cleanup: Awaited<ReturnType<typeof plugin.setup>>
+  try {
+    cleanup = await plugin.setup(fake as unknown as Ctx)
+  } catch (error) {
+    releaseConsole(sink)
+    throw error
+  }
   let cleaned = false
 
   const run = async (event: { type: string; data: Record<string, any>; id: string }) => {
@@ -210,6 +247,7 @@ export const createFake = async (options: FakeOptions = {}) => {
     storage,
     updates,
     events,
+    logs,
     command,
     hook,
     run,
@@ -217,7 +255,11 @@ export const createFake = async (options: FakeOptions = {}) => {
       if (cleaned) return
       cleaned = true
       events.close()
-      await cleanup?.()
+      try {
+        await cleanup?.()
+      } finally {
+        releaseConsole(sink)
+      }
       if (previousDataHome === undefined) delete process.env.XDG_DATA_HOME
       else process.env.XDG_DATA_HOME = previousDataHome
       await fs.rm(dataHome, { recursive: true, force: true })
