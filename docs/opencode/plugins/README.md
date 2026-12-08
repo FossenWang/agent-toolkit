@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `clean-tmp` | 清扫 OpenCode 自己的临时目录 | [clean-tmp.md](clean-tmp.md) |
 | `title-local` | 用首条消息本地生成会话标题，不调用模型 | [title-local.md](title-local.md) |
-| `warm-sessions` | 按会话保温 prompt cache，默认关闭；标题标记 ☀️ / 停止后 💤 | [warm-sessions.md](warm-sessions.md)；主路径已实现；单一 server + WarmBus 两级队列；25 个用例；比例 miss 阈值待校准 |
+| `warm-sessions` | 按会话保温 prompt cache，默认关闭；标题标记 ☀️ / 停止后 💤 | [warm-sessions.md](warm-sessions.md)；主路径已实现；单一 server + WarmBus 双层队列；比例 miss 阈值待校准 |
 
 ## 维护约定
 
@@ -14,6 +14,7 @@
 - 插件只通过 `opencode.jsonc` 的 `plugins` 显式引用，不依赖自动发现。
 - 插件之间不互相 import。
 - 安装与配置写在每个插件的文档里，本页只做索引。
+- 插件行为变更时同步更新对应文档；索引页不写易变数字（用例数等）。
 
 ## 测试
 

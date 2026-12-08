@@ -45,7 +45,7 @@ bun run test:plugins      # 只跑插件测试
 bun run test:smoke        # 用真实 OpenCode 验证插件加载
 ```
 
-本地默认只跑与改动相关的套件，例如 `bun test tests/<suite>`；全量交给 CI，只有改动涉及 `tests/run.sh`、`package.json`、`tsconfig.json`、CI 配置，或用户明确要求时才在本地跑 `bun run test`。
+本地默认只跑与改动相关的套件，例如 `bun test tests/warm-sessions`；全量交给 CI，只有改动涉及 `tests/run.sh`、`package.json`、`tsconfig.json`、CI 配置，或用户明确要求时才在本地跑 `bun run test`。
 
 ## 类型检查
 
