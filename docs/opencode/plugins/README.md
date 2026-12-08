@@ -6,13 +6,14 @@
 | --- | --- | --- |
 | `clean-tmp` | 清扫 OpenCode 自己的临时目录 | [clean-tmp.md](clean-tmp.md) |
 | `title-local` | 用首条消息本地生成会话标题，不调用模型 | [title-local.md](title-local.md) |
-| `warm-sessions` | 按会话保温 prompt cache，默认关闭；标题标记 ☀️ / 停止后 💤 | [warm-sessions.md](warm-sessions.md)；主路径已实现；单一 server + WarmBus 两级队列；25 个用例；比例 miss 阈值待校准 |
+| `warm-sessions` | 按会话保温 prompt cache，默认关闭；标题标记 ☀️ / 停止后 💤 | [warm-sessions.md](warm-sessions.md)；主路径已实现；单一 server + WarmBus 双层队列；比例 miss 阈值待校准 |
 
 ## 维护约定
 
 - 一个插件一个目录，目录名就是插件 id；说明文档放 `docs/opencode/plugins/<name>.md`。
 - 安装与配置写在每个插件的文档里，本页只做索引。加载方式二选一：`opencode.jsonc` 的 `plugins` 引用源码目录（需要传 options 时必须用对象写法），或复制到 `~/.config/opencode/plugins/` 自动发现（无法传参，使用默认值）。不要两种方式同时用。
 - 插件之间不互相 import。
+- 插件行为变更时同步更新对应文档；索引页不写易变数字（用例数等）。
 
 ## 测试
 
