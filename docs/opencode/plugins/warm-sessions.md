@@ -1,6 +1,6 @@
 # warm-sessions — 按会话保温 prompt cache
 
-> 状态：MVP 主路径已实现（enable / timer / ping / 证据锚点 / compaction / off / 命中率 miss），剩余细节见 `local/TODO.md`。实现为 WarmBus 两级队列 + 命名 handler；设计已用两轮真实探针校准。
+> 状态：MVP 主路径已实现（enable / timer / ping / 证据锚点 / compaction / off / 命中率 miss），剩余细节见 `local/TODO.md`。实现为 WarmBus 双层队列（入口队列 + 会话队列）+ 命名 handler；设计已用两轮真实探针校准。
 
 ## 目标
 
@@ -66,28 +66,37 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 | Stopped | 已开启，但缓存无法证明存活 | 无 | 💤 |
 | Off | 未开启，或已关闭/归档 | 无 | 无标记 |
 
-## 架构：WarmBus + 会话内置队列
+## 架构：WarmBus 双层队列
 
 ```text
-生产者（hook / 事件订阅 / timer / ping）
-  → bus.emit(draft: EventDraft)
-  → incoming
-  → bus.route（同步，微任务）：warm 存在且 session 存在才投递
-  → session.events（每会话 FIFO）
-  → bus.consume(warm, session)（异步）
+生产者（hook / 事件订阅 / timer / ping / command）
+  → command: emitIntent(emit, payload)     // 命令侧：塞入 done，返回可 await 的结果
+  → bus.emit(draft: EventDraft)            // 同步入队，返回 void
+  → incoming                              // 第一层：无差别入口
+  → bus.route（同步，微任务）：按 sessionId 找 / 建会话队列
+  → SessionQueue.events                   // 第二层：每会话 FIFO，独立于 WarmSession
+  → bus.consume(queue)（异步，每会话一个消费者）
   → handle(event) → handlers[type]
 ```
 
-生产者只投递纯数据，不持有 runtime，也不做 I/O。hook 返回时消费者还没开始工作。
+- 操作事件（`intent.*`、`session.*`）没有队列时会创建；事实事件只投已有队列。
+- 命令用 `emitIntent` 把 `done` 塞进 `intent.enable` / `intent.disable` payload，再 `await` handler 结果。
+- 会话队列独立于运行时：会话关闭后，队列里剩下的事件仍会被消费。
 
 ### 术语
 
 | 项 | 含义 |
 | --- | --- |
-| `WarmBus` | 模块级：`warms` 注册表 + `incoming` + `routing` |
-| `EventDraft` | `{ warmId, sessionId, at? } & payload`，`emit` 的入参 |
+| `WarmBus` | 模块级：`warms` 注册表 + `incoming` + `queues` |
+| `EventScope` | `{ warmId, sessionId, at? }`，事件路由字段，可整体绑定 |
+| `EventDraft` | `EventScope & payload`，`emit` 的入参 |
 | `Event` | `{ id, warmId, sessionId, at } & payload` |
-| `WarmSession` | `state` + `events` + `running` + timer + 写链；会话与队列同生同灭 |
+| `SessionQueue` | 按 `sessionID` 的会话队列：`events` + `running`；与 `WarmSession` 分开 |
+| `WarmSession` | `state` + timer + 写链 + `closed`；不再持有队列 |
+| `bind(scope)` | 绑定路由字段（`warmId` / `sessionId` / 可选 `at`），返回 `(payload) => void`；`at` 缺省由 `emit` 补 `Date.now()` |
+| `emitIntent` | 命令侧：给 `intent.*` payload 塞入 `done`，返回可 `await` 的 Promise |
+| `settleDone` | handler 侧：执行意图逻辑并结算 `done`；与 `emitIntent` 成对 |
+| `done` | 仅 `intent.enable` / `intent.disable` 的 payload：`{ resolve, reject }` |
 | handler | 只接收 `event`，内部从 `warms` / `sessions` 解析 |
 
 ### 事件契约
@@ -101,19 +110,21 @@ type Event = {
 } & EventPayload
 ```
 
-业务事件只有：
+业务事件：
 
 ```text
-intent.enable / intent.disable
+intent.enable / intent.disable                     // 操作：payload 带 done
+session.archived / session.deleted / session.moved // 生命周期：操作
 request.started / request.succeeded / request.failed
 compaction.started
 timer.fired
 ping.succeeded / ping.failed
 ```
 
-`archived` / `deleted` / `moved` 不再进入事件队列：它们改变“管理关系”，由事件适配器直接处理。
-
-`bus.emit` 负责补齐 `at` 和 `id`，id 只用于日志和排障，不做去重。
+- 操作事件：没有会话队列时会创建；命令等待 `done`。
+- 事实事件：只投已有队列，没有就丢弃。
+- 生命周期事件也进入会话队列，由 handler 统一处理，不再直接调用适配器函数。
+- `bus.emit` 负责补齐 `at` 和 `id`，id 只用于日志和排障，不做去重。
 
 ### Handler
 
@@ -123,42 +134,58 @@ type HandlerTable = {
 }
 ```
 
-- handler 全部异步，签名只有 `event`；
-- 会话不存在时 `route` 已经丢弃，handler 不再创建或补齐；
+- handler 签名只接收 `event`；
+- 队列在进入 handler 之前不做 warm / session 检查，所有已入队事件都交给 handler；
+- 事实 handler 用 `contextOf` 解析，拿不到就 no-op；生命周期 handler 用 `warmOf`，拿不到就 return；
+- `intent.enable` / `intent.disable` 的 handler 用 `settleDone` 包住完整逻辑：成功 resolve，抛错 reject `done`；命令侧用 `emitIntent` 造同一条结果通道，二者成对；
 - 每条事件在 `consume` 里单独 try/catch，失败不打断后续。
 
 ### 持久化边界
 
 | 类别 | 例子 | 方式 |
 | --- | --- | --- |
-| 用户意图 / 终态 | `enabled`、删除、归档 | 在命令 / 适配器里同步写透 |
-| 派生证据 | `anchor` | 走写链，可异步、可丢 |
+| 用户意图 / 终态 | `enabled`、删除、归档 | 在 handler 里同步写透；命令等待 `done` |
+| 派生证据 | ping 的 `anchor` | 走写链，可异步、可丢 |
 
-卸载时不需要排空队列：用户意图已经落盘，剩下的运行时迁移可以丢弃。
+`intent.enable` handler 把清理后的快照（`enabled` + 可用锚点）一次同步写透，不经过写链；ping 产生的锚点仍走写链，允许异步和丢失。
+
+卸载时不等队列排空：注册表注销后，剩余事件继续由 handler 收尾（intent 会结算 `done`），运行时迁移失败只记日志。
 
 ### 会话与队列的生命周期
 
-**会话对象存在 ⇔ 归本实例管理且 enabled ⇔ 队列存在。**
+**会话对象存在 ⇔ 归本实例管理且 enabled。会话队列按 `sessionID` 独立存在。**
 
 | 时机 | 动作 |
 | --- | --- |
 | 启动 scan 到 enabled | 读事实 → `createSession` |
-| `/keep-warm` | 写盘 → `createSession` → 投 `intent.enable` |
-| move 目标 | 读事实 → `createSession` |
-| off | 落盘 → `closeSession` |
-| 归档 | 落盘 → `closeSession` |
-| 删除 | 删记录 → `closeSession` |
-| move 源 | `closeSession` |
-| 插件卸载 | 清 timer、flush 写链、注销 |
+| `/keep-warm` | `emitIntent` 投 `intent.enable` 并等待 → handler：写盘 → `createSession` → `applyFacts` → `resume` |
+| move | `session.moved` handler：关旧运行时 → 目标实例 `restoreSession` |
+| off | `emitIntent` 投 `intent.disable` 并等待 → handler：落盘 → `deactivate` + `closeSession` |
+| 归档 | `session.archived` handler：落盘 → `deactivate` + `closeSession` |
+| 删除 | `session.deleted` handler：删记录 → `closeSession` |
+| 插件卸载 | 清 timer、flush 写链、注销；队列里剩余事件继续由 handler 收尾 |
 
 事实读取失败就不创建；没有占位、没有 hydrate、没有重试。
 
 ### 每会话串行
 
-- 同一会话一个 FIFO、一个消费者；跨会话在 `await` 处交错。
-- `warm.sessions.has(sessionId)` 表示当前实例负责这个会话。
+- 会话队列按 `sessionID` 一个 FIFO、一个消费者；跨会话在 `await` 处交错。
+- `warm.sessions.has(sessionId)` 表示当前实例负责这个会话的运行时。
 - 版本 `version` 仍然按会话维护，用来丢弃过期的 timer / ping 结果。
 - 这不是事件溯源：不持久化事件日志，不支持 replay。
+
+### 为什么保留 WarmBus
+
+WarmBus 的本质是 per-session 队列：同一会话的事件按 FIFO 串行处理，跨会话在 `await` 处交错。handler 全是同步的今天，串行性暂时不体现在并发上；但结构本身定义了单写通道，一旦某个 handler 需要 `await`，同会话也不会重叠。
+
+- **切分**：生产者（hook / 事件订阅 / timer / ping / command）只产生事实与意图，不持有状态机；handler 做迁移，I/O 在 handler 内按操作需要执行。
+- **故障隔离**：`consume` 对每条事件单独 try/catch；一条失败只记日志，后续事件和其他会话继续，异常不会回传给生产者。
+- **统一投递**：所有事件走同一条入口，操作和事实共用会话队列，顺序由 FIFO 决定。
+- **结果通道**：只有 intent 事件的 payload 带 `done`，由 handler 结算；队列本身不认识结果。
+
+它不提供事务语义：handler 改到一半抛错，留下的仍是半截状态；也不提供并发正确性，那由 `enabled` / `pendingAt` / `version` 和会话存在性判断保证。
+
+保留的前提是三条契约：`emit` 同步、零 I/O、不抛错；handler 短小、尽量不抛；异常必须记录，不能静默吞掉。边界为功能服务；如果某天它开始逼着功能变形，再重新评估。
 
 ### 实例与 location
 
@@ -166,7 +193,7 @@ type HandlerTable = {
 
 - 进程之间不共享事件和 hook，只共享 storage；
 - 同一 location 同时只有一个插件实例：reload 是 `cleanup → setup` 串行，2026-12-07 在 v2.4.5 上实测，间隔 1~6ms，没有重叠；
-- 因此 ownership 不需要跨实例协商。`warm.sessions` 里有这个会话，就等于本实例在负责它（off / stopped / archived 也保留）。
+- 因此 ownership 不需要跨实例协商。`warm.sessions` 里有这个会话，就等于本实例在负责它（enabled 的会话才保留，off / archived 会关闭）。
 
 唯一的资格判断是 location：实例的 `ctx.location.directory` 必须等于 session 当前的 `info.location.directory`。hook 和 step 事件都按 location 投递，别的 location 的实例看不见真实请求，也不该保温。
 
@@ -185,11 +212,11 @@ type HandlerTable = {
 1. 启动 scan 读取所有 enabled 的持久化快照。
 2. 对每个 session 读 `session.get`：父会话跳过；`location` 与实例不一致跳过；已归档写 `enabled:false` 并保留 anchor。
 3. 读 `session.context` 得到真实锚点和最新 completed compaction。assistant 必须成功结束，或失败/中断但确实上报了 tokens；中断请求的 `tokens` 通常是 `null`，必须跳过。
-4. 直接应用状态（`applyFacts` + `resume`），不经过事件队列；恢复不是事件。
+4. 恢复直接应用状态（`applyFacts` + `resume`），不经过事件队列；恢复不是事件。
 5. 能排期就 `setTimer(锚点 + 间隔)`，否则进入 Stopped。
-6. `/keep-warm` 校验父会话、归档和 location，**同步写透** `enabled:true`，打开队列，再投递带 facts 的 `intent.enable`。
+6. `/keep-warm` 用 `emitIntent` 投 `intent.enable` 并等待结果；handler 校验父会话、归档和 location，把清理后的快照（`enabled` + 可用锚点）**同步写透**，再 `createSession` → `applyFacts` → `resume`。
 
-开启命令只做判断，不伪造锚点、不立即 ping。
+开启命令不伪造锚点、不立即 ping。
 
 ### timer
 
@@ -237,12 +264,13 @@ compaction 结束后前缀已经换了，旧缓存不再代表当前上下文：
 
 move 只涉及 location 资格，不涉及所有权协商：
 
-- 源实例收到 `session.moved` 后关闭自己的 runtime、取消 timer；
-- 目标 location 的实例收到同一事件后先 `session.get`；projector 已提交，`location.directory` 已是新值；
-- 源实例此后 `info.location.directory !== 自己的 location`，即使 moved 事件没到，下一次 timer 里的 location 校验也会让它停下；
+- `session.moved` 是一个操作事件，进入该会话的队列；源实例和目标实例都会收到。
+- handler 先 `session.get`，拿到新 location；找到该 location 的实例作为目标。
+- 关闭其他实例上的 runtime 和 timer；目标实例读 stored，enabled 就 `restoreSession`。
+- 两边各执行一次时，后到的事件看到目标已有会话就自然 no-op。
 - 不需要解析事件方向，也不需要请求对方释放。
 
-同一进程内，`session.moved` 会同时投给旧 location 和新 location 的实例，所以两边都会看到。
+同一进程内，`session.moved` 会同时投给旧 location 和新 location 的实例，所以两边都会看到；会话队列按 `sessionID` 共享，两个事件串行执行。
 
 ## 停止判据
 
@@ -349,7 +377,7 @@ session:<sessionID> -> {
 - 不持久化 stop reason、窗口锚点、统计字段、事件日志。
 - 启动时 `scan` 前缀 `session:`，跳过 disabled 记录；enabled 记录经 location 校验后直接恢复。
 - 如果 context 里没有请求锚点，持久化的 ping 锚点作废（可能属于旧前缀）。
-- 会话删除时删除 key，并结束该会话的队列和 timer；归档按 Off 处理。
+- 会话删除时删除 key，并结束该会话的 timer；会话队列在空且无运行时后回收；归档按 Off 处理。
 
 ### 会话聚合状态
 
@@ -385,7 +413,7 @@ MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 - synthetic 消息提示（会改变上下文前缀）。
 - 持久化 stop reason。
 
-旧实现的 1700 行不是这次设计的基础；这次只保留“缓存锚点 + WarmBus 两级队列 + 命名 handler”。
+旧实现的 1700 行不是这次设计的基础；这次只保留“缓存锚点 + WarmBus 双层队列 + 命名 handler”。
 
 ## 验证方式：一次性探针
 
@@ -477,7 +505,8 @@ off 后标题：warm-real-deepseek（标记移除）
 - `/keep-warm off` 保留 tombstone；归档等于 Off；删除会清理。
 - ping 永远不与真实请求并发。
 - 只处理顶层会话。
-- 同一会话的事件按 FIFO 串行处理；handler 同步执行，长 I/O 脱离队列；不同会话互不阻塞。
-- 命令关闭和归档走同一条 disable 分支；旧 ping 结果带状态版本，重排后不会污染新状态。
+- 同一会话的事件按 FIFO 串行处理；操作事件内的 I/O 属于该操作，ping 的 `generate` 不占队列；不同会话互不阻塞。
+- 命令等待 intent handler 完成：校验失败回传给命令，成功时 timer 已排好；会话关闭后，已在队列里的 intent 事件仍会执行并结算 `done`。
+- 命令关闭和归档都走 `deactivate` + `closeSession`；旧 ping 结果带状态版本，重排后不会污染新状态。
 - 中断/失败的 assistant 没有 tokens 时，不作为缓存证据；`request.started` 不刷新锚点，只有 `request.succeeded` 带 tokens 才刷新。
 - reload 重叠期间重复的 eventID 只处理一次；旧实例的 timer 不会在新实例上生效。

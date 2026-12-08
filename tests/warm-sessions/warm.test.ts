@@ -393,6 +393,13 @@ describe("warm-sessions", () => {
     })
   })
 
+  test("实例关闭时，排队中的 enable 命令失败", async () => {
+    const fake = await createFake({ messages: [], getDelayMs: 100 })
+    const pending = fake.command()
+    await fake.cleanup()
+    await expect(pending).rejects.toThrow("实例已关闭")
+  })
+
   test("启动时发现归档会话会写 tombstone", async () => {
     const created = Date.now()
     let fake: Awaited<ReturnType<typeof createFake>> | undefined
