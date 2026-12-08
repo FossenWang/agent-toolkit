@@ -166,17 +166,47 @@ describe("warm-sessions", () => {
     })
   })
 
-  test("off 保留 tombstone 并去掉标题标记", async () => {
+  test("off 时锚点仍有效则保留 tombstone，并去掉标题标记", async () => {
     const created = Date.now()
-    await withFake({ messages: [assistant(created)], interval: "30ms", duration: "1h" }, async (fake) => {
-      await fake.command()
-      await waitFor(() => fake.generated >= 1)
-      await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
+    await withFake(
+      {
+        messages: [assistant(created)],
+        initial: { [key]: { enabled: true, anchor: anchorOf(created) } },
+        interval: "1h",
+        duration: "1h",
+      },
+      async (fake) => {
+        await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
 
-      await fake.command("off")
-      await waitFor(async () => (await stored(fake))?.enabled === false)
-      await waitFor(() => fake.updates.some((update) => update.title === ""))
+        await fake.command("off")
+        await waitFor(async () => (await stored(fake))?.enabled === false)
+        await waitFor(() => fake.updates.some((update) => update.title === ""))
+      },
+    )
+  })
+
+  test("启动时按锚点寿命清理 tombstone", async () => {
+    const fresh = await createFake({
+      messages: [],
+      initial: { [key]: { enabled: false, anchor: anchorOf(Date.now()) } },
+      interval: "5m",
     })
+    try {
+      expect((await stored(fresh))?.enabled).toBe(false)
+    } finally {
+      await fresh.cleanup()
+    }
+
+    const stale = await createFake({
+      messages: [],
+      initial: { [key]: { enabled: false, anchor: anchorOf(Date.now() - 10 * 60_000) } },
+      interval: "5m",
+    })
+    try {
+      expect(await stored(stale)).toBeUndefined()
+    } finally {
+      await stale.cleanup()
+    }
   })
 
   test("重启恢复：tombstone 不恢复，enabled 会话重新排期", async () => {
@@ -409,18 +439,15 @@ describe("warm-sessions", () => {
     }
   })
 
-  test("cleanup 会先把已入队的 off 写入落盘", async () => {
+  test("off 没有可复用锚点时直接删除记录", async () => {
     const shared = createStorage()
-    const created = Date.now()
-    const fake = await createFake({ messages: [assistant(created)], interval: "1h", duration: "1h", storage: shared })
+    const fake = await createFake({ messages: [], interval: "1h", duration: "1h", storage: shared })
     await fake.command()
     await waitFor(async () => (await stored(fake))?.enabled === true)
 
     await fake.command("off")
+    expect(await shared.get(key)).toBeUndefined()
     await fake.cleanup()
-
-    const record = (await shared.get(key)) as { enabled?: boolean } | undefined
-    expect(record?.enabled).toBe(false)
   })
 
   test("move 后源实例停止，目标 location 接管", async () => {
