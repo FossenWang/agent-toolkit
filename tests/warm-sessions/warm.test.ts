@@ -50,6 +50,14 @@ describe("warm-sessions", () => {
     })
   })
 
+  test("测试期捕获插件日志", async () => {
+    await withFake({ messages: [] }, async (fake) => {
+      await fake.command()
+      await waitFor(() => fake.logs.length > 0)
+      expect(fake.logs.some(([tag]) => tag === "[warm-sessions]")).toBe(true)
+    })
+  })
+
   test("有近期真实请求时按锚点排期并 ping", async () => {
     const created = Date.now()
     await withFake({ messages: [assistant(created)], interval: "30ms", duration: "1h" }, async (fake) => {
