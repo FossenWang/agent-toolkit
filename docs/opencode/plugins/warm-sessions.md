@@ -70,17 +70,17 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 
 ```text
 生产者（hook / 事件订阅 / timer / ping / command）
-  → command: emitIntent(emit, payload)     // 命令侧：塞入 done，返回可 await 的结果
+  → command: emitIntent(emit, payload)     // 命令侧：塞入 settle，返回可 await 的结果
   → bus.emit(draft: EventDraft)            // 同步入队，返回 void
   → incoming                              // 第一层：无差别入口
   → bus.route（同步，微任务）：按 sessionId 找 / 建会话队列
   → SessionQueue.events                   // 第二层：每会话 FIFO，独立于 WarmSession
   → bus.consume(queue)（异步，每会话一个消费者）
-  → handle(event) → handlers[type]
+  → handlers[event.type](event)
 ```
 
 - 操作事件（`intent.*`、`session.*`）没有队列时会创建；事实事件只投已有队列。
-- 命令用 `emitIntent` 把 `done` 塞进 `intent.enable` / `intent.disable` payload，再 `await` handler 结果。
+- 命令用 `emitIntent` 把 `settle` 塞进 `intent.enable` / `intent.disable` payload，再 `await` handler 结果。
 - 会话队列独立于运行时：会话关闭后，队列里剩下的事件仍会被消费。
 
 ### 术语
@@ -94,9 +94,9 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 | `SessionQueue` | 按 `sessionID` 的会话队列：`events` + `running`；与 `WarmSession` 分开 |
 | `WarmSession` | `state` + timer + 写链 + `closed`；不再持有队列 |
 | `bind(scope)` | 绑定路由字段（`warmId` / `sessionId` / 可选 `at`），返回 `(payload) => void`；`at` 缺省由 `emit` 补 `Date.now()` |
-| `emitIntent` | 命令侧：给 `intent.*` payload 塞入 `done`，返回可 `await` 的 Promise |
-| `settleDone` | handler 侧：执行意图逻辑并结算 `done`；与 `emitIntent` 成对 |
-| `done` | 仅 `intent.enable` / `intent.disable` 的 payload：`{ resolve, reject }` |
+| `emitIntent` | 命令侧：给 `intent.*` payload 塞入 `settle`，返回可 `await` 的 Promise |
+| `Handler<E>` | 事件 handler 类型：`(event: E) => Promise<void>` |
+| `settle` | 仅 intent payload：`<E>(this: E, handler: Handler<E>) => Promise<void>`，执行 handler 并结算命令 Promise |
 | handler | 只接收 `event`，内部从 `warms` / `sessions` 解析 |
 
 ### 事件契约
@@ -113,7 +113,7 @@ type Event = {
 业务事件：
 
 ```text
-intent.enable / intent.disable                     // 操作：payload 带 done
+intent.enable / intent.disable                     // 操作：payload 带 settle
 session.archived / session.deleted / session.moved // 生命周期：操作
 request.started / request.succeeded / request.failed
 compaction.started
@@ -121,7 +121,7 @@ timer.fired
 ping.succeeded / ping.failed
 ```
 
-- 操作事件：没有会话队列时会创建；命令等待 `done`。
+- 操作事件：没有会话队列时会创建；命令等待 `settle` 结算。
 - 事实事件：只投已有队列，没有就丢弃。
 - 生命周期事件也进入会话队列，由 handler 统一处理，不再直接调用适配器函数。
 - `bus.emit` 负责补齐 `at` 和 `id`，id 只用于日志和排障，不做去重。
@@ -137,19 +137,19 @@ type HandlerTable = {
 - handler 签名只接收 `event`；
 - 队列在进入 handler 之前不做 warm / session 检查，所有已入队事件都交给 handler；
 - 事实 handler 用 `contextOf` 解析，拿不到就 no-op；生命周期 handler 用 `warmOf`，拿不到就 return；
-- `intent.enable` / `intent.disable` 的 handler 用 `settleDone` 包住完整逻辑：成功 resolve，抛错 reject `done`；命令侧用 `emitIntent` 造同一条结果通道，二者成对；
+- `intent.enable` / `intent.disable` 的 handler 通过 `event.settle(runIntentX)` 结算：`settle` 用当前事件执行 handler，成功 resolve、抛错 reject 命令的 Promise；命令侧用 `emitIntent` 造同一条结果通道；
 - 每条事件在 `consume` 里单独 try/catch，失败不打断后续。
 
 ### 持久化边界
 
 | 类别 | 例子 | 方式 |
 | --- | --- | --- |
-| 用户意图 / 终态 | `enabled`、删除、归档 | 在 handler 里同步写透；命令等待 `done` |
+| 用户意图 / 终态 | `enabled`、删除、归档 | 在 handler 里同步写透；命令等待 `settle` |
 | 派生证据 | ping 的 `anchor` | 走写链，可异步、可丢 |
 
 `intent.enable` handler 把清理后的快照（`enabled` + 可用锚点）一次同步写透，不经过写链；ping 产生的锚点仍走写链，允许异步和丢失。
 
-卸载时不等队列排空：注册表注销后，剩余事件继续由 handler 收尾（intent 会结算 `done`），运行时迁移失败只记日志。
+卸载时不等队列排空：注册表注销后，剩余事件继续由 handler 收尾（intent 会结算 `settle`），运行时迁移失败只记日志。
 
 ### 会话与队列的生命周期
 
@@ -181,7 +181,7 @@ WarmBus 的本质是 per-session 队列：同一会话的事件按 FIFO 串行�
 - **切分**：生产者（hook / 事件订阅 / timer / ping / command）只产生事实与意图，不持有状态机；handler 做迁移，I/O 在 handler 内按操作需要执行。
 - **故障隔离**：`consume` 对每条事件单独 try/catch；一条失败只记日志，后续事件和其他会话继续，异常不会回传给生产者。
 - **统一投递**：所有事件走同一条入口，操作和事实共用会话队列，顺序由 FIFO 决定。
-- **结果通道**：只有 intent 事件的 payload 带 `done`，由 handler 结算；队列本身不认识结果。
+- **结果通道**：只有 intent 事件的 payload 带 `settle`，由 handler 调用并结算；队列本身不认识结果。
 
 它不提供事务语义：handler 改到一半抛错，留下的仍是半截状态；也不提供并发正确性，那由 `enabled` / `pendingAt` / `version` 和会话存在性判断保证。
 
@@ -506,7 +506,7 @@ off 后标题：warm-real-deepseek（标记移除）
 - ping 永远不与真实请求并发。
 - 只处理顶层会话。
 - 同一会话的事件按 FIFO 串行处理；操作事件内的 I/O 属于该操作，ping 的 `generate` 不占队列；不同会话互不阻塞。
-- 命令等待 intent handler 完成：校验失败回传给命令，成功时 timer 已排好；会话关闭后，已在队列里的 intent 事件仍会执行并结算 `done`。
+- 命令等待 intent handler 完成：校验失败回传给命令，成功时 timer 已排好；会话关闭后，已在队列里的 intent 事件仍会执行并结算 `settle`。
 - 命令关闭和归档都走 `deactivate` + `closeSession`；旧 ping 结果带状态版本，重排后不会污染新状态。
 - 中断/失败的 assistant 没有 tokens 时，不作为缓存证据；`request.started` 不刷新锚点，只有 `request.succeeded` 带 tokens 才刷新。
 - reload 重叠期间重复的 eventID 只处理一次；旧实例的 timer 不会在新实例上生效。

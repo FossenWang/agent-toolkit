@@ -82,14 +82,15 @@ type SessionState = {
   version: number
 }
 
-type Done = {
-  resolve: () => void
-  reject: (error: unknown) => void
-}
+/** 事件 handler 类型。 */
+type Handler<E> = (event: E) => Promise<void>
+
+/** 命令结果通道：用当前事件跑 handler，并结算命令的 Promise。 */
+type Settle = <E>(this: E, handler: Handler<E>) => Promise<void>
 
 type EventPayload =
-  | { type: "intent.enable"; done: Done }
-  | { type: "intent.disable"; done: Done }
+  | { type: "intent.enable"; settle: Settle }
+  | { type: "intent.disable"; settle: Settle }
   | { type: "session.archived" }
   | { type: "session.deleted" }
   | { type: "session.moved" }
@@ -231,7 +232,7 @@ export class WarmBus {
       while (queue.events.length > 0) {
         const event = queue.events.shift()!
         try {
-          await handle(event)
+          await (handlers[event.type] as Handler<Event>)(event)
         } catch (error) {
           log("handler_failed", { id: event.id, type: event.type, error: String(error) })
         }
@@ -638,28 +639,28 @@ function deactivate(warm: WarmPlugin, session: WarmSession, reason: "off" | "arc
 // ------------------------------------------------------------------ handlers
 
 type HandlerTable = {
-  [K in EventType]: (event: EventOf<K>) => Promise<void>
+  [K in EventType]: Handler<EventOf<K>>
 }
 
-/** 需要等待结果的命令事件（不含 done）。 */
+/** 需要等待结果的命令事件（不含 settle）。 */
 type IntentPayload = { type: "intent.enable" } | { type: "intent.disable" }
 
-/** 命令侧：把 done 塞进事件，返回可 await 的结果。 */
+/** 命令侧：把 settle 塞进事件，返回可 await 的结果。 */
 function emitIntent(
   emit: (payload: EventPayload) => void,
   payload: IntentPayload,
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    emit({ ...payload, done: { resolve, reject } })
+    // this 就是调用 settle 的事件，handler 不必再重复传一次。
+    const settle: Settle = function <E>(this: E, handler: Handler<E>): Promise<void> {
+      return handler(this).then(resolve, reject)
+    }
+    emit({ ...payload, settle })
   })
 }
 
-/** handler 侧：run 成功即 resolve，抛错即 reject。 */
-const settleDone = (done: Done, run: () => Promise<void>): Promise<void> =>
-  run().then(done.resolve, done.reject)
-
 function onIntentEnable(event: EventOf<"intent.enable">): Promise<void> {
-  return settleDone(event.done, () => runIntentEnable(event))
+  return event.settle(runIntentEnable)
 }
 
 async function runIntentEnable(event: EventOf<"intent.enable">): Promise<void> {
@@ -715,7 +716,7 @@ async function runIntentEnable(event: EventOf<"intent.enable">): Promise<void> {
 }
 
 function onIntentDisable(event: EventOf<"intent.disable">): Promise<void> {
-  return settleDone(event.done, () => runIntentDisable(event))
+  return event.settle(runIntentDisable)
 }
 
 async function runIntentDisable(event: EventOf<"intent.disable">): Promise<void> {
@@ -866,11 +867,6 @@ const handlers: HandlerTable = {
   "timer.fired": onTimerFired,
   "ping.succeeded": onPingSucceeded,
   "ping.failed": onPingFailed,
-}
-
-async function handle(event: Event): Promise<void> {
-  const handler = handlers[event.type] as (event: Event) => Promise<void>
-  await handler(event)
 }
 
 // ------------------------------------------------------------------ 适配器
