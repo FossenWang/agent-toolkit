@@ -16,18 +16,13 @@ const assistant = (created: number, tokens: typeof usage | null = usage) => ({
   model: { id: "model", providerID: "provider" },
 })
 
-type Anchor = { at: number; input: number; read: number; write: number }
+type Anchor = number
 
-const anchorOf = (at: number, tokens = usage): Anchor => ({
-  at,
-  input: tokens.input,
-  read: tokens.cache.read,
-  write: tokens.cache.write,
-})
+const anchorOf = (at: number): Anchor => at
 
 const stored = async (fake: Awaited<ReturnType<typeof createFake>>) => {
   return (await fake.storage.get(key)) as
-    | { enabled?: boolean; anchor?: Anchor }
+    | { enabled?: boolean; pingAnchorAt?: Anchor }
     | undefined
 }
 
@@ -39,6 +34,51 @@ const withFake = async (options: FakeOptions, body: (fake: Awaited<ReturnType<ty
     await fake.cleanup()
   }
 }
+
+type Fake = Awaited<ReturnType<typeof createFake>>
+
+let eventSeq = 0
+const eventID = () => `evt_test_${++eventSeq}`
+
+const stepStarted = (fake: Fake, started = Date.now()) =>
+  fake.run({
+    id: eventID(),
+    type: "session.step.started",
+    data: { sessionID, assistantMessageID: "msg_assistant", started },
+  })
+
+const stepStreamed = (fake: Fake) =>
+  fake.run({
+    id: eventID(),
+    type: "session.step.streamed",
+    data: { sessionID, assistantMessageID: "msg_assistant" },
+  })
+
+const stepEnded = (fake: Fake, tokens: typeof usage) =>
+  fake.run({
+    id: eventID(),
+    type: "session.step.ended",
+    data: { sessionID, assistantMessageID: "msg_assistant", tokens },
+  })
+
+const stepFailed = (fake: Fake, tokens?: typeof usage) =>
+  fake.run({
+    id: eventID(),
+    type: "session.step.failed",
+    data: {
+      sessionID,
+      assistantMessageID: "msg_assistant",
+      error: { type: "aborted" },
+      ...(tokens === undefined ? {} : { tokens }),
+    },
+  })
+
+const compactionStarted = (fake: Fake) =>
+  fake.run({
+    id: eventID(),
+    type: "session.compaction.started",
+    data: { sessionID },
+  })
 
 describe("warm-sessions", () => {
   test("空会话开启后落 Stopped(no_request)，不发 ping", async () => {
@@ -63,7 +103,7 @@ describe("warm-sessions", () => {
     await withFake({ messages: [assistant(created)], interval: "30ms", duration: "1h" }, async (fake) => {
       await fake.command()
       await waitFor(() => fake.generated >= 1)
-      await waitFor(async () => typeof (await stored(fake))?.anchor?.at === "number")
+      await waitFor(async () => typeof (await stored(fake))?.pingAnchorAt === "number")
       await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
     })
   })
@@ -138,8 +178,9 @@ describe("warm-sessions", () => {
       await fake.command()
       await waitFor(() => fake.updates.some((update) => update.title === "💤"))
 
-      await fake.hook("context", { sessionID, messages: [{ id: "msg_user_1" }] })
-      await fake.run({ id: "evt_step_1", type: "session.step.ended", data: { sessionID, tokens: usage } })
+      await stepStarted(fake)
+      await stepStreamed(fake)
+      await stepEnded(fake, usage)
 
       await waitFor(() => fake.generated >= 1)
       await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
@@ -151,8 +192,9 @@ describe("warm-sessions", () => {
       await fake.command()
       await waitFor(() => fake.updates.some((update) => update.title === "💤"))
 
-      await fake.hook("context", { sessionID, messages: [{ id: "msg_user_2" }] })
-      await fake.run({ id: "evt_step_2", type: "session.step.failed", data: { sessionID, error: { type: "aborted" } } })
+      await stepStarted(fake)
+      await stepStreamed(fake)
+      await stepFailed(fake)
 
       await Bun.sleep(100)
       expect(fake.generated).toBe(0)
@@ -166,7 +208,7 @@ describe("warm-sessions", () => {
       await fake.command()
       await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
 
-      await fake.hook("compaction", { sessionID, messages: [{ id: "msg_compaction" }] })
+      await compactionStarted(fake)
       await waitFor(() => fake.updates.some((update) => update.title === "💤"))
 
       await Bun.sleep(100)
@@ -179,7 +221,7 @@ describe("warm-sessions", () => {
     await withFake(
       {
         messages: [assistant(created)],
-        initial: { [key]: { enabled: true, anchor: anchorOf(created) } },
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created) } },
         interval: "1h",
         duration: "1h",
       },
@@ -196,7 +238,7 @@ describe("warm-sessions", () => {
   test("启动时按锚点寿命清理 tombstone", async () => {
     const fresh = await createFake({
       messages: [],
-      initial: { [key]: { enabled: false, anchor: anchorOf(Date.now()) } },
+      initial: { [key]: { enabled: false, pingAnchorAt: anchorOf(Date.now()) } },
       interval: "5m",
     })
     try {
@@ -207,7 +249,7 @@ describe("warm-sessions", () => {
 
     const stale = await createFake({
       messages: [],
-      initial: { [key]: { enabled: false, anchor: anchorOf(Date.now() - 10 * 60_000) } },
+      initial: { [key]: { enabled: false, pingAnchorAt: anchorOf(Date.now() - 10 * 60_000) } },
       interval: "5m",
     })
     try {
@@ -222,7 +264,7 @@ describe("warm-sessions", () => {
     await withFake(
       {
         messages: [assistant(created)],
-        initial: { [key]: { enabled: true, anchor: anchorOf(created) } },
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created) } },
         interval: "30ms",
         duration: "1h",
       },
@@ -237,7 +279,7 @@ describe("warm-sessions", () => {
     await withFake(
       {
         messages: [assistant(created)],
-        initial: { [key]: { enabled: false, anchor: anchorOf(created) } },
+        initial: { [key]: { enabled: false, pingAnchorAt: anchorOf(created) } },
         interval: "20ms",
         duration: "1h",
       },
@@ -248,7 +290,7 @@ describe("warm-sessions", () => {
     )
   })
 
-  test("重启恢复后使用持久化的 ping 锚点作为部分 miss 基线", async () => {
+  test("重启恢复后按 ping 自命中率判定 miss", async () => {
     const created = Date.now()
     await withFake(
       {
@@ -256,12 +298,12 @@ describe("warm-sessions", () => {
         initial: {
           [key]: {
             enabled: true,
-            anchor: { at: created + 10, input: 100, read: 1000, write: 0 },
+            pingAnchorAt: created + 10,
           },
         },
         interval: "40ms",
         duration: "1h",
-        usage: { input: 100, output: 1, reasoning: 0, cache: { read: 700, write: 0 } },
+        usage: { input: 300, output: 1, reasoning: 0, cache: { read: 700, write: 0 } },
       },
       async (fake) => {
         await waitFor(() => fake.generated >= 1)
@@ -279,7 +321,7 @@ describe("warm-sessions", () => {
         await fake.command()
         // enable 自己会 get 一次；等到 timer 也进入 session.get（慢 get 还没返回）再取消。
         await waitFor(() => fake.getCount >= baseline + 2, 5000)
-        await fake.hook("compaction", { sessionID, messages: [{ id: "msg_compaction_race" }] })
+        await compactionStarted(fake)
         await waitFor(() => fake.updates.some((update) => update.title === "💤"), 3000)
         await Bun.sleep(900)
         expect(fake.generated).toBe(0)
@@ -305,21 +347,15 @@ describe("warm-sessions", () => {
         messages: [],
         interval: "40ms",
         duration: "1h",
-        usage: { input: 100, output: 1, reasoning: 0, cache: { read: 800, write: 0 } },
+        usage: { input: 300, output: 1, reasoning: 0, cache: { read: 700, write: 0 } },
       },
       async (fake) => {
         await fake.command()
         await waitFor(() => fake.updates.some((update) => update.title === "💤"))
 
-        await fake.hook("context", { sessionID, messages: [{ id: "msg_user_partial" }] })
-        await fake.run({
-          id: "evt_step_partial",
-          type: "session.step.ended",
-          data: {
-            sessionID,
-            tokens: { input: 100, output: 1, reasoning: 0, cache: { read: 1000, write: 0 } },
-          },
-        })
+        await stepStarted(fake)
+        await stepStreamed(fake)
+        await stepEnded(fake, { input: 100, output: 1, reasoning: 0, cache: { read: 1000, write: 0 } })
 
         await waitFor(() => fake.generated >= 1)
         await waitFor(() => fake.updates.some((update) => update.title === "💤"))
@@ -342,7 +378,7 @@ describe("warm-sessions", () => {
     )
   })
 
-  test("busy 时等 session.wait 再 ping", async () => {
+  test("busy 不阻止 ping，只拦 requestStreaming", async () => {
     const created = Date.now()
     await withFake(
       {
@@ -350,14 +386,26 @@ describe("warm-sessions", () => {
         interval: "20ms",
         duration: "1h",
         busy: created,
-        waitMs: 30,
       },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.waited >= 1)
         await waitFor(() => fake.generated >= 1)
       },
     )
+  })
+
+  test("失败但带 tokens 的 step 也刷新锚点并继续保温", async () => {
+    await withFake({ messages: [], interval: "30ms", duration: "1h" }, async (fake) => {
+      await fake.command()
+      await waitFor(() => fake.updates.some((update) => update.title === "💤"))
+
+      await stepStarted(fake)
+      await stepStreamed(fake)
+      await stepFailed(fake, usage)
+
+      await waitFor(() => fake.generated >= 1)
+      await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
+    })
   })
 
   test("只管理 session 所在 location 的会话", async () => {
@@ -414,11 +462,11 @@ describe("warm-sessions", () => {
     try {
       fake = await createFake({
         messages: [assistant(created)],
-        initial: { [key]: { enabled: true, anchor: anchorOf(created) } },
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created) } },
         archived: Date.now(),
       })
       await waitFor(async () => (await stored(fake!))?.enabled === false)
-      expect((await stored(fake))?.anchor).toBeDefined()
+      expect((await stored(fake))?.pingAnchorAt).toBeDefined()
     } finally {
       await fake?.cleanup()
     }
@@ -430,7 +478,7 @@ describe("warm-sessions", () => {
     try {
       fake = await createFake({
         messages: [assistant(created)],
-        initial: { [key]: { enabled: true, anchor: anchorOf(created) } },
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created) } },
         getError: new Error("database is busy"),
       })
       expect(await stored(fake)).toBeDefined()
@@ -445,7 +493,7 @@ describe("warm-sessions", () => {
     try {
       fake = await createFake({
         messages: [assistant(created)],
-        initial: { [key]: { enabled: true, anchor: anchorOf(created) } },
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created) } },
         getError: { _tag: "Session.NotFoundError", sessionID },
       })
       expect(await stored(fake)).toBeUndefined()
