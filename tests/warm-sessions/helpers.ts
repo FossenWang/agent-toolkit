@@ -56,9 +56,7 @@ export type FakeOptions = {
   /** 让 session.get 抛出指定错误（用于区分 404 与其它故障）。 */
   getError?: unknown
   busy?: number
-  idle?: number
   initial?: Record<string, unknown>
-  waitMs?: number
   getDelayMs?: number
   storage?: ReturnType<typeof memoryStorage>
 }
@@ -138,7 +136,6 @@ export const createFake = async (options: FakeOptions = {}) => {
   const commands = new Map<string, (input: any) => Promise<void>>()
   const updates: { sessionID: string; title?: string }[] = []
   let generated = 0
-  let waited = 0
   let gets = 0
   let title = options.title
 
@@ -151,7 +148,6 @@ export const createFake = async (options: FakeOptions = {}) => {
       created: 0,
       updated: 0,
       ...(options.busy === undefined ? {} : { busy: options.busy }),
-      ...(options.idle === undefined ? {} : { idle: options.idle }),
       ...(options.archived === undefined ? {} : { archived: options.archived }),
     },
     location: { directory: sessionLocation },
@@ -183,10 +179,6 @@ export const createFake = async (options: FakeOptions = {}) => {
     update: async (input: { sessionID: string; title?: string }) => {
       updates.push(input)
       if (input.title !== undefined) title = input.title
-    },
-    wait: async () => {
-      waited += 1
-      if (options.waitMs) await Bun.sleep(options.waitMs)
     },
   }
 
@@ -266,9 +258,6 @@ export const createFake = async (options: FakeOptions = {}) => {
     },
     get generated() {
       return generated
-    },
-    get waited() {
-      return waited
     },
     setSessionLocation: (directory: string) => {
       sessionLocation = directory

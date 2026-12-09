@@ -34,25 +34,18 @@ type WarmConfig = {
   minHitRate: number
 }
 
-type CacheAnchor = {
-  at: number
-  input: number
-  read: number
-  write: number
-}
-
 type StoredState = {
   enabled: boolean
-  /** 最后一次成功 ping 的缓存锚点。 */
-  anchor?: CacheAnchor
+  /** 最后一次成功 ping 的时间锚点。 */
+  pingAnchorAt?: number
 }
 
 type StopReason = "no_request" | "expired" | "idle" | "compacted" | "cache_miss" | "ping_failed"
 
 type PingMissLog = {
   read: number
-  expected: number
-  coverage: number
+  total: number
+  hit: number
   minHitRate: number
 }
 
@@ -66,17 +59,19 @@ type WarmWindow = {
 }
 
 type WarmthResult =
-  | { kind: "warm"; anchor: CacheAnchor }
+  | { kind: "warm"; at: number }
   | { kind: "stop"; reason: "no_request" | "idle" | "expired" }
 
 type SessionState = {
   enabled: boolean
-  /** 最后一次成功 ping 的缓存锚点；持久化。 */
-  pingAnchor?: CacheAnchor
-  /** 最近一次真实请求的缓存锚点；从 context / 事件重建，不持久化。 */
-  requestAnchor?: CacheAnchor
-  /** 已开始、尚未成功结束的真实请求；不持久化。 */
-  pendingAt?: number
+  /** 最后一次成功 ping 的时间锚点；持久化。 */
+  pingAnchorAt?: number
+  /** 最近一次有 usage 证据的真实请求时间锚点；从 context / 事件重建，不持久化。 */
+  requestAnchorAt?: number
+  /** 最近一次真实模型请求的 dispatch 时刻；Step.Started 写入。 */
+  lastRequestAt?: number
+  /** 响应体是否正在流式返回（Step.Started → Step.Streamed）；tool 相位不单独建模。 */
+  requestStreaming: boolean
   stopReason?: StopReason
   /** 状态版本：每次状态迁移递增，异步结果携带它判断是否过期。 */
   version: number
@@ -95,8 +90,9 @@ type EventPayload =
   | { type: "session.deleted" }
   | { type: "session.moved" }
   | { type: "request.started" }
+  | { type: "request.streamed" }
   | { type: "request.succeeded"; usage: TokenUsageInfo }
-  | { type: "request.failed" }
+  | { type: "request.failed"; usage?: TokenUsageInfo }
   | { type: "compaction.started" }
   | { type: "timer.fired" }
   | { type: "ping.succeeded"; version: number; usage: TokenUsageInfo }
@@ -287,71 +283,47 @@ const bus = new WarmBus()
 
 const keyOf = (sessionID: string) => `${SESSION_PREFIX}${sessionID}`
 
-const isCacheAnchor = (value: unknown): value is CacheAnchor => {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
-  const record = value as Record<string, unknown>
-  return (
-    typeof record.at === "number" &&
-    Number.isFinite(record.at) &&
-    typeof record.input === "number" &&
-    Number.isFinite(record.input) &&
-    typeof record.read === "number" &&
-    Number.isFinite(record.read) &&
-    typeof record.write === "number" &&
-    Number.isFinite(record.write)
-  )
-}
-
 const isStoredState = (value: unknown): value is StoredState => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false
   const record = value as Record<string, unknown>
   return (
-    typeof record.enabled === "boolean" && (record.anchor === undefined || isCacheAnchor(record.anchor))
+    typeof record.enabled === "boolean" &&
+    (record.pingAnchorAt === undefined ||
+      (typeof record.pingAnchorAt === "number" && Number.isFinite(record.pingAnchorAt)))
   )
 }
 
 /** 没有请求锚点时，持久化的 ping 锚点可能属于旧前缀，必须丢弃。 */
-const cleanStored = (stored: StoredState, requestAnchor: CacheAnchor | undefined): StoredState => ({
+const cleanStored = (stored: StoredState, requestAnchorAt: number | undefined): StoredState => ({
   enabled: stored.enabled,
-  ...(requestAnchor === undefined || stored.anchor === undefined ? {} : { anchor: stored.anchor }),
+  ...(requestAnchorAt === undefined || stored.pingAnchorAt === undefined
+    ? {}
+    : { pingAnchorAt: stored.pingAnchorAt }),
 })
 
 const snapshotOf = (state: SessionState): StoredState => ({
   enabled: state.enabled,
-  ...(state.pingAnchor === undefined ? {} : { anchor: state.pingAnchor }),
+  ...(state.pingAnchorAt === undefined ? {} : { pingAnchorAt: state.pingAnchorAt }),
 })
 
 /** 离线记录只值这个锚点：超过假定缓存寿命就没有保留价值。 */
-const anchorUsable = (
-  anchor: CacheAnchor | undefined,
-  config: WarmConfig,
-  now = Date.now(),
-): anchor is CacheAnchor => anchor !== undefined && now < anchor.at + config.intervalMs
+const anchorUsable = (anchorAt: number | undefined, config: WarmConfig, now = Date.now()): boolean =>
+  anchorAt !== undefined && now < anchorAt + config.intervalMs
 
-const effectiveCacheAnchor = (state: SessionState): CacheAnchor | undefined => {
-  const anchors = [state.requestAnchor, state.pingAnchor].filter(
-    (anchor): anchor is CacheAnchor => anchor !== undefined,
-  )
-  return anchors.length === 0 ? undefined : anchors.reduce((a, b) => (a.at >= b.at ? a : b))
-}
+const usageTotal = (usage: TokenUsageInfo): number =>
+  usage.input + usage.cache.read + usage.cache.write
 
-const isBusy = (info: SessionInfo): boolean =>
-  info.time.busy !== undefined && (info.time.idle === undefined || info.time.busy > info.time.idle)
+/** 只用 ping 自己的 usage 判断命中；分母就是这次 ping 的完整 prompt。 */
+const evaluatePing = (usage: TokenUsageInfo, minHitRate: number): PingResult => {
+  const total = usageTotal(usage)
+  if (total <= 0) return { kind: "stop", reason: "no_request" }
 
-const evaluatePing = (
-  anchor: CacheAnchor | undefined,
-  usage: TokenUsageInfo,
-  minHitRate: number,
-): PingResult => {
-  const expected = anchor === undefined ? 0 : anchor.input + anchor.read + anchor.write
-  if (expected <= 0) return { kind: "stop", reason: "no_request" }
-
-  const coverage = usage.cache.read / expected
-  if (coverage < minHitRate) {
+  const hit = usage.cache.read / total
+  if (hit < minHitRate) {
     return {
       kind: "stop",
       reason: "cache_miss",
-      log: { read: usage.cache.read, expected, coverage, minHitRate },
+      log: { read: usage.cache.read, total, hit, minHitRate },
     }
   }
 
@@ -359,18 +331,22 @@ const evaluatePing = (
 }
 
 const evaluateWarmth = (
-  requestAnchor: CacheAnchor | undefined,
-  anchor: CacheAnchor | undefined,
+  state: SessionState,
   now: number,
   window: WarmWindow,
   grace: number,
 ): WarmthResult => {
-  if (requestAnchor === undefined) return { kind: "stop", reason: "no_request" }
-  if (now >= requestAnchor.at + window.durationMs) return { kind: "stop", reason: "idle" }
-  if (anchor === undefined || now >= anchor.at + window.intervalMs + grace) {
+  const requestAt = state.lastRequestAt ?? state.requestAnchorAt
+  if (state.requestAnchorAt === undefined || requestAt === undefined) {
+    return { kind: "stop", reason: "no_request" }
+  }
+  if (now >= requestAt + window.durationMs) return { kind: "stop", reason: "idle" }
+
+  const cacheAt = Math.max(requestAt, state.pingAnchorAt ?? requestAt)
+  if (now >= cacheAt + window.intervalMs + grace) {
     return { kind: "stop", reason: "expired" }
   }
-  return { kind: "warm", anchor }
+  return { kind: "warm", at: cacheAt }
 }
 
 const log = (event: string, fields?: Record<string, unknown>) => {
@@ -428,7 +404,11 @@ function createSession(warm: WarmPlugin, sessionID: string, stored: StoredState)
   bus.ensureQueue(sessionID)
   const session: WarmSession = {
     id: sessionID,
-    state: { enabled: stored.enabled, version: 0 },
+    state: {
+      enabled: stored.enabled,
+      requestStreaming: false,
+      version: 0,
+    },
     closed: false,
     writes: Promise.resolve(),
   }
@@ -450,60 +430,73 @@ function closeSession(warm: WarmPlugin, session: WarmSession): void {
 
 type StateFacts = {
   enabled: boolean
-  pingAnchor?: CacheAnchor
-  requestAnchor?: CacheAnchor
+  pingAnchorAt?: number
+  requestAnchorAt?: number
+}
+
+function setRequestStreaming(state: SessionState, active: boolean): void {
+  state.requestStreaming = active
+  state.version += 1
 }
 
 function applyFacts(state: SessionState, facts: StateFacts): void {
   state.enabled = facts.enabled
-  state.pingAnchor = facts.pingAnchor
-  state.requestAnchor = facts.requestAnchor
-  state.pendingAt = undefined
+  state.pingAnchorAt = facts.pingAnchorAt
+  state.requestAnchorAt = facts.requestAnchorAt
+  state.lastRequestAt = facts.requestAnchorAt
   state.stopReason = undefined
-  state.version += 1
+  setRequestStreaming(state, false)
 }
 
 function beginRequest(state: SessionState, at: number): void {
-  state.pendingAt = at
-  state.version += 1
+  state.lastRequestAt = at
+  setRequestStreaming(state, true)
 }
 
-function commitRequest(state: SessionState, anchor: CacheAnchor): void {
-  state.requestAnchor = anchor
-  state.pendingAt = undefined
-  state.stopReason = undefined
-  state.version += 1
+/** 请求体结束：tool 相位不单独建模，只是 requestStreaming = false。 */
+function endRequest(state: SessionState): void {
+  setRequestStreaming(state, false)
 }
 
 function abandonRequest(state: SessionState): void {
-  state.pendingAt = undefined
   state.stopReason = undefined
-  state.version += 1
+  setRequestStreaming(state, false)
 }
 
-function commitPing(state: SessionState, anchor: CacheAnchor): void {
-  state.pingAnchor = anchor
+/** 有有效 usage 就以 `lastRequestAt` 为时间记录锚点；失败请求同样适用。 */
+function commitUsage(state: SessionState, usage?: TokenUsageInfo): boolean {
+  const at = state.lastRequestAt
+  if (at === undefined || usage === undefined || usageTotal(usage) <= 0) return false
+
+  state.requestAnchorAt = at
+  state.stopReason = undefined
+  setRequestStreaming(state, false)
+  return true
+}
+
+function commitPing(state: SessionState, at: number): void {
+  state.pingAnchorAt = at
   state.stopReason = undefined
   state.version += 1
 }
 
 function markStopped(state: SessionState, reason: StopReason): void {
   state.stopReason = reason
-  state.pendingAt = undefined
-  state.version += 1
+  setRequestStreaming(state, false)
 }
 
 function dropEvidence(state: SessionState): void {
-  state.requestAnchor = undefined
-  state.pingAnchor = undefined
-  state.version += 1
+  state.requestAnchorAt = undefined
+  state.pingAnchorAt = undefined
+  state.lastRequestAt = undefined
+  setRequestStreaming(state, false)
 }
 
 function markDisabled(state: SessionState): void {
   state.enabled = false
-  state.pendingAt = undefined
+  state.lastRequestAt = undefined
   state.stopReason = undefined
-  state.version += 1
+  setRequestStreaming(state, false)
 }
 
 // ------------------------------------------------------------------ I/O
@@ -561,16 +554,11 @@ async function fireTimer(warm: WarmPlugin, session: WarmSession, version: number
     return
   }
 
-  if (isBusy(info)) {
-    try {
-      await warm.ctx.session.wait({ sessionID: session.id })
-    } catch (error) {
-      log("timer_wait_failed", { sessionID: session.id, error: String(error) })
-      return
-    }
-  }
-
   if (warm.closed || session.closed || session.state.version !== version) return
+
+  // 模型请求在途：到期直接丢弃，Step.Streamed / Step.Ended / Step.Failed 会重新排。
+  if (session.state.requestStreaming) return
+
   if (!stillValid(warm, session)) return
 
   if (!eligible(warm, info)) {
@@ -610,21 +598,20 @@ function stop(
   log("stop", { reason, at, ...fields })
 }
 
-/** 从锚点续上下一发；调用方保证锚点新鲜。 */
-function armNext(warm: WarmPlugin, session: WarmSession, anchor: CacheAnchor): void {
-  const at = anchor.at + warm.config.intervalMs
-  setTimer(warm, session, at)
+/** 从某个时间锚点续上下一发。 */
+function armNext(warm: WarmPlugin, session: WarmSession, at: number): void {
+  const next = at + warm.config.intervalMs
+  setTimer(warm, session, next)
   setTitle(warm, session, WARM_MARK)
-  log("schedule", { at })
+  log("schedule", { at: next })
 }
 
 /** 用现有锚点尝试继续保温；锚点可能已经过期。 */
 function resume(warm: WarmPlugin, session: WarmSession, now: number): void {
-  const { state } = session
-  const result = evaluateWarmth(state.requestAnchor, effectiveCacheAnchor(state), now, warm.config, 0)
+  const result = evaluateWarmth(session.state, now, warm.config, 0)
   if (result.kind === "stop") return stop(warm, session, result.reason, now)
 
-  armNext(warm, session, result.anchor)
+  armNext(warm, session, result.at)
 }
 
 function deactivate(warm: WarmPlugin, session: WarmSession, reason: "off" | "archived", at: number): void {
@@ -687,9 +674,9 @@ async function runIntentEnable(event: EventOf<"intent.enable">): Promise<void> {
 
   const previous = await readStoredSafe(warm, sessionID)
 
-  let requestAnchor: CacheAnchor | undefined
+  let requestAnchorAt: number | undefined
   try {
-    requestAnchor = getRequestAnchor(await warm.ctx.session.context({ sessionID }))
+    requestAnchorAt = getRequestAt(await warm.ctx.session.context({ sessionID }))
   } catch (error) {
     log("enable_context_failed", { sessionID, error: String(error) })
   }
@@ -697,9 +684,9 @@ async function runIntentEnable(event: EventOf<"intent.enable">): Promise<void> {
   const stored = cleanStored(
     {
       enabled: true,
-      ...(previous?.anchor === undefined ? {} : { anchor: previous.anchor }),
+      ...(previous?.pingAnchorAt === undefined ? {} : { pingAnchorAt: previous.pingAnchorAt }),
     },
-    requestAnchor,
+    requestAnchorAt,
   )
 
   await writeStored(warm, sessionID, stored)
@@ -709,8 +696,8 @@ async function runIntentEnable(event: EventOf<"intent.enable">): Promise<void> {
 
   applyFacts(session.state, {
     enabled: true,
-    pingAnchor: stored.anchor,
-    requestAnchor,
+    pingAnchorAt: stored.pingAnchorAt,
+    requestAnchorAt,
   })
   resume(warm, session, startedAt)
 }
@@ -732,7 +719,7 @@ async function runIntentDisable(event: EventOf<"intent.disable">): Promise<void>
   }
 
   // 用户意图同步写透：即使插件立刻卸载，也不会再被保温。
-  await settleDisabled(warm, sessionID, stored.anchor)
+  await settleDisabled(warm, sessionID, stored.pingAnchorAt)
 
   const session = warm.sessions.get(sessionID)
   if (session === undefined) return
@@ -752,6 +739,20 @@ async function onRequestStarted(event: EventOf<"request.started">): Promise<void
   clearTimer(session)
 }
 
+async function onRequestStreamed(event: EventOf<"request.streamed">): Promise<void> {
+  const ctx = contextOf(event)
+  if (ctx === undefined) return
+  const { warm, session } = ctx
+  const { state } = session
+
+  if (!state.enabled) return
+
+  endRequest(state)
+  // 请求体结束、tool 还在跑：先按 dispatch 时间排一发，长工具期间才能 ping。
+  if (state.lastRequestAt !== undefined && state.requestAnchorAt !== undefined) {
+    armNext(warm, session, state.lastRequestAt)
+  }}
+
 async function onRequestSucceeded(event: EventOf<"request.succeeded">): Promise<void> {
   const ctx = contextOf(event)
   if (ctx === undefined) return
@@ -759,27 +760,20 @@ async function onRequestSucceeded(event: EventOf<"request.succeeded">): Promise<
   const { state } = session
 
   if (!state.enabled) return
-  if (state.pendingAt === undefined) return
 
-  const anchor = {
-    at: state.pendingAt,
-    input: event.usage.input,
-    read: event.usage.cache.read,
-    write: event.usage.cache.write,
-  }
-  commitRequest(state, anchor)
-  armNext(warm, session, anchor)
+  if (!commitUsage(state, event.usage)) setRequestStreaming(state, false)
+  resume(warm, session, event.at)
 }
 
 async function onRequestFailed(event: EventOf<"request.failed">): Promise<void> {
   const ctx = contextOf(event)
   if (ctx === undefined) return
   const { warm, session } = ctx
+  const { state } = session
 
-  if (!session.state.enabled) return
+  if (!state.enabled) return
 
-  // 失败不产生锚点：失败的 step 可能被 retry 替换，且旧锚点仍是未来前缀的一部分。
-  abandonRequest(session.state)
+  if (!commitUsage(state, event.usage)) abandonRequest(state)
   resume(warm, session, event.at)
 }
 
@@ -801,15 +795,9 @@ async function onTimerFired(event: EventOf<"timer.fired">): Promise<void> {
   const { state } = session
 
   if (!state.enabled) return
-  if (state.pendingAt !== undefined) return
+  if (state.requestStreaming) return
 
-  const result = evaluateWarmth(
-    state.requestAnchor,
-    effectiveCacheAnchor(state),
-    event.at,
-    warm.config,
-    TIMER_GRACE_MS,
-  )
+  const result = evaluateWarmth(state, event.at, warm.config, TIMER_GRACE_MS)
   if (result.kind === "stop") return stop(warm, session, result.reason, event.at)
 
   ping(warm, session, state.version)
@@ -825,23 +813,16 @@ async function onPingSucceeded(event: EventOf<"ping.succeeded">): Promise<void> 
   if (!state.enabled || event.version !== state.version) return
 
   const { usage } = event
-  const anchor = effectiveCacheAnchor(state)
-  const result = evaluatePing(anchor, usage, warm.config.minHitRate)
+  const result = evaluatePing(usage, warm.config.minHitRate)
 
   if (result.kind === "stop") {
     return stop(warm, session, result.reason, event.at, result.log)
   }
 
-  const pingAnchor = {
-    at: event.at,
-    input: usage.input,
-    read: usage.cache.read,
-    write: usage.cache.write,
-  }
-  commitPing(state, pingAnchor)
+  commitPing(state, event.at)
 
   persist(warm, session)
-  armNext(warm, session, pingAnchor)
+  armNext(warm, session, event.at)
 }
 
 async function onPingFailed(event: EventOf<"ping.failed">): Promise<void> {
@@ -861,6 +842,7 @@ const handlers: HandlerTable = {
   "session.deleted": onDeleted,
   "session.moved": onMoved,
   "request.started": onRequestStarted,
+  "request.streamed": onRequestStreamed,
   "request.succeeded": onRequestSucceeded,
   "request.failed": onRequestFailed,
   "compaction.started": onCompactionStarted,
@@ -871,17 +853,15 @@ const handlers: HandlerTable = {
 
 // ------------------------------------------------------------------ 适配器
 
-function getRequestAnchor(messages: ReadonlyArray<SessionMessageInfo>): CacheAnchor | undefined {
+function getRequestAt(messages: ReadonlyArray<SessionMessageInfo>): number | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
     if (message?.type !== "assistant" || message.tokens == null) continue
 
-    return {
-      at: message.time.created,
-      input: message.tokens.input,
-      read: message.tokens.cache.read,
-      write: message.tokens.cache.write,
-    }
+    const total = message.tokens.input + message.tokens.cache.read + message.tokens.cache.write
+    if (total <= 0) continue
+
+    return message.time.created
   }
 
   return undefined
@@ -894,7 +874,7 @@ const isSessionMissing = (error: unknown): boolean => {
 }
 
 type PrepareResult =
-  | { kind: "ready"; requestAnchor?: CacheAnchor }
+  | { kind: "ready"; requestAt?: number }
   | { kind: "skip" }
 
 /** 读会话事实，决定跳过、写归档终态，还是可以恢复。 */
@@ -921,7 +901,7 @@ async function prepareRestore(
     return { kind: "skip" }
   }
   if (info.time.archived != null) {
-    await settleDisabled(warm, sessionID, stored.anchor)
+    await settleDisabled(warm, sessionID, stored.pingAnchorAt)
     return { kind: "skip" }
   }
 
@@ -933,7 +913,7 @@ async function prepareRestore(
     return { kind: "skip" }
   }
 
-  return { kind: "ready", requestAnchor: getRequestAnchor(messages) }
+  return { kind: "ready", requestAt: getRequestAt(messages) }
 }
 
 /** 读事实 → 创建会话 → 应用状态；失败就不创建。 */
@@ -951,8 +931,8 @@ async function restoreSession(
   const session = createSession(warm, sessionID, stored)
   applyFacts(session.state, {
     enabled: stored.enabled,
-    pingAnchor: stored.anchor,
-    requestAnchor: prepared.requestAnchor,
+    pingAnchorAt: stored.pingAnchorAt,
+    requestAnchorAt: prepared.requestAt,
   })
   if (session.state.enabled) resume(warm, session, Date.now())
   return session
@@ -962,16 +942,16 @@ async function restoreSession(
 async function settleDisabled(
   warm: WarmPlugin,
   sessionID: string,
-  anchor: CacheAnchor | undefined,
+  anchorAt: number | undefined,
 ): Promise<void> {
-  if (!anchorUsable(anchor, warm.config)) {
+  if (!anchorUsable(anchorAt, warm.config)) {
     await warm.ctx.storage
       .remove(keyOf(sessionID))
       .catch((error) => log("disable_remove_failed", { sessionID, error: String(error) }))
     return
   }
 
-  await writeStored(warm, sessionID, { enabled: false, anchor }).catch((error) =>
+  await writeStored(warm, sessionID, { enabled: false, pingAnchorAt: anchorAt }).catch((error) =>
     log("disable_write_failed", { sessionID, error: String(error) }),
   )
 }
@@ -989,18 +969,19 @@ async function restore(warm: WarmPlugin): Promise<void> {
       const sessionID = entry.key.slice(SESSION_PREFIX.length)
       if (!sessionID) continue
 
-      if (!isStoredState(entry.value)) {
+      const stored = isStoredState(entry.value) ? entry.value : undefined
+      if (stored === undefined) {
         await warm.ctx.storage.remove(entry.key).catch(() => undefined)
         continue
       }
-      if (!entry.value.enabled) {
-        if (!anchorUsable(entry.value.anchor, warm.config)) {
+      if (!stored.enabled) {
+        if (!anchorUsable(stored.pingAnchorAt, warm.config)) {
           await warm.ctx.storage.remove(entry.key).catch(() => undefined)
         }
         continue
       }
 
-      await restoreSession(warm, sessionID, entry.value)
+      await restoreSession(warm, sessionID, stored)
     }
 
     after = page.next
@@ -1014,9 +995,9 @@ async function onArchived(event: EventOf<"session.archived">): Promise<void> {
 
   const sessionID = event.sessionId
   const session = warm.sessions.get(sessionID)
-  const anchor = session?.state.pingAnchor ?? (await readStoredSafe(warm, sessionID))?.anchor
+  const anchorAt = session?.state.pingAnchorAt ?? (await readStoredSafe(warm, sessionID))?.pingAnchorAt
 
-  await settleDisabled(warm, sessionID, anchor)
+  await settleDisabled(warm, sessionID, anchorAt)
   if (warm.closed || bus.get(warm.id) !== warm) return
 
   const current = warm.sessions.get(sessionID)
@@ -1135,26 +1116,34 @@ export default Plugin.define({
       })
     })
 
-    await ctx.session.hook("context", (event) => {
-      bus.emit({ warmId: warm.id, sessionId: event.sessionID, at: Date.now(), type: "request.started" })
-    })
-
-    await ctx.session.hook("compaction", (event) => {
-      bus.emit({ warmId: warm.id, sessionId: event.sessionID, at: Date.now(), type: "compaction.started" })
-    })
-
     const abort = new AbortController()
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({
-          types: ["session.step.ended", "session.step.failed", "session.archived", "session.deleted", "session.moved"],
+          types: [
+            "session.step.started",
+            "session.step.streamed",
+            "session.step.ended",
+            "session.step.failed",
+            "session.compaction.started",
+            "session.archived",
+            "session.deleted",
+            "session.moved",
+          ],
           signal: abort.signal,
         })) {
-          const emit = bus.bind({ warmId: warm.id, sessionId: event.data.sessionID, at: event.created })
-          if (event.type === "session.step.ended") {
+          const at = event.type === "session.step.started" ? event.data.started : event.created
+          const emit = bus.bind({ warmId: warm.id, sessionId: event.data.sessionID, at })
+          if (event.type === "session.step.started") {
+            emit({ type: "request.started" })
+          } else if (event.type === "session.step.streamed") {
+            emit({ type: "request.streamed" })
+          } else if (event.type === "session.step.ended") {
             emit({ type: "request.succeeded", usage: event.data.tokens })
           } else if (event.type === "session.step.failed") {
-            emit({ type: "request.failed" })
+            emit({ type: "request.failed", usage: event.data.tokens })
+          } else if (event.type === "session.compaction.started") {
+            emit({ type: "compaction.started" })
           } else if (event.type === "session.archived") {
             emit({ type: "session.archived" })
           } else if (event.type === "session.moved") {

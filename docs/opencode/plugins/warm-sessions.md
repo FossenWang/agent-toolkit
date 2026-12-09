@@ -1,6 +1,6 @@
 # warm-sessions — 按会话保温 prompt cache
 
-> 状态：MVP 主路径已实现（enable / timer / ping / 证据锚点 / compaction / off / 命中率 miss），剩余细节见 `local/TODO.md`。实现为 WarmBus 双层队列（入口队列 + 会话队列）+ 命名 handler；设计已用两轮真实探针校准。
+> 状态：MVP 主路径已实现（enable / timer / ping / 证据锚点 / compaction / off / 命中率 miss），剩余细节见 `local/TODO.md`。实现为 WarmBus 双层队列（入口队列 + 会话队列）+ 命名 handler；请求开始/结束锚定 `session.step.started` / `session.step.streamed`，ping 命中率使用 ping 自身 usage。
 
 ## 目标
 
@@ -39,11 +39,10 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 
 保温对象是**当前前缀缓存**，不是请求。请求只是缓存写入的载体。
 
-- **缓存锚点（CacheAnchor）**：一次缓存写入的证据，包含时间 `at` 和 prompt usage：`{ at, input, read, write }`。真实请求和成功 ping 各自产生一个。
-- **缓存寿命**：MVP 只走无 TTL 路径，等于配置的 ping 间隔，默认 25 分钟。
-- **缓存存活**：`now < 有效缓存锚点.at + 缓存寿命`。
-- **有效缓存锚点**：`max(请求锚点, ping 锚点)`，按 `at` 取更晚的一个。
-- **12 小时窗口**：从最近一次请求锚点算；ping 不延长。窗口是成本上限，时间到即停，即使缓存还活着。
+- **缓存锚点（anchor）**：一次缓存写入的时间证据；真实请求和成功 ping 各自产生一个时间戳。prompt usage 只用来判断这次请求是否值得当证据，不再存储。
+- **缓存寿命**：MVP 只走无 TTL 路径，等于配置的 ping 间隔，默认 25 分钟。时间基准取 `max(最近真实请求 dispatch, 最近 ping.at)`。
+- **缓存存活**：`now < 时间基准 + 缓存寿命`。
+- **12 小时窗口**：从最近一次真实请求的 dispatch 算；ping 不延长。窗口是成本上限，时间到即停，即使缓存还活着。
 - **状态**：Off / Scheduled / Stopped。Stopped 是运行时结果，不持久化 stop reason；重启时重新评估。
 
 ### 时间示例
@@ -69,7 +68,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 ## 架构：WarmBus 双层队列
 
 ```text
-生产者（hook / 事件订阅 / timer / ping / command）
+生产者（事件订阅 / timer / ping / command）
   → command: emitIntent(emit, payload)     // 命令侧：塞入 settle，返回可 await 的结果
   → bus.emit(draft: EventDraft)            // 同步入队，返回 void
   → incoming                              // 第一层：无差别入口
@@ -81,6 +80,8 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 
 - 操作事件（`intent.*`、`session.*`）没有队列时会创建；事实事件只投已有队列。
 - 命令用 `emitIntent` 把 `settle` 塞进 `intent.enable` / `intent.disable` payload，再 `await` handler 结果。
+- 请求开始/结束不来自 hook：`request.started` 由 `session.step.started` 生成（`at` 用 payload 的 dispatch 时间），`request.streamed` 由 `session.step.streamed` 生成；`request.succeeded` / `request.failed` 来自 `session.step.ended` / `session.step.failed`。
+- 插件不再注册任何 session hook：请求、compaction、生命周期全部来自事件订阅；command 只发 intent，timer / ping 只发内部事件。
 - 会话队列独立于运行时：会话关闭后，队列里剩下的事件仍会被消费。
 
 ### 术语
@@ -115,8 +116,11 @@ type Event = {
 ```text
 intent.enable / intent.disable                     // 操作：payload 带 settle
 session.archived / session.deleted / session.moved // 生命周期：操作
-request.started / request.succeeded / request.failed
-compaction.started
+request.started                                    // Step.Started：请求 dispatch / assistant step 开始
+request.streamed                                   // Step.Streamed：响应体结束，tool 仍在跑
+request.succeeded                                  // Step.Ended：带 usage
+request.failed                                     // Step.Failed：可能带 usage
+compaction.started                                 // session.compaction.started
 timer.fired
 ping.succeeded / ping.failed
 ```
@@ -130,7 +134,7 @@ ping.succeeded / ping.failed
 
 ```ts
 type HandlerTable = {
-  [K in EventType]: (event: EventOf<K>) => Promise<void>
+  [K in EventType]: Handler<EventOf<K>>
 }
 ```
 
@@ -145,7 +149,7 @@ type HandlerTable = {
 | 类别 | 例子 | 方式 |
 | --- | --- | --- |
 | 用户意图 / 终态 | `enabled`、删除、归档 | 在 handler 里同步写透；命令等待 `settle` |
-| 派生证据 | ping 的 `anchor` | 走写链，可异步、可丢 |
+| 派生证据 | ping 的 `pingAnchorAt` | 走写链，可异步、可丢 |
 
 `intent.enable` handler 把清理后的快照（`enabled` + 可用锚点）一次同步写透，不经过写链；ping 产生的锚点仍走写链，允许异步和丢失。
 
@@ -178,12 +182,12 @@ type HandlerTable = {
 
 WarmBus 的本质是 per-session 队列：同一会话的事件按 FIFO 串行处理，跨会话在 `await` 处交错。handler 全是同步的今天，串行性暂时不体现在并发上；但结构本身定义了单写通道，一旦某个 handler 需要 `await`，同会话也不会重叠。
 
-- **切分**：生产者（hook / 事件订阅 / timer / ping / command）只产生事实与意图，不持有状态机；handler 做迁移，I/O 在 handler 内按操作需要执行。
+- **切分**：生产者（事件订阅 / timer / ping / command）只产生事实与意图，不持有状态机；handler 做迁移，I/O 在 handler 内按操作需要执行。
 - **故障隔离**：`consume` 对每条事件单独 try/catch；一条失败只记日志，后续事件和其他会话继续，异常不会回传给生产者。
 - **统一投递**：所有事件走同一条入口，操作和事实共用会话队列，顺序由 FIFO 决定。
 - **结果通道**：只有 intent 事件的 payload 带 `settle`，由 handler 调用并结算；队列本身不认识结果。
 
-它不提供事务语义：handler 改到一半抛错，留下的仍是半截状态；也不提供并发正确性，那由 `enabled` / `pendingAt` / `version` 和会话存在性判断保证。
+它不提供事务语义：handler 改到一半抛错，留下的仍是半截状态；也不提供并发正确性，那由 `enabled` / `lastRequestAt` / `requestStreaming` / `version` 和会话存在性判断保证。
 
 保留的前提是三条契约：`emit` 同步、零 I/O、不抛错；handler 短小、尽量不抛；异常必须记录，不能静默吞掉。边界为功能服务；如果某天它开始逼着功能变形，再重新评估。
 
@@ -210,21 +214,21 @@ WarmBus 的本质是 per-session 队列：同一会话的事件按 FIFO 串行�
 ### 开启 / 重启恢复
 
 1. 启动 scan 读取所有 enabled 的持久化快照。
-2. 对每个 session 读 `session.get`：父会话跳过；`location` 与实例不一致跳过；已归档写 `enabled:false` 并保留 anchor。
-3. 读 `session.context` 得到真实锚点和最新 completed compaction。assistant 必须成功结束，或失败/中断但确实上报了 tokens；中断请求的 `tokens` 通常是 `null`，必须跳过。
+2. 对每个 session 读 `session.get`：父会话跳过；`location` 与实例不一致跳过；已归档写 `enabled:false` 并保留 `pingAnchorAt`。
+3. 读 `session.context` 得到真实锚点和最新 completed compaction。assistant 只要有 tokens 就可以作为请求锚点，不要求它成功结束；aborted 也可能带真实 tokens，全 0 tokens 才跳过。
 4. 恢复直接应用状态（`applyFacts` + `resume`），不经过事件队列；恢复不是事件。
-5. 能排期就 `setTimer(锚点 + 间隔)`，否则进入 Stopped。
+5. 能排期就 `setTimer(时间锚点 + 间隔)`，否则进入 Stopped。
 6. `/keep-warm` 用 `emitIntent` 投 `intent.enable` 并等待结果；handler 校验父会话、归档和 location，把清理后的快照（`enabled` + 可用锚点）**同步写透**，再 `createSession` → `applyFacts` → `resume`。
 
 开启命令不伪造锚点、不立即 ping。
 
 ### timer
 
-timer 到期时：
+timer 到期时先 `session.get` 判断状态：
 
-1. 如果会话 busy，timer 适配器按官方行为等待请求结束。
-2. 等空闲后投递 `timer.fired`，`at` 是实际触发时刻。
-3. handler 检查 12h 窗口和缓存存活：
+1. 响应体仍在流式返回（`requestStreaming`）→ 到期直接丢弃；`Step.Streamed` / `Step.Ended` / `Step.Failed` 会重新排。
+2. 其余情况（空闲或 tool 相位）→ 正常检查窗口和缓存，决定 ping 或停。tool 相位不是特殊状态。
+3. 其余情况投递 `timer.fired`，handler 检查 12h 窗口和缓存存活：
    - 没有请求锚点 → Stopped(`no_request`)
    - 窗口结束 → Stopped(`idle`)
    - 缓存已过期 → Stopped(`expired`)
@@ -232,31 +236,37 @@ timer 到期时：
 
 ### ping 结果
 
-- 成功：更新 ping 锚点，`persist` + `schedule`。
-- 失败：直接 Stopped(`ping_failed`)，不再排期；失败请求没有缓存证据，不更新锚点。
-- 命中率不足：`read / 当前缓存锚点 total < minHitRate`，默认 `0.8`，停；`read == 0` 也由这一条覆盖，不单独判断。官方 `write > read` 在标准 ping 下同样被覆盖。
+- 成功：用 ping **自己的 usage** 计算命中率 `cache.read / (input + read + write)`；达到 `minHitRate` 就更新 ping 锚点，`persist` + `schedule`。
+- 失败：直接 Stopped(`ping_failed`)，不再排期；失败请求不更新 ping 锚点。
+- 命中率不足：Stopped(`cache_miss`)，默认 `minHitRate = 0.8`；`read == 0` 由同一条覆盖。
+- ping prompt `P` 也计入分母，但实测只有 20~30 tokens，而 system + tools + instructions 固定前缀是几千 tokens，对阈值影响 <1%，不需要单独调整。
 - 停止后不会立刻 ping；等下一条真实请求重新建立锚点。
 
 ### 真实请求
 
-运行期按证据刷新：
+运行期按 step 事件迁移，不再使用 `context` hook：
 
-- `request.started`：记录 `pendingAt`，取消当前 timer；不刷新锚点和窗口。
-- `request.succeeded` 且带 tokens：`requestAnchor = { at: pendingAt, ...usage }`，刷新 12 小时窗口，排下一次 timer。
-- `request.failed` / 中断：丢弃 `pendingAt`，按旧锚点重新评估；失败请求没有缓存证据。
+- `Step.Started`：记录 `lastRequestAt = started`（dispatch 时刻），`requestStreaming = true`，取消当前 timer。它可能在首个输出时发，也可能在失败结算/stream 结束时补发；因此 pre-token 失败不会取消 timer。
+- `Step.Streamed`：响应体结束，`requestStreaming = false`；按 `lastRequestAt + interval` 重新 arm 一个 timer，工具执行期间到期就可以 ping。tool 相位不单独建模。
+- `Step.Ended`：带 usage；`requestAnchorAt = lastRequestAt`，结束 step，按最新时间锚点重新评估。
+- `Step.Failed`：**只要带有效 tokens，也同样刷新 `requestAnchorAt`**；没有 usage 才只清请求状态、按旧锚点重新评估。
+- 重试复用同一个 assistant message ID；每次 `Step.Started` 都覆盖 `lastRequestAt`，最终以最后成功或带 usage 的失败为准。
 
-探针已确认中断请求 `tokens = null`，乐观刷新会把没有缓存证据的请求算进去。
+失败但带 tokens 的请求（工具执行期间 Esc、content-filter、unknown finish）也是缓存证据，不能再一律丢弃；全 0 tokens 的失败行没有证据，跳过。
 
 ### compaction
 
-compaction 结束后前缀已经换了，旧缓存不再代表当前上下文：
+compaction 后前缀已经换了，旧缓存不再代表当前上下文：
 
-- 投递 `compaction.started`；探针显示 `compaction` hook 比 `session.compaction.started` 更早，适合作为即时来源。
-- handler 落 Stopped(`compacted`)，`clearTimer` + `setTitle(💤)`，并清空内存中的请求锚点和 ping 锚点；
+- 只接 `session.compaction.started`。它覆盖自动、手动、native 和“预计算摘要被直接复用”的落地压缩；不覆盖后台 precompute。
+- 后台 precompute 只生成摘要、不替换当前上下文，前缀没变，因此**不应该**停止保温。原来的 `compaction` hook 会把 precompute 当成压缩，导致误停；该 hook 已移除。
+- handler 落 Stopped(`compacted`)，`clearTimer` + `setTitle(💤)`，并清空内存中的请求锚点、ping 锚点和 `lastRequestAt`；
 - 不主动 ping；
 - 等下一条真实请求。
 
-`session.context` 已经按最后一次 completed compaction 截断，恢复时不需要再扫描 compaction；只需要从后往前找最后一条带 tokens 的 assistant。
+旧探针看到的“hook 早 3ms”是事件异步投递造成的观察差，不是发布顺序；现在两条路径都只依赖事件。
+
+`session.context` 已经按最后一次 completed compaction 截断，恢复时不需要再扫描 compaction；只需要从后往前找最后一条带有效非零 tokens 的 assistant。
 
 探针实测：compaction 后 context 已重置，但此时再发 ping 仍可能读到旧的 cache read。**ping 的 read 不能证明当前上下文前缀还活着**，所以 compaction 必须直接停，不能靠 ping 结果判断。
 
@@ -278,7 +288,7 @@ move 只涉及 location 资格，不涉及所有权协商：
 | --- | --- |
 | 12 小时窗口结束 | Stopped(`idle`) |
 | compaction | Stopped(`compacted`) |
-| 命中率不足：`read / 当前缓存锚点 total < minHitRate`（含 `read == 0`） | Stopped(`cache_miss`)，默认 `0.8`，暂定 |
+| 命中率不足：`read / (input + read + write) < minHitRate`（含 `read == 0`） | Stopped(`cache_miss`)，默认 `0.8`，暂定 |
 | ping 请求最终失败 | Stopped(`ping_failed`) |
 | 手动关闭 | Off |
 | 归档 | Off |
@@ -291,14 +301,16 @@ move 只涉及 location 资格，不涉及所有权协商：
 
 ping 前用时间判断，ping 后用结果判断，两者对称：
 
-- ping 前：请求锚点存在、未越过 12h 窗口、有效缓存锚点未越过间隔（timer 路径额外给 5 秒 grace）。
-- ping 后：本次 `read` 占已知前缀的比例达到 `minHitRate`。
+- ping 前：请求锚点存在、未越过 12h 窗口、`max(最近真实请求 dispatch, 最近 ping.at)` 未越过间隔（timer 路径额外给 5 秒 grace）。
+- ping 后：本次 ping 自身的缓存命中率达到 `minHitRate`。
 
 ping 前只看时间，因为此时还没有新的 usage；任一条件不满足就停，不补 ping。
 
-12h 窗口从请求锚点算，间隔从有效缓存锚点算。timer 的 5 秒 grace 只吸收 `setTimeout` 抖动：timer 目标时刻正好落在间隔边界上，没有 grace 会把正常触发误判为过期。
+12h 窗口从最近真实请求的 dispatch 算，间隔从 `max(最近真实请求 dispatch, 最近 ping.at)` 算。timer 的 5 秒 grace 只吸收 `setTimeout` 抖动：timer 目标时刻正好落在间隔边界上，没有 grace 会把正常触发误判为过期。
 
-ping 成功时不走时间判断：旧锚点按定义已经到间隔边界，再拿它判断会误杀刚刚被证明存活的缓存。成功只更新锚点并直接排下一次。
+模型响应体仍在流式返回（`requestStreaming`）时 timer 到期直接丢弃；`Step.Streamed` / `Step.Ended` / `Step.Failed` 会重新排。tool 相位不拦截 ping。
+
+ping 成功时不走时间判断：旧锚点按定义已经到间隔边界，再拿它判断会误杀刚刚被证明存活的缓存。成功只更新 ping 锚点并直接排下一次。
 
 ping 失败即停：失败没有产生缓存证据，按“无法证明缓存还活着”处理，不排下一次。
 
@@ -320,31 +332,30 @@ cache.read < cache.write
 2. 它只比较 write 和 read，不比较“读到了多少已知前缀”，抓不到部分失效。
 3. `write > read` 也可能只是新内容很多，不代表旧前缀失效。
 4. `read == 0`、`total == 0` 需要额外规则。
-5. 它没有 expected 的概念，无法回答“上一次 prompt 还有多少被缓存”。
+5. 它没有“当前 prompt 长度”的概念，无法回答“这次请求本身有多少被缓存”。
 
-#### warm-sessions：已知前缀覆盖率
+#### warm-sessions：ping 自身命中率
 
-warm-sessions 只测一个量：
+warm-sessions 直接看本次 ping 的 usage：
 
-- `E` = 当前缓存锚点的 total = `input + read + write`
-- `R` = 本次 ping 的 `cache.read`
-- `coverage = R / E`
-- `miss = coverage < minHitRate`
+```text
+total = input + read + write
+hit = read / total
+miss = hit < minHitRate
+```
 
-零命中、`total == 0`、官方 `write > read` 都是 coverage 低的表现：
+- `total == 0`：没有可测的 prompt，按 `no_request` 保守停止；
+- `read == 0`：`hit == 0`，直接 miss；
+- 官方 `write > read`：在标准 ping 下会表现为 `hit < 0.5`，默认 `minHitRate = 0.8` 时判 miss；
+- ping prompt `P` 也在分母里，但只有 20~30 tokens，而 system + tools + instructions 固定前缀是几千 tokens，影响 <1%，不需要为它调整阈值；
+- 不需要上一发请求的 anchor 当 baseline，因此不受 stale anchor 和 Step.Ended 时序影响。
 
-- `R == 0`：`coverage == 0`，直接满足 `0 < minHitRate`
-- `total == 0`：等价于 `R == 0`
-- 官方 `write > read`：标准 ping 下 `P = input + read + write ≈ E`，`write > read` 推出 `P > 2R`，所以 `R / E < 0.5`；默认 `minHitRate = 0.8`，必然命中
-- baseline 缺失或 baseline total `<= 0`：没有可测的前缀，不进入覆盖率判断，按 `no_request` 保守停止
+判断逻辑只有一条：
 
-因此判断逻辑只有一条：
-
-- 有可用 baseline 时，计算 `coverage`
-- `coverage < minHitRate` → miss
+- `hit < minHitRate` → miss
 - 否则继续保温
 
-baseline 缺失不是 miss，而是“这次 ping 不应该再被采纳”，按 `no_request` 处理。
+没有 baseline 不是 miss，而是“这次 ping 没有可测的 prompt”，按 `no_request` 处理。
 
 不单独判断 `read == 0`、`total == 0`、`write > read`。
 
@@ -357,21 +368,19 @@ baseline 缺失不是 miss，而是“这次 ping 不应该再被采纳”，按
 ```text
 session:<sessionID> -> {
   enabled: boolean
-  anchor?: CacheAnchor
+  pingAnchorAt?: number
 }
 ```
-
-`CacheAnchor` 是 `{ at: number, input: number, read: number, write: number }`。
 
 | 字段 | 含义 | 写入时机 |
 | --- | --- | --- |
 | `enabled` | 用户是否开启保温 | 开启 / 关闭 / 归档 |
-| `anchor` | 最后一次成功 ping 的缓存锚点 | 每次 ping 成功 |
+| `pingAnchorAt` | 最后一次成功 ping 的时间锚点 | 每次 ping 成功 |
 
 说明：
 
 - `enabled` 是显式字段，不靠 key 是否存在来推断。
-- `/keep-warm off` 保留 tombstone：`enabled:false`，`anchor` 保留。再次开启时可以复用最后一次 ping 锚点；如果缓存已冷，仍然落 Stopped。
+- `/keep-warm off` 保留 tombstone：`enabled:false`，`pingAnchorAt` 保留。再次开启时可以复用最后一次 ping 锚点；如果缓存已冷，仍然落 Stopped。
 - 归档同样写 `enabled:false`；取消归档不自动恢复保温。
 - 请求锚点不持久化，从 `session.context` 重建。
 - 不持久化 stop reason、窗口锚点、统计字段、事件日志。
@@ -384,9 +393,10 @@ session:<sessionID> -> {
 | 字段 | 含义 | 持久化 |
 | --- | --- | --- |
 | `enabled` | 用户意图 | 是 |
-| `pingAnchor` | 最后一次成功 ping 的 `CacheAnchor` | 是 |
-| `requestAnchor` | 最近真实请求的 `CacheAnchor` | 否，从 context 重建 / 事件更新 |
-| `pendingAt` | 已经开始、尚未成功结束的真实请求 dispatch 时间 | 否 |
+| `pingAnchorAt` | 最后一次成功 ping 的时间锚点 | 是 |
+| `requestAnchorAt` | 最近一次有有效 usage 的真实请求时间锚点（成功或带 tokens 的失败） | 否，从 context 重建 / 事件更新 |
+| `lastRequestAt` | 最近一次真实模型请求的 dispatch 时刻 | 否 |
+| `requestStreaming` | 响应体是否正在流式返回（`Step.Started` → `Step.Streamed`）；tool 相位不单独建模 | 否 |
 | `stopReason` | 运行时停止原因 | 否，仅用于日志和标题 |
 | `version` | 状态版本；timer 和 ping 靠它判断异步结果是否过期 | 否 |
 
@@ -399,7 +409,7 @@ session:<sessionID> -> {
 | `prompt` | 官方 keep-alive prompt | ping 使用的提示词 |
 | `interval` | `25m` | ping 间隔；无 TTL 路径下同时作为假定缓存寿命 |
 | `duration` | `12h` | 保温窗口，从最近一次真实请求算 |
-| `minHitRate` | `0.8` | 命中率阈值；暂定，待实测校准 |
+| `minHitRate` | `0.8` | ping 自身缓存命中率阈值；暂定，待实测校准 |
 
 MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 
@@ -433,34 +443,34 @@ MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 
 | 事实 | 观察 |
 | --- | --- |
-| `context` hook 与 dispatch | hook 时间与 assistant 的 `time.created` 基本一致 |
-| `session.step.started` | `started` 是精确 dispatch 时间，但事件发布晚约 2.9 秒 |
-| `session.context` | assistant 有 `time.created`、`tokens`、`finish`；还有 `user` / `idle` 消息需要过滤 |
-| ping usage | 只能从 `session.generate` 返回值拿；`session.usage.recorded` 不会发给插件 |
+| `context` hook 与 dispatch | 旧实现用它获取请求即将开始；现已移除，改用 `Step.Started.started` |
+| `session.step.started` | `started` 是精确 dispatch 时间，事件本身在首个输出/结算时发布；2.9s 是首 token 时延样本 |
+| `session.context` | assistant 有 `time.created`（等于 dispatch）、`tokens`、`finish`；还有 `user` / `idle` 消息需要过滤 |
+| ping usage | 只能从 `session.generate` 返回值拿；`session.usage.recorded` 对主请求不发布 |
 | `generate` hook | ping 会触发；同一时刻没有 `context` hook |
 | busy/idle | `session.get().time.busy/idle` 可用；空闲后 busy 仍保留 |
-| expected 基线 | 真实请求 total 7625，首次 ping read 7616，比例约 0.9988 |
+| 首请求样本 | 真实请求 total 7625，首次 ping read 7616；现在不再用这个比例当判据 |
 
 ### 对设计的含义
 
-- 运行期排期用 `context` hook 的时间足够；需要精确锚点时读 `session.context` 的 `time.created`。
-- 启动/重启锚点继续用 `session.context`，过滤 assistant；中断/失败的 assistant `tokens` 可能是 `null`，不能当缓存证据。
-- ping 结果直接消费 `session.generate` 返回值，不订阅 usage 事件。
-- compaction 用 hook 立即停止；不要用一次 compaction 后的 ping 证明当前前缀存活。
+- 运行期请求开始用 `Step.Started.started`（dispatch 时间）；`Step.Streamed` 才是请求体结束，`Step.Ended/Failed` 才是 step 结束和 usage。
+- 启动/重启锚点继续用 `session.context`，只要有非零 tokens 就可用；aborted 也可能带真实 tokens，不能靠“中断一定没有 tokens”排除。
+- ping 结果直接消费 `session.generate` 返回值，用自身命中率判断，不订阅 usage 事件。
+- compaction 只用 `session.compaction.started`；后台 precompute 不改变前缀，不停止保温。不要用一次 compaction 后的 ping 证明当前前缀存活。
 - 归档/删除有公开事件；删除后要容忍 404。
-- `step.*` / `execution.*` 可作可选事件适配器；`usage.recorded` 不能作为插件来源。
+- `step.*` 是请求生命周期的主来源；`usage.recorded` 不能作为主请求来源。timer 只拦 `requestStreaming`，不再使用 busy 判据。
 - 2026-12-07 重测（v2.4.5）：reload 是严格串行 `cleanup → setup`，没有重叠窗口，净耗时约 180ms。
 
 ### 第二轮 findings
 
 | 场景 | 观察 |
 | --- | --- |
-| compaction | `compaction` hook 早于 `compaction.started` 约 3ms；`compaction.ended` 对插件可见，带 summary/tokens；context 重置为 `compaction + idle`，旧 assistant 消失 |
+| compaction | `Compaction.Started` 先发布，`compaction` hook 后触发；hook 会在后台 precompute 时也触发，但 precompute 不改变当前前缀，所以插件只订阅 `session.compaction.started`；`compaction.ended` 对插件可见，带 summary/tokens；context 重置为 `compaction + idle`，旧 assistant 消失 |
 | compaction 后 ping | 仍可能读到 7616 的旧 read；ping 数值不能证明“当前上下文前缀”存活，所以 compaction 必须直接停 |
 | 归档 / 取消归档 | `session.archived/unarchived` 事件可见，payload 只有 sessionID；归档后 context 仍可读；取消归档不自动恢复保温 |
 | 删除 | `session.deleted` 可见；删除后 `session.get/context` 返回 404 `SessionNotFoundError` |
-| busy / wait | `session.get().time.busy/idle` 可靠；`session.wait` 等整个 execution 结束，约在 `execution.succeeded` 后 20ms 返回 |
-| 中断 | 先 `step.failed`（error=aborted），再 `execution.interrupted`；assistant `tokens` 为 `null`，没有 usage |
+| busy / wait | `session.get().time.busy/idle` 可靠；插件不再用 busy 或 `session.wait` 判断，只拦 `requestStreaming` |
+| 中断 | 先 `step.failed`（error=aborted），再 `execution.interrupted`；assistant 是否带 tokens 取决于 finish 是否已到达：finish 已到（工具执行中 Esc）会带真实 tokens |
 | reload | 2026-12-07 实测 v2.4.5：`cleanup → setup` 严格串行，间隔 1~6ms；旧实例在 cleanup 期间仍收事件，但新 setup 开始后收到 0 条；命令 / hook 注册无重叠 |
 
 ### 实现后真机验证
@@ -488,9 +498,9 @@ off 后标题：warm-real-deepseek（标记移除）
 
 ## 待研究
 
-- **命中率判据**：已先实现 `cache.read / 当前缓存锚点 total < minHitRate`，默认 `0.8`；阈值是暂定值。仍需更多缓存块粒度、部分失效和成本样本校准；样本优先从已有会话数据（DB / 日志）取，暂不跑新探针。
-- **失败/中断后的 timer 恢复**：已定；`request.failed` 清 pending，再按旧锚点重新评估，锚点仍存活就重排，否则停止。
-- **适配器接入顺序**：已定用 `request.succeeded/failed` 做证据刷新；`context` hook 及时、`step.started` 发布晚约 2.9 秒、`usage.recorded` 对插件不可见。`step.ended/failed` 适配器先接，`execution.*` 只用于 busy。
+- **命中率判据**：已改为 ping 自身 `cache.read / (input + read + write) < minHitRate`，默认 `0.8`；不再依赖上一发 anchor。阈值仍需更多缓存块粒度、部分失效和成本样本校准。
+- **失败/中断后的 timer 恢复**：已定；带 tokens 的 `Step.Failed` 也刷新锚点；没有 usage 就按旧锚点重新评估，锚点仍存活就重排，否则停止。
+- **适配器接入顺序**：已定用 `session.step.started/streamed/ended/failed` 做请求生命周期；`Step.Started` 提供 dispatch 时间，`Step.Streamed` 标记请求结束，`Step.Ended/Failed` 提供 usage。`context` hook 已移除。
 - **reload**：实测 `cleanup → setup` 串行，无重叠；新实例直接 restore。设计上依赖“同一 location 同时只有一个实例”，如果上游将来改成并行 reload，需要重新引入实例间守卫。
 - **删除/归档清理**：事件形态已验证；懒清理 vs 事件即时清理仍待定。
 - 真正的 provider 错误（非中断）、归档状态下直接 generate、`native` / 自动 compaction：还没验证。
@@ -498,12 +508,15 @@ off 后标题：warm-real-deepseek（标记移除）
 
 ## 验收标准
 
-- `/keep-warm` 后按 `锚点 + 间隔` 排期；开启时已过期则 Stopped，不发 ping。
-- ping 成功会续上锚点；零命中或命中率不足会停止，且不再发 ping。
+- `/keep-warm` 后按 `时间锚点 + 间隔` 排期；开启时已过期则 Stopped，不发 ping。
+- ping 成功会续上 ping 锚点；零命中或自命中率不足会停止，且不再发 ping。
 - compaction 后停止，等下一条真实请求。
 - 重启后从会话事实重新评估；tombstone 能在缓存仍存活时恢复。
 - `/keep-warm off` 保留 tombstone；归档等于 Off；删除会清理。
-- ping 永远不与真实请求并发。
+- 请求开始由 `Step.Started` 记录 dispatch 时间，请求结束由 `Step.Streamed` 标记；长工具/question 等待期间允许 ping。
+- `requestStreaming` 时 timer 到期直接丢弃，由 step 结束事件重新排；tool 相位不特殊处理。
+- 带 tokens 的失败请求也作为缓存证据；无 tokens 的失败不刷新锚点。
+- ping 命中率使用 ping 自身 usage，不再依赖上一发 anchor。
 - 只处理顶层会话。
 - 同一会话的事件按 FIFO 串行处理；操作事件内的 I/O 属于该操作，ping 的 `generate` 不占队列；不同会话互不阻塞。
 - 命令等待 intent handler 完成：校验失败回传给命令，成功时 timer 已排好；会话关闭后，已在队列里的 intent 事件仍会执行并结算 `settle`。
