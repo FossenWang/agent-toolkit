@@ -18,6 +18,7 @@
 | skill | 用途 |
 | --- | --- |
 | `agents-draft` | 把本会话已加载的指令文件放进草稿箱，审阅后一次性写回 |
+| `align-scope` | 执行任务前先和用户对齐任务范围，用户执行确认后再执行 |
 | `npx-skills` | 用 `npx skills` 安装 skill，并解析其依赖 |
 | `git-commit` | 按 Conventional Commits 从 diff 生成提交信息 |
 | `rebase-merge` | 功能分支 rebase 到主线后快进合入 |
@@ -38,12 +39,10 @@ npx skills add FossenWang/agent-toolkit -s '<name>' -a codex -g
 从源码安装全部：
 
 ```sh
-npx skills add ./skills \
-  -s agents-draft -s npx-skills -s git-commit -s rebase-merge -s grilling \
-  -a codex -g
+npx skills add ./skills -s '*' -a codex -g
 ```
 
-`-g` 必带，装到 `~/.agents/skills`，多个 `-s` 可以一次装完。细节见 [npx-skills-cli.md](docs/skills/npx-skills-cli.md)。
+`-g` 必带，装到 `~/.agents/skills`；`-s '*'` 表示全部 skill。细节见 [npx-skills-cli.md](docs/skills/npx-skills-cli.md)。
 
 ## OpenCode 插件
 

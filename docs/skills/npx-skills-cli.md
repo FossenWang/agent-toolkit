@@ -44,14 +44,13 @@ npx skills add FossenWang/agent-toolkit -s agents-draft -s git-commit -a codex -
 本机从源码装全部 skill：
 
 ```sh
-npx skills add ./skills \
-  -s agents-draft -s npx-skills -s git-commit -s rebase-merge -s grilling \
-  -a codex -g
+npx skills add ./skills -s '*' -a codex -g
 ```
 
 - `FossenWang/agent-toolkit` 是 git shorthand，完整 URL 也可以。
 - `-s` 必须，安装时记录对应 commit；名字先用 `--list` 确认。
-- 多个 `-s` 可以一次装多个。
+- 多个 `-s` 可以一次装多个；`-s '*'` 表示全部 skill。
+- `--all` 等价于 `-s '*' -a '*' -y`，会装到所有 agent；这里用 `-a codex` 限定目标，不要用 `--all`。
 - 依赖解析交给 `npx-skills` skill：CLI 不解析 skill 之间的依赖。
 
 ## 分发
