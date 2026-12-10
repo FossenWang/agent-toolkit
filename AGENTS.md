@@ -11,7 +11,7 @@
 
 - **可自主执行**：
   - 不连外部服务、不写全局状态的只读操作：读代码、文档与日志，搜索代码。
-  - 跑测试 `bun run test`。
+  - 跑测试：默认只跑与改动相关的套件；全量交给 CI，改动涉及共享测试设施或用户明确要求时再跑。具体见 `docs/tests.md`。
   - 向 `agent/*` 和 `feature/*` 分支提交与推送。
   - 不确定是否属于以上范围时，先询问用户。
 - **必须先取得用户确认**：先说明意图并取得确认，再执行；**每批操作单独确认**，不因为上一批确认过就接着做。
@@ -25,7 +25,7 @@
   - 在入库文件中引用未入库的文件（如 `local/` 下的笔记、草稿）。
 
 ## 仓库索引
-- `skills/`：skill 源码，用子目录分组；文档与维护约定见 `docs/skills/README.md`。
+- `skills/`：skill 源码，用子目录分组；改 skill 前先读 `docs/skills/skill-format.md`；索引与维护约定见 `docs/skills/README.md`。
 - `opencode/plugins/`：OpenCode 插件源码，一个插件一个目录；文档与维护约定见 `docs/opencode/plugins/README.md`。
 - `tests/`：bats 与插件测试，约定见 `docs/tests.md`。
 - `docs/git-workflow.md` 记录分支模型、Actions 合并流程与发版规则，处理 git 相关事务时必须遵守该文档的约定。

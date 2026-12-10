@@ -13,9 +13,10 @@
 
 ## 维护约定
 
+- 编写或修改 skill 前先读 [skill-format.md](skill-format.md)。
+- skill 的安装与分发按 [npx-skills-cli.md](npx-skills-cli.md)。
 - 一个 skill 目录只放 `SKILL.md` 和它的运行资产（`scripts/`、`references/`）；来源、改动、许可证等说明放 `docs/skills/<分类>/<name>.md`。
 - `docs/skills/` 下的说明文档用中文；`SKILL.md` 的语言按这个 skill 自己的约定，不随 docs，并保持单语。
-- 写法按 [skill-format.md](skill-format.md)，安装与分发按 [npx-skills-cli.md](npx-skills-cli.md)。
 - 分叉 skill 记录来源仓库、分叉 commit 和许可证；不主动跟随来源更新。
 - 需要多语言版本时，同一 skill 按语言拆成独立目录分发；目录格式待定。
 - 安装副本只住 `.agents/skills/`，可整体重建，不入库。
