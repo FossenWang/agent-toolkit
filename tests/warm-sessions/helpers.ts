@@ -58,6 +58,7 @@ export type FakeOptions = {
   busy?: number
   initial?: Record<string, unknown>
   getDelayMs?: number
+  generateDelayMs?: number
   storage?: ReturnType<typeof memoryStorage>
 }
 
@@ -169,6 +170,7 @@ export const createFake = async (options: FakeOptions = {}) => {
     context: async () => options.messages ?? [],
     generate: async () => {
       generated += 1
+      if (options.generateDelayMs) await Bun.sleep(options.generateDelayMs)
       if (options.generateThrows) throw new Error("provider error")
       return {
         text: "OK",
