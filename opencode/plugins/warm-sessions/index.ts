@@ -101,14 +101,6 @@ type EventPayload =
 type EventType = EventPayload["type"]
 type EventOf<K extends EventType> = Extract<EventPayload, { type: K }> & EventMeta
 
-/** 操作事件没有会话队列时也要执行；事实事件只投已有队列。 */
-const isQueuedOperation = (type: EventType): boolean =>
-  type === "intent.enable" ||
-  type === "intent.disable" ||
-  type === "session.archived" ||
-  type === "session.deleted" ||
-  type === "session.moved"
-
 type EventMeta = {
   id: string
   warmId: string
@@ -141,14 +133,31 @@ type SessionQueue = {
   id: string
   events: Event[]
   running: boolean
+  /** 正在执行的事件，用于 takeover 按 warm 等待。 */
+  current?: Event
+  /** 会话已关闭：只消费剩余事件，不再接收新事件。 */
+  closing: boolean
 }
 
 type WarmPlugin = {
   id: string
+  directory: string
+  /** 实例目录里的登记顺序；只接管更旧的实例。 */
+  seq: number
   ctx: Plugin.Context
   config: WarmConfig
   sessions: Map<string, WarmSession>
+  /** setup 期间的事件，restore 后统一入队。 */
+  pending: Event[]
+  /** setup 完成、pending 已入队。 */
+  ready: boolean
   closed: boolean
+  /** 已被新实例通知接管，正在排空队列。 */
+  handingOff: boolean
+  /** takeover 的幂等结果。 */
+  takeoverPromise?: Promise<void>
+  /** 事件订阅；交接时 abort。 */
+  abort?: AbortController
 }
 
 // ------------------------------------------------------------------ bus
@@ -156,9 +165,7 @@ type WarmPlugin = {
 /** 模块级总线：实例注册表 + 会话专用队列。 */
 export class WarmBus {
   readonly warms = new Map<string, WarmPlugin>()
-  readonly incoming: Event[] = []
   readonly queues = new Map<string, SessionQueue>()
-  private routing = false
 
   register(warm: WarmPlugin): void {
     this.warms.set(warm.id, warm)
@@ -166,17 +173,43 @@ export class WarmBus {
 
   unregister(warmId: string): void {
     this.warms.delete(warmId)
-    this.forgetWarm()
+    for (const [id, queue] of this.queues) {
+      if (queue.events.length === 0 && !queue.running && !this.hasRuntime(id)) {
+        this.queues.delete(id)
+        continue
+      }
+      this.schedule(queue)
+    }
   }
 
   get(warmId: string): WarmPlugin | undefined {
     return this.warms.get(warmId)
   }
 
-  /** 会话被本实例管理后，保证事实事件有队列可投。 */
-  ensureQueue(sessionId: string): void {
-    if (this.queues.has(sessionId)) return
-    this.queues.set(sessionId, { id: sessionId, events: [], running: false })
+  /** 幂等创建会话队列；已关闭的队列由显式事件重新打开，不替换。 */
+  ensureQueue(sessionId: string): SessionQueue {
+    const existing = this.queues.get(sessionId)
+    if (existing !== undefined) {
+      existing.closing = false
+      return existing
+    }
+
+    const created: SessionQueue = {
+      id: sessionId,
+      events: [],
+      running: false,
+      closing: false,
+    }
+    this.queues.set(sessionId, created)
+    return created
+  }
+
+  /** 会话关闭：没有其他 warm 管理时才停收，只 drain 剩余事件。 */
+  closeQueue(sessionId: string): void {
+    const queue = this.queues.get(sessionId)
+    if (queue === undefined) return
+    if (this.hasRuntime(sessionId)) return
+    queue.closing = true
   }
 
   /** 生产者唯一入口：同步、不抛错、不做 I/O。 */
@@ -188,10 +221,27 @@ export class WarmBus {
       id: `${draft.type}:${draft.warmId}:${draft.sessionId}:${at}`,
     } as Event
 
-    this.incoming.push(event)
-    if (this.routing) return
-    this.routing = true
-    queueMicrotask(() => this.route())
+    const warm = this.warms.get(event.warmId)
+    if (warm === undefined || warm.closed) return
+
+    if (!warm.ready) {
+      warm.pending.push(event)
+      return
+    }
+
+    this.enqueue(event)
+  }
+
+  /** setup 结束：先放行，再把 pending 一次性入队。 */
+  flushPending(warmId: string): void {
+    const warm = this.warms.get(warmId)
+    if (warm === undefined) return
+
+    warm.ready = true
+    const pending = warm.pending.splice(0)
+    if (warm.closed) return
+
+    for (const event of pending) this.enqueue(event)
   }
 
   /** 按需绑定路由字段，后续只传 payload；at 缺省时由 emit 补 Date.now()。 */
@@ -199,85 +249,154 @@ export class WarmBus {
     return (payload) => this.emit({ ...scope, ...payload })
   }
 
-  /** 第一层：不区分会话，按 sessionId 投到第二层。 */
-  route(): void {
-    try {
-      while (this.incoming.length > 0) {
-        const event = this.incoming.shift()!
-        const queue = this.queueFor(event)
-        if (queue === undefined) continue
-
-        queue.events.push(event)
-        if (queue.running) continue
-
-        queue.running = true
-        queueMicrotask(() => {
-          void this.consume(queue).catch((error) =>
-            log("consume_failed", { sessionId: queue.id, error: String(error) }),
-          )
-        })
-      }
-    } finally {
-      this.routing = false
+  /** 等该实例自己的事件全部消费完；交接 ack 用。 */
+  async idle(warm: WarmPlugin): Promise<void> {
+    while (this.pendingFor(warm.id)) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 1))
     }
   }
 
-  /** 第二层：每会话串行消费。 */
+  private pendingFor(warmId: string): boolean {
+    for (const queue of this.queues.values()) {
+      if (queue.current?.warmId === warmId) return true
+      if (queue.events.some((event) => event.warmId === warmId)) return true
+    }
+    return false
+  }
+
+  private enqueue(event: Event): void {
+    const queue = this.queues.get(event.sessionId)
+    if (queue === undefined || queue.closing) return
+
+    queue.events.push(event)
+    this.schedule(queue)
+  }
+
+  private schedule(queue: SessionQueue): void {
+    if (queue.running || queue.events.length === 0) return
+
+    queue.running = true
+    queueMicrotask(() => {
+      void this.consume(queue).catch((error) =>
+        log("consume_failed", { sessionId: queue.id, error: String(error) }),
+      )
+    })
+  }
+
+  /** 每会话串行消费。 */
   async consume(queue: SessionQueue): Promise<void> {
     try {
       while (queue.events.length > 0) {
         const event = queue.events.shift()!
+        queue.current = event
         try {
           await (handlers[event.type] as Handler<Event>)(event)
         } catch (error) {
           log("handler_failed", { id: event.id, type: event.type, error: String(error) })
+        } finally {
+          queue.current = undefined
         }
       }
     } finally {
+      queue.current = undefined
       queue.running = false
-      if (queue.events.length === 0 && !this.hasRuntime(queue.id)) {
+      if (
+        queue.events.length === 0 &&
+        this.queues.get(queue.id) === queue &&
+        !this.hasRuntime(queue.id)
+      ) {
         this.queues.delete(queue.id)
       }
     }
   }
 
-  /** 操作事件没有队列时创建；事实事件只投已有队列。 */
-  private queueFor(event: Event): SessionQueue | undefined {
-    const existing = this.queues.get(event.sessionId)
-    if (existing !== undefined) return existing
-    if (!isQueuedOperation(event.type)) return undefined
-
-    const created: SessionQueue = { id: event.sessionId, events: [], running: false }
-    this.queues.set(event.sessionId, created)
-    return created
-  }
-
   private hasRuntime(sessionId: string): boolean {
     for (const warm of this.warms.values()) {
-      if (!warm.closed && warm.sessions.has(sessionId)) return true
+      const session = warm.sessions.get(sessionId)
+      if (!warm.closed && session !== undefined && !session.closed) return true
     }
     return false
-  }
-
-  private forgetWarm(): void {
-    for (const [id, queue] of this.queues) {
-      if (queue.events.length === 0) {
-        if (!queue.running && !this.hasRuntime(id)) this.queues.delete(id)
-        continue
-      }
-
-      if (queue.running) continue
-      queue.running = true
-      queueMicrotask(() => {
-        void this.consume(queue).catch((error) =>
-          log("consume_failed", { sessionId: queue.id, error: String(error) }),
-        )
-      })
-    }
   }
 }
 
 const bus = new WarmBus()
+
+// ------------------------------------------------------------------ 实例目录
+
+type InstanceRecord = {
+  protocol: 1
+  id: string
+  directory: string
+  seq: number
+  takeover: () => Promise<void>
+}
+
+type InstanceRegistry = {
+  protocol: 1
+  nextSeq: number
+  records: Map<string, InstanceRecord>
+}
+
+const REGISTRY_KEY = Symbol.for("warm-sessions.instances")
+const TAKEOVER_TIMEOUT_MS = 1_000
+
+const isRegistry = (value: unknown): value is InstanceRegistry => {
+  if (typeof value !== "object" || value === null) return false
+  const record = value as Record<string, unknown>
+  return record.protocol === 1 && typeof record.nextSeq === "number" && record.records instanceof Map
+}
+
+const registryOf = (): InstanceRegistry => {
+  const global = globalThis as typeof globalThis & { [key: symbol]: unknown }
+  const existing = global[REGISTRY_KEY]
+  if (isRegistry(existing)) return existing
+  const created: InstanceRegistry = { protocol: 1, nextSeq: 0, records: new Map() }
+  global[REGISTRY_KEY] = created
+  return created
+}
+
+/** 登记实例，返回登记顺序。 */
+function registerInstance(warm: WarmPlugin, takeover: () => Promise<void>): number {
+  const registry = registryOf()
+  registry.nextSeq += 1
+  const seq = registry.nextSeq
+  registry.records.set(warm.id, {
+    protocol: 1,
+    id: warm.id,
+    directory: warm.directory,
+    seq,
+    takeover,
+  })
+  return seq
+}
+
+function unregisterInstance(id: string): void {
+  registryOf().records.delete(id)
+}
+
+/** 同目录、比我更旧的实例。 */
+function olderInstances(directory: string, seq: number): InstanceRecord[] {
+  return [...registryOf().records.values()].filter(
+    (record) =>
+      record.protocol === 1 &&
+      record.directory === directory &&
+      record.seq < seq &&
+      typeof record.takeover === "function",
+  )
+}
+
+/** 逐个请求旧实例交接；总上限 TAKEOVER_TIMEOUT_MS。 */
+async function takeOverInstances(records: InstanceRecord[]): Promise<void> {
+  if (records.length === 0) return
+
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, TAKEOVER_TIMEOUT_MS)
+    void Promise.allSettled(records.map((record) => Promise.resolve().then(record.takeover))).then(() => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+}
 
 // ------------------------------------------------------------------ 纯辅助
 
@@ -390,7 +509,7 @@ const contextOf = (
   const warm = warmOf(event)
   if (warm === undefined) return undefined
   const session = warm.sessions.get(event.sessionId)
-  if (session === undefined) return undefined
+  if (session === undefined || session.closed) return undefined
   return { warm, session }
 }
 
@@ -416,14 +535,14 @@ function createSession(warm: WarmPlugin, sessionID: string, stored: StoredState)
   return session
 }
 
-/** 唯一的会话销毁入口。 */
-function closeSession(warm: WarmPlugin, session: WarmSession): void {
+/** 唯一的会话销毁入口：等本 session 写链落完再删除。 */
+async function closeSession(warm: WarmPlugin, session: WarmSession): Promise<void> {
   clearTimer(session)
+  session.closed = true
+  bus.closeQueue(session.id)
+
+  await session.writes
   if (warm.sessions.get(session.id) === session) warm.sessions.delete(session.id)
-  // 写链里可能还有 setTitle；等它跑完再标记 closed。
-  void session.writes.finally(() => {
-    session.closed = true
-  })
 }
 
 // ------------------------------------------------------------------ 状态迁移
@@ -501,12 +620,19 @@ function markDisabled(state: SessionState): void {
 
 // ------------------------------------------------------------------ I/O
 
-function queueWrite(warm: WarmPlugin, session: WarmSession, task: () => Promise<void>, force = false): void {
-  session.writes = session.writes
-    .then(() => (warm.closed || (!force && session.closed) ? undefined : task()))
-    .catch((error) => {
-      log("write_failed", { sessionID: session.id, error: String(error) })
-    })
+function queueWrite(warm: WarmPlugin, session: WarmSession, task: () => Promise<void>): void {
+  if (warm.closed || session.closed) return
+
+  session.writes = session.writes.then(task).catch((error) => {
+    log("write_failed", { sessionID: session.id, error: String(error) })
+  })
+}
+
+/** 逐个 session 等自己的写链；没有 warm 级聚合。 */
+async function settleWrites(warm: WarmPlugin): Promise<void> {
+  for (const session of [...warm.sessions.values()]) {
+    await session.writes
+  }
 }
 
 function persist(warm: WarmPlugin, session: WarmSession): void {
@@ -534,7 +660,27 @@ function clearTimer(session: WarmSession): void {
   session.timer = undefined
 }
 
+/** 新实例请求交接：停 timer、停订阅、排空队列、flush，然后 resolve。 */
+function takeOverWarm(warm: WarmPlugin): Promise<void> {
+  if (warm.closed) return Promise.resolve()
+  if (warm.takeoverPromise) return warm.takeoverPromise
+
+  warm.handingOff = true
+  for (const session of warm.sessions.values()) clearTimer(session)
+  warm.abort?.abort()
+  log("takeover", { sessions: warm.sessions.size })
+
+  warm.takeoverPromise = (async () => {
+    await bus.idle(warm)
+    await settleWrites(warm)
+    warm.closed = true
+    log("takeover_done")
+  })()
+  return warm.takeoverPromise
+}
+
 function setTimer(warm: WarmPlugin, session: WarmSession, at: number): void {
+  if (warm.closed || warm.handingOff || session.closed) return
   clearTimer(session)
   const version = session.state.version
   const delay = Math.max(0, at - Date.now())
@@ -544,7 +690,7 @@ function setTimer(warm: WarmPlugin, session: WarmSession, at: number): void {
 }
 
 async function fireTimer(warm: WarmPlugin, session: WarmSession, version: number): Promise<void> {
-  if (warm.closed || session.closed) return
+  if (warm.closed || warm.handingOff || session.closed) return
 
   let info: SessionInfo
   try {
@@ -554,7 +700,7 @@ async function fireTimer(warm: WarmPlugin, session: WarmSession, version: number
     return
   }
 
-  if (warm.closed || session.closed || session.state.version !== version) return
+  if (warm.closed || warm.handingOff || session.closed || session.state.version !== version) return
 
   // 模型请求在途：到期直接丢弃，Step.Streamed / Step.Ended / Step.Failed 会重新排。
   if (session.state.requestStreaming) return
@@ -563,7 +709,7 @@ async function fireTimer(warm: WarmPlugin, session: WarmSession, version: number
 
   if (!eligible(warm, info)) {
     log("timer_location_changed", { sessionID: session.id })
-    closeSession(warm, session)
+    await closeSession(warm, session)
     return
   }
 
@@ -600,6 +746,8 @@ function stop(
 
 /** 从某个时间锚点续上下一发。 */
 function armNext(warm: WarmPlugin, session: WarmSession, at: number): void {
+  if (warm.closed || warm.handingOff || session.closed) return
+
   const next = at + warm.config.intervalMs
   setTimer(warm, session, next)
   setTitle(warm, session, WARM_MARK)
@@ -607,8 +755,8 @@ function armNext(warm: WarmPlugin, session: WarmSession, at: number): void {
 }
 
 /** 用现有锚点尝试继续保温；锚点可能已经过期。 */
-function resume(warm: WarmPlugin, session: WarmSession, now: number): void {
-  const result = evaluateWarmth(session.state, now, warm.config, 0)
+function resume(warm: WarmPlugin, session: WarmSession, now: number, grace = 0): void {
+  const result = evaluateWarmth(session.state, now, warm.config, grace)
   if (result.kind === "stop") return stop(warm, session, result.reason, now)
 
   armNext(warm, session, result.at)
@@ -689,8 +837,10 @@ async function runIntentEnable(event: EventOf<"intent.enable">): Promise<void> {
     requestAnchorAt,
   )
 
-  await writeStored(warm, sessionID, stored)
   if (warm.closed) throw new Error("实例已关闭")
+  await writeStored(warm, sessionID, stored)
+  // 写盘已完成，意图已经落盘；cleanup 发生在写盘期间时按成功结算。
+  if (warm.closed) return
 
   const session = warm.sessions.get(sessionID) ?? createSession(warm, sessionID, stored)
 
@@ -714,7 +864,7 @@ async function runIntentDisable(event: EventOf<"intent.disable">): Promise<void>
   const stored = await readStoredSafe(warm, sessionID)
   if (stored === undefined) {
     const session = warm.sessions.get(sessionID)
-    if (session !== undefined) closeSession(warm, session)
+    if (session !== undefined) await closeSession(warm, session)
     return
   }
 
@@ -725,7 +875,7 @@ async function runIntentDisable(event: EventOf<"intent.disable">): Promise<void>
   if (session === undefined) return
 
   deactivate(warm, session, "off", event.at)
-  closeSession(warm, session)
+  await closeSession(warm, session)
 }
 
 async function onRequestStarted(event: EventOf<"request.started">): Promise<void> {
@@ -794,7 +944,7 @@ async function onTimerFired(event: EventOf<"timer.fired">): Promise<void> {
   const { warm, session } = ctx
   const { state } = session
 
-  if (!state.enabled) return
+  if (!state.enabled || warm.handingOff) return
   if (state.requestStreaming) return
 
   const result = evaluateWarmth(state, event.at, warm.config, TIMER_GRACE_MS)
@@ -810,7 +960,7 @@ async function onPingSucceeded(event: EventOf<"ping.succeeded">): Promise<void> 
   const { warm, session } = ctx
   const { state } = session
 
-  if (!state.enabled || event.version !== state.version) return
+  if (warm.handingOff || !state.enabled || event.version !== state.version) return
 
   const { usage } = event
   const result = evaluatePing(usage, warm.config.minHitRate)
@@ -830,7 +980,7 @@ async function onPingFailed(event: EventOf<"ping.failed">): Promise<void> {
   if (ctx === undefined) return
   const { warm, session } = ctx
 
-  if (!session.state.enabled || event.version !== session.state.version) return
+  if (warm.handingOff || !session.state.enabled || event.version !== session.state.version) return
 
   stop(warm, session, "ping_failed", event.at, { error: event.error })
 }
@@ -927,6 +1077,7 @@ async function restoreSession(
 
   const prepared = await prepareRestore(warm, sessionID, stored)
   if (prepared.kind === "skip") return undefined
+  if (warm.closed || warm.handingOff) return undefined
 
   const session = createSession(warm, sessionID, stored)
   applyFacts(session.state, {
@@ -934,7 +1085,7 @@ async function restoreSession(
     pingAnchorAt: stored.pingAnchorAt,
     requestAnchorAt: prepared.requestAt,
   })
-  if (session.state.enabled) resume(warm, session, Date.now())
+  if (session.state.enabled) resume(warm, session, Date.now(), TIMER_GRACE_MS)
   return session
 }
 
@@ -1003,7 +1154,7 @@ async function onArchived(event: EventOf<"session.archived">): Promise<void> {
   const current = warm.sessions.get(sessionID)
   if (current !== undefined) {
     deactivate(warm, current, "archived", event.at)
-    closeSession(warm, current)
+    await closeSession(warm, current)
   }
 }
 
@@ -1017,7 +1168,7 @@ async function onDeleted(event: EventOf<"session.deleted">): Promise<void> {
     .catch((error) => log("delete_failed", { sessionID: event.sessionId, error: String(error) }))
 
   const session = warm.sessions.get(event.sessionId)
-  if (session !== undefined) closeSession(warm, session)
+  if (session !== undefined) await closeSession(warm, session)
 }
 
 /** move：先移出旧实例，再移入目标 location 的实例。 */
@@ -1031,14 +1182,14 @@ async function onMoved(event: EventOf<"session.moved">): Promise<void> {
   } catch {
     for (const owner of bus.warms.values()) {
       const session = owner.sessions.get(event.sessionId)
-      if (session !== undefined) closeSession(owner, session)
+      if (session !== undefined) await closeSession(owner, session)
     }
     return
   }
 
   let target: WarmPlugin | undefined
   for (const candidate of bus.warms.values()) {
-    if (candidate.closed) continue
+    if (candidate.closed || candidate.handingOff) continue
     if (candidate.ctx.location.directory === info.location.directory) {
       target = candidate
       break
@@ -1048,13 +1199,14 @@ async function onMoved(event: EventOf<"session.moved">): Promise<void> {
   for (const owner of bus.warms.values()) {
     if (owner === target) continue
     const session = owner.sessions.get(event.sessionId)
-    if (session !== undefined) closeSession(owner, session)
+    if (session !== undefined) await closeSession(owner, session)
   }
 
   if (target === undefined) return
 
   const stored = await readStoredSafe(target, event.sessionId)
   if (stored?.enabled !== true) return
+  if (target.closed || target.handingOff) return
 
   await restoreSession(target, event.sessionId, stored)
 }
@@ -1093,86 +1245,124 @@ export default Plugin.define({
   async setup(ctx) {
     const warm: WarmPlugin = {
       id: randomUUID(),
+      directory: ctx.location.directory,
+      seq: 0,
       ctx,
       config: readConfig(ctx.options),
       sessions: new Map(),
+      pending: [],
+      ready: false,
       closed: false,
+      handingOff: false,
     }
     bus.register(warm)
 
-    await restore(warm).catch((error) => log("restore_failed", { error: String(error) }))
-
-    await ctx.command.transform((editor) => {
-      editor.add({
-        name: "keep-warm",
-        description: "为当前会话保温 prompt cache",
-        async execute(input) {
-          const argument = input.prompt.text.trim()
-          if (argument !== "" && argument !== "off") throw new Error("用法：/keep-warm [off]")
-
-          const emit = bus.bind({ warmId: warm.id, sessionId: input.sessionID })
-          await emitIntent(emit, argument === "off" ? { type: "intent.disable" } : { type: "intent.enable" })
-        },
-      })
-    })
-
     const abort = new AbortController()
-    void (async () => {
-      try {
-        for await (const event of ctx.event.subscribe({
-          types: [
-            "session.step.started",
-            "session.step.streamed",
-            "session.step.ended",
-            "session.step.failed",
-            "session.compaction.started",
-            "session.archived",
-            "session.deleted",
-            "session.moved",
-          ],
-          signal: abort.signal,
-        })) {
-          const at = event.type === "session.step.started" ? event.data.started : event.created
-          const emit = bus.bind({ warmId: warm.id, sessionId: event.data.sessionID, at })
-          if (event.type === "session.step.started") {
-            emit({ type: "request.started" })
-          } else if (event.type === "session.step.streamed") {
-            emit({ type: "request.streamed" })
-          } else if (event.type === "session.step.ended") {
-            emit({ type: "request.succeeded", usage: event.data.tokens })
-          } else if (event.type === "session.step.failed") {
-            emit({ type: "request.failed", usage: event.data.tokens })
-          } else if (event.type === "session.compaction.started") {
-            emit({ type: "compaction.started" })
-          } else if (event.type === "session.archived") {
-            emit({ type: "session.archived" })
-          } else if (event.type === "session.moved") {
-            emit({ type: "session.moved" })
-          } else if (event.type === "session.deleted") {
-            emit({ type: "session.deleted" })
+    warm.abort = abort
+
+    try {
+      // 命令先注册：handoff 期间列表不断档；调用由 Plugin.awaitActivation 兜底。
+      await ctx.command.transform((editor) => {
+        editor.add({
+          name: "keep-warm",
+          description: "为当前会话保温 prompt cache",
+          async execute(input) {
+            const argument = input.prompt.text.trim()
+            if (argument !== "" && argument !== "off") throw new Error("用法：/keep-warm [off]")
+            if (warm.closed || bus.get(warm.id) !== warm) throw new Error("实例已关闭")
+
+            bus.ensureQueue(input.sessionID)
+            const emit = bus.bind({ warmId: warm.id, sessionId: input.sessionID })
+            await emitIntent(emit, argument === "off" ? { type: "intent.disable" } : { type: "intent.enable" })
+          },
+        })
+      })
+
+      // setup 期间事件进入 warm.pending；生命周期事件先确保有队列。
+      void (async () => {
+        try {
+          for await (const event of ctx.event.subscribe({
+            types: [
+              "session.step.started",
+              "session.step.streamed",
+              "session.step.ended",
+              "session.step.failed",
+              "session.compaction.started",
+              "session.archived",
+              "session.deleted",
+              "session.moved",
+            ],
+            signal: abort.signal,
+          })) {
+            const at = event.type === "session.step.started" ? event.data.started : event.created
+            if (
+              event.type === "session.archived" ||
+              event.type === "session.deleted" ||
+              event.type === "session.moved"
+            ) {
+              bus.ensureQueue(event.data.sessionID)
+            }
+
+            const emit = bus.bind({ warmId: warm.id, sessionId: event.data.sessionID, at })
+            if (event.type === "session.step.started") {
+              emit({ type: "request.started" })
+            } else if (event.type === "session.step.streamed") {
+              emit({ type: "request.streamed" })
+            } else if (event.type === "session.step.ended") {
+              emit({ type: "request.succeeded", usage: event.data.tokens })
+            } else if (event.type === "session.step.failed") {
+              emit({ type: "request.failed", usage: event.data.tokens })
+            } else if (event.type === "session.compaction.started") {
+              emit({ type: "compaction.started" })
+            } else if (event.type === "session.archived") {
+              emit({ type: "session.archived" })
+            } else if (event.type === "session.moved") {
+              emit({ type: "session.moved" })
+            } else if (event.type === "session.deleted") {
+              emit({ type: "session.deleted" })
+            }
           }
+        } catch (error) {
+          if (!abort.signal.aborted) log("event_stream_failed", { error: String(error) })
         }
-      } catch (error) {
-        if (!abort.signal.aborted) log("event_stream_failed", { error: String(error) })
-      }
-    })()
+      })()
+
+      warm.seq = registerInstance(warm, () => takeOverWarm(warm))
+
+      await takeOverInstances(olderInstances(warm.directory, warm.seq))
+
+      await restore(warm)
+
+      bus.flushPending(warm.id)
+    } catch (error) {
+      abort.abort()
+      warm.closed = true
+      warm.pending.length = 0
+      for (const session of warm.sessions.values()) clearTimer(session)
+      warm.sessions.clear()
+      unregisterInstance(warm.id)
+      bus.unregister(warm.id)
+      throw error
+    }
 
     return async () => {
+      warm.closed = true
       abort.abort()
 
       const sessions = [...warm.sessions.values()]
       for (const session of sessions) clearTimer(session)
 
       await Promise.race([
-        Promise.allSettled(sessions.map((session) => session.writes)),
+        settleWrites(warm),
         new Promise<void>((resolve) => setTimeout(resolve, SHUTDOWN_GRACE_MS)),
       ])
 
-      warm.closed = true
       bus.unregister(warm.id)
+      unregisterInstance(warm.id)
 
       for (const session of sessions) session.closed = true
       warm.sessions.clear()
+      warm.pending.length = 0
     }
   },
 })

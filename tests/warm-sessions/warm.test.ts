@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { WarmBus } from "../../opencode/plugins/warm-sessions/index.ts"
 import { createFake, createStorage, waitFor, type FakeOptions } from "./helpers.ts"
 
 const sessionID = "ses_test"
@@ -451,9 +452,85 @@ describe("warm-sessions", () => {
 
   test("实例关闭时，排队中的 enable 命令失败", async () => {
     const fake = await createFake({ messages: [], getDelayMs: 100 })
-    const pending = fake.command()
+    const pending = fake.command().catch((error: unknown) => error as Error)
     await fake.cleanup()
-    await expect(pending).rejects.toThrow("实例已关闭")
+    const result = await pending
+    expect(result instanceof Error ? result.message : "").toContain("实例已关闭")
+  })
+
+  test("cleanup 未返回时命令立即失败", async () => {
+    const shared = createStorage()
+    const originalSet = shared.set
+    let blocked = false
+    let release: (() => void) | undefined
+    shared.set = async (k, v) => {
+      if (blocked) {
+        await new Promise<void>((resolve) => {
+          release = resolve
+        })
+      }
+      return originalSet(k, v)
+    }
+
+    const fake = await createFake({
+      storage: shared,
+      messages: [assistant(Date.now())],
+      interval: "20ms",
+      duration: "1h",
+    })
+    let cleaning: Promise<void> | undefined
+    try {
+      await fake.command()
+      blocked = true
+      await waitFor(() => fake.generated >= 1)
+      await waitFor(() => release !== undefined)
+
+      cleaning = fake.cleanup()
+      const result = await fake.command().catch((error: unknown) => error as Error)
+      expect(result instanceof Error ? result.message : "").toContain("实例已关闭")
+
+      release?.()
+      await cleaning
+    } finally {
+      release?.()
+      await cleaning?.catch(() => undefined)
+      await fake.cleanup().catch(() => undefined)
+    }
+  })
+
+  test("enable 写盘期间 cleanup，命令按成功结算", async () => {
+    const shared = createStorage()
+    const originalSet = shared.set
+    let blocked = false
+    let release: (() => void) | undefined
+    shared.set = async (k, v) => {
+      if (blocked) {
+        await new Promise<void>((resolve) => {
+          release = resolve
+        })
+      }
+      return originalSet(k, v)
+    }
+
+    const fake = await createFake({ storage: shared, messages: [assistant(Date.now())] })
+    let cleaning: Promise<void> | undefined
+    try {
+      blocked = true
+      const pending = fake.command()
+      await waitFor(() => release !== undefined)
+
+      cleaning = fake.cleanup()
+      blocked = false
+      release?.()
+      await pending
+      await cleaning
+
+      expect((await stored(fake))?.enabled).toBe(true)
+    } finally {
+      release?.()
+      await cleaning?.catch(() => undefined)
+      await fake.cleanup().catch(() => undefined)
+    }
   })
 
   test("启动时发现归档会话会写 tombstone", async () => {
@@ -556,6 +633,148 @@ describe("warm-sessions", () => {
     } finally {
       await source.cleanup()
       await target?.cleanup()
+    }
+  })
+
+  test("setup 期间进入 pending，flush 后入队", async () => {
+    const bus = new WarmBus()
+    const warm = {
+      id: "w",
+      closed: false,
+      ready: false,
+      pending: [] as unknown[],
+      sessions: new Map(),
+    }
+    bus.register(warm as never)
+
+    bus.ensureQueue("s1")
+    bus.emit({ type: "session.deleted", warmId: "w", sessionId: "s1" })
+    await Bun.sleep(20)
+    expect(warm.pending.length).toBe(1)
+    expect(bus.queues.get("s1")?.events.length).toBe(0)
+
+    bus.flushPending("w")
+    await Bun.sleep(30)
+    expect(warm.pending.length).toBe(0)
+    expect(bus.queues.has("s1")).toBe(false)
+  })
+
+  test("ensureQueue 重新打开已关闭的队列", () => {
+    const bus = new WarmBus()
+    const first = bus.ensureQueue("s1")
+    bus.closeQueue("s1")
+    expect(first.closing).toBe(true)
+
+    const second = bus.ensureQueue("s1")
+    expect(second).toBe(first)
+    expect(first.closing).toBe(false)
+  })
+
+  test("closeQueue 在其他 warm 仍管理 session 时不停收", () => {
+    const bus = new WarmBus()
+    const queue = bus.ensureQueue("s1")
+    bus.register({
+      id: "w",
+      closed: false,
+      sessions: new Map([["s1", {}]]),
+    } as never)
+
+    bus.closeQueue("s1")
+    expect(queue.closing).toBe(false)
+  })
+
+  test("restore 在间隔边界后 5s 内补发一次 ping", async () => {
+    const created = Date.now() - 31_000
+    const shared = createStorage({ [key]: { enabled: true, pingAnchorAt: created } })
+    await withFake(
+      { storage: shared, messages: [assistant(created)], interval: "30s", duration: "1h" },
+      async (fake) => {
+        await waitFor(() => fake.generated >= 1)
+        expect(fake.generated).toBe(1)
+      },
+    )
+  })
+
+  test("restore 超过 grace 仍停止", async () => {
+    const created = Date.now() - 40_000
+    const shared = createStorage({ [key]: { enabled: true, pingAnchorAt: created } })
+    await withFake(
+      { storage: shared, messages: [assistant(created)], interval: "30s", duration: "1h" },
+      async (fake) => {
+        await waitFor(() => fake.updates.some((update) => update.title === "💤"))
+        await Bun.sleep(80)
+        expect(fake.generated).toBe(0)
+      },
+    )
+  })
+
+  test("takeover 后到达的 ping 结果不落盘", async () => {
+    const oldFake = await createFake({
+      messages: [assistant(Date.now())],
+      interval: "20ms",
+      duration: "1h",
+      generateDelayMs: 120,
+    })
+    let newFake: Fake | undefined
+    try {
+      await oldFake.command()
+      await waitFor(() => oldFake.generated >= 1)
+
+      newFake = await createFake({ messages: [assistant(Date.now())], interval: "1h", duration: "1h" })
+      await Bun.sleep(200)
+
+      expect((await stored(oldFake))?.pingAnchorAt).toBeUndefined()
+    } finally {
+      await oldFake.cleanup()
+      await newFake?.cleanup()
+    }
+  })
+
+  test("takeover 等待 warm 写链完成", async () => {
+    const shared = createStorage()
+    const originalSet = shared.set
+    let delayed = false
+    shared.set = async (k, v) => {
+      if (delayed) await Bun.sleep(80)
+      return originalSet(k, v)
+    }
+
+    const messages = [assistant(Date.now())]
+    const oldFake = await createFake({ storage: shared, messages, interval: "30ms", duration: "1h" })
+    let newFake: Fake | undefined
+    try {
+      await oldFake.command()
+      delayed = true
+      await waitFor(() => oldFake.generated >= 1)
+
+      newFake = await createFake({ storage: shared, messages, interval: "30ms", duration: "1h" })
+      await waitFor(() => newFake!.generated >= 1)
+
+      expect((await stored(newFake))?.pingAnchorAt).toBeDefined()
+    } finally {
+      await oldFake.cleanup()
+      await newFake?.cleanup()
+    }
+  })
+
+  test("新实例 takeover 后旧实例停止 ping", async () => {
+    const shared = createStorage()
+    const messages = [assistant(Date.now())]
+    const oldFake = await createFake({ storage: shared, messages, interval: "30ms", duration: "1h" })
+    let newFake: Fake | undefined
+    try {
+      await oldFake.command()
+      await waitFor(() => oldFake.generated >= 1)
+
+      newFake = await createFake({ storage: shared, messages, interval: "30ms", duration: "1h" })
+      await waitFor(() => newFake!.generated >= 1)
+
+      const stoppedAt = oldFake.generated
+      await Bun.sleep(120)
+      expect(oldFake.generated).toBe(stoppedAt)
+    } finally {
+      await oldFake.cleanup()
+      await newFake?.cleanup()
     }
   })
 })
