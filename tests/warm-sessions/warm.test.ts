@@ -174,27 +174,48 @@ describe("warm-sessions", () => {
     )
   })
 
-  test("真实请求成功且有 tokens 才刷新锚点并排期", async () => {
+  test("真实请求 Streamed 后按锚点排期并 ping", async () => {
     await withFake({ messages: [], interval: "30ms", duration: "1h" }, async (fake) => {
       await fake.command()
       await waitFor(() => fake.updates.some((update) => update.title === "💤"))
 
       await stepStarted(fake)
       await stepStreamed(fake)
+      // 标题在 Streamed 就应翻 ☀️，不等 Ended。
+      await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
       await stepEnded(fake, usage)
 
       await waitFor(() => fake.generated >= 1)
-      await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
     })
   })
 
-  test("中断/失败请求没有 tokens，不刷新锚点", async () => {
+  test("正常请求不重复写标题", async () => {
+    await withFake(
+      { messages: [assistant(Date.now())], interval: "1h", duration: "1h" },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
+
+        const updates = fake.updates.length
+        const gets = fake.getCount
+
+        await stepStarted(fake)
+        await stepStreamed(fake)
+        await stepEnded(fake, usage)
+        await Bun.sleep(50)
+
+        expect(fake.updates.length).toBe(updates)
+        expect(fake.getCount).toBe(gets)
+      },
+    )
+  })
+
+  test("首 token 前失败不刷新锚点", async () => {
     await withFake({ messages: [], interval: "30ms", duration: "1h" }, async (fake) => {
       await fake.command()
       await waitFor(() => fake.updates.some((update) => update.title === "💤"))
 
       await stepStarted(fake)
-      await stepStreamed(fake)
       await stepFailed(fake)
 
       await Bun.sleep(100)
@@ -395,17 +416,17 @@ describe("warm-sessions", () => {
     )
   })
 
-  test("失败但带 tokens 的 step 也刷新锚点并继续保温", async () => {
+  test("Streamed 后失败仍继续保温，不依赖 usage", async () => {
     await withFake({ messages: [], interval: "30ms", duration: "1h" }, async (fake) => {
       await fake.command()
       await waitFor(() => fake.updates.some((update) => update.title === "💤"))
 
       await stepStarted(fake)
       await stepStreamed(fake)
-      await stepFailed(fake, usage)
+      await stepFailed(fake)
 
       await waitFor(() => fake.generated >= 1)
-      await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
+      expect(fake.updates.some((update) => update.title === "☀️")).toBe(true)
     })
   })
 
@@ -667,6 +688,43 @@ describe("warm-sessions", () => {
     }
   })
 
+  test("off 会等前一个 ping 的持久化，最终记录为 disabled", async () => {
+    const shared = createStorage()
+    const originalSet = shared.set
+    let delayPersist = false
+    let persistStarted = false
+    shared.set = async (k, v) => {
+      const stored = v as { enabled?: boolean; pingAnchorAt?: number } | undefined
+      if (delayPersist && stored?.enabled === true && stored.pingAnchorAt !== undefined) {
+        persistStarted = true
+        await Bun.sleep(20)
+      }
+      return originalSet(k, v)
+    }
+
+    const fake = await createFake({
+      messages: [assistant(Date.now())],
+      interval: "100ms",
+      duration: "1h",
+      storage: shared,
+    })
+    try {
+      await fake.command()
+      delayPersist = true
+      await waitFor(() => fake.generated >= 1)
+      await waitFor(() => persistStarted)
+
+      await fake.command("off")
+
+      delayPersist = false
+      expect((await stored(fake))?.enabled).toBe(false)
+    } finally {
+      delayPersist = false
+      shared.set = originalSet
+      await fake.cleanup()
+    }
+  })
+
   test("move 后源实例停止，目标 location 接管", async () => {
     const shared = createStorage()
     const created = Date.now()
@@ -807,7 +865,7 @@ describe("warm-sessions", () => {
     }
   })
 
-  test("takeover 等待 warm 写链完成", async () => {
+  test("takeover 等待 in-flight handler 完成", async () => {
     const shared = createStorage()
     const originalSet = shared.set
     let delayed = false

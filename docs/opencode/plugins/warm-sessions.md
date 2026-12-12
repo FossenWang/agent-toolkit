@@ -39,7 +39,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 
 保温对象是**当前前缀缓存**，不是请求。请求只是缓存写入的载体。
 
-- **缓存锚点（anchor）**：一次缓存写入的时间证据；真实请求和成功 ping 各自产生一个时间戳。prompt usage 只用来判断这次请求是否值得当证据，不再存储。
+- **缓存锚点（anchor）**：一次缓存写入的时间证据。运行期以响应体结束（`Step.Streamed`）作为真实请求完成的证据；恢复时从 `session.context` 的 tokens 推断。prompt usage 不参与请求锚点的判断，只用于 ping 命中率。
 - **缓存寿命**：MVP 只走无 TTL 路径，等于配置的 ping 间隔，默认 25 分钟。时间基准取 `max(最近真实请求 dispatch, 最近 ping.at)`。
 - **缓存存活**：`now < 时间基准 + 缓存寿命`。
 - **12 小时窗口**：从最近一次真实请求的 dispatch 算；ping 不延长。窗口是成本上限，时间到即停，即使缓存还活着。
@@ -81,7 +81,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 - 队列创建是显式的：`createSession`、命令发 intent 前、生命周期事件适配器调用 `ensureQueue`。
 - 事实事件没有队列就丢弃；`emit` 不判断事件类型，也不创建队列。
 - 命令用 `emitIntent` 把 `settle` 塞进 `intent.enable` / `intent.disable` payload，再 `await` handler 结果。
-- 请求开始/结束不来自 hook：`request.started` 由 `session.step.started` 生成（`at` 用 payload 的 dispatch 时间），`request.streamed` 由 `session.step.streamed` 生成；`request.succeeded` / `request.failed` 来自 `session.step.ended` / `session.step.failed`。
+- 请求开始/结束不来自 hook：`step.started` 由 `session.step.started` 生成（`at` 用 payload 的 dispatch 时间），`step.streamed` 由 `session.step.streamed` 生成；`step.ended` / `step.failed` 来自 `session.step.ended` / `session.step.failed`。
 - 插件不再注册任何 session hook：请求、compaction、生命周期全部来自事件订阅；command 只发 intent，timer / ping 只发内部事件。
 - 会话关闭后队列 `closing=true`，事实事件不再入队；显式 `ensureQueue`（enable / 生命周期）会重新打开同一个队列，不替换；剩余事件 drain 完且没有 runtime 后销毁。
 
@@ -95,7 +95,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 | `Event` | `{ id, warmId, sessionId, at } & payload` |
 | `SessionQueue` | 按 `sessionID` 的 FIFO：`events` + `running` + `current` + `closing`；由 `WarmBus` 持有 |
 | `WarmPlugin.pending` | setup 期间的事件缓冲，restore 后 `flushPending` |
-| `WarmSession` | `state` + timer + 自己的写链 + `closed` |
+| `WarmSession` | `state` + timer + `closed` |
 | `bind(scope)` | 绑定路由字段（`warmId` / `sessionId` / 可选 `at`），返回 `(payload) => void`；`at` 缺省由 `emit` 补 `Date.now()` |
 | `emitIntent` | 命令侧：给 `intent.*` payload 塞入 `settle`，返回可 `await` 的 Promise |
 | `Handler<E>` | 事件 handler 类型：`(event: E) => Promise<void>` |
@@ -118,10 +118,10 @@ type Event = {
 ```text
 intent.enable / intent.disable                     // 操作：payload 带 settle
 session.archived / session.deleted / session.moved // 生命周期：操作
-request.started                                    // Step.Started：请求 dispatch / assistant step 开始
-request.streamed                                   // Step.Streamed：响应体结束，tool 仍在跑
-request.succeeded                                  // Step.Ended：带 usage
-request.failed                                     // Step.Failed：可能带 usage
+step.started                                       // Step.Started：dispatch / assistant step 开始
+step.streamed                                      // Step.Streamed：响应体结束，tool 仍在跑
+step.ended                                         // Step.Ended：step 结束，带 usage
+step.failed                                        // Step.Failed：step 失败，可能带 usage
 compaction.started                                 // session.compaction.started
 timer.fired
 ping.succeeded / ping.failed
@@ -151,10 +151,10 @@ type HandlerTable = {
 
 | 类别 | 例子 | 方式 |
 | --- | --- | --- |
-| 用户意图 / 终态 | `enabled`、删除、归档 | 在 handler 里同步写透；命令等待 `settle` |
-| 派生证据 | ping 的 `pingAnchorAt` | 走写链，可异步、可丢 |
+| 用户意图 / 终态 | `enabled`、删除、归档 | 在 handler 里 `await` 写透；失败回给命令 |
+| 派生证据 | ping 的 `pingAnchorAt`、标题 | 在同一个 handler 里 `await`；失败只记日志 |
 
-`intent.enable` handler 把清理后的快照（`enabled` + 可用锚点）一次同步写透，不经过写链；ping 产生的锚点仍走写链，允许异步和丢失。
+`intent.enable` handler 把清理后的快照（`enabled` + 可用锚点）一次写透；ping 产生的锚点在对应 handler 内写完再继续排期。所有写都由每会话队列串行化，不再有独立的写链。
 
 命令驱动的写透失败会回传给命令，不静默成功：`intent.enable` 写盘失败、`intent.disable` 的读取或落盘失败都会让 `/keep-warm` 报错，运行时保持原状。归档、删除这类事实驱动路径仍只记日志，因为运行时必须继续收尾。
 
@@ -173,7 +173,7 @@ type HandlerTable = {
 | 归档 | 适配器 `ensureQueue`；handler：落盘 → `deactivate` + `closeSession` |
 | 删除 | 适配器 `ensureQueue`；handler：删记录 → `closeSession` |
 | 会话关闭 | 没有其他 warm 管理时 `closeQueue` 标记 `closing`，停止接收事实事件；显式 `ensureQueue` 会重新打开；剩余事件 drain 且无 runtime 后删除队列 |
-| 插件卸载 | 清 timer、flush 写链、注销；队列里剩余事件继续由 handler 收尾 |
+| 插件卸载 | 清 timer、等 in-flight handler 收尾（上限 2s）、注销；队列里剩余事件继续由 handler 收尾 |
 
 事实读取失败就不创建；没有占位、没有 hydrate、没有重试。
 
@@ -258,9 +258,8 @@ setup 完全不等事件；`flushPending` 之后返回。
 1. 标记 `handingOff`；
 2. 清掉所有 timer；
 3. abort 自己的事件订阅；
-4. `bus.idle(warm)`：只等该实例自己的事件和队列，不等其他 location；
-5. 逐个 session 等自己的写链 flush；
-6. resolve；标记 `closed`，记录留到 cleanup。
+4. `bus.idle(warm)`：等该实例自己的事件和 in-flight handler，不等其他 location；
+5. resolve；标记 `closed`，记录留到 cleanup。
 
 交接期间：
 
@@ -268,7 +267,7 @@ setup 完全不等事件；`flushPending` 之后返回。
 - `timer.fired` no-op，不再 ping；
 - `setTimer` / `armNext` 不再排期；
 - 新实例只在 restore 之后才排 timer；旧实例不再排新 timer。在途 `session.generate()` 不会取消，仍有极小概率多发一次；
-- ping 结果 handler 检查 `handingOff`，避免 idle 之后追加写链。
+- ping 结果 handler 检查 `handingOff`，避免 idle 之后追加状态变更或写。
 
 ### Ping 的交接保证
 
@@ -303,10 +302,10 @@ setup 完全不等事件；`flushPending` 之后返回。
 
 1. 启动 scan 读取所有 enabled 的持久化快照。
 2. 对每个 session 读 `session.get`：父会话跳过；`location` 与实例不一致跳过；已归档写 `enabled:false` 并保留 `pingAnchorAt`。
-3. 读 `session.context` 得到真实锚点和最新 completed compaction。assistant 只要有 tokens 就可以作为请求锚点，不要求它成功结束；aborted 也可能带真实 tokens，全 0 tokens 才跳过。
+3. 读 `session.context` 得到真实锚点和最新 completed compaction。恢复时 assistant 只要有 tokens 就可以作为请求锚点，不要求它成功结束；aborted 也可能带真实 tokens，全 0 tokens 才跳过。
 4. 恢复直接应用状态（`applyFacts` + `resume`），不经过事件队列；恢复不是事件。
 5. `resume` 使用 5s grace：超过间隔但在 5s 内仍判 warm，排到时间锚点 + 间隔（可能已过去，下一 tick 立即触发）；超出 grace 才进入 Stopped。
-6. `/keep-warm` 用 `emitIntent` 投 `intent.enable` 并等待结果；handler 校验父会话、归档和 location，把清理后的快照（`enabled` + 可用锚点）**同步写透**，再 `createSession` → `applyFacts` → `resume`。
+6. `/keep-warm` 用 `emitIntent` 投 `intent.enable` 并等待结果；handler 校验父会话、归档和 location，把清理后的快照（`enabled` + 可用锚点）**写透后再继续**，再 `createSession` → `applyFacts` → `resume`。
 
 开启命令不伪造锚点、不立即 ping。
 
@@ -314,7 +313,7 @@ setup 完全不等事件；`flushPending` 之后返回。
 
 timer 到期时先 `session.get` 判断状态：
 
-1. 响应体仍在流式返回（`requestStreaming`）→ 到期直接丢弃；`Step.Streamed` / `Step.Ended` / `Step.Failed` 会重新排。
+1. 响应体仍在流式返回（`requestStreaming`）→ 到期直接丢弃；`Step.Streamed` 会重新排，首 token 前的 `Step.Failed` 会重新评估。
 2. 其余情况（空闲或 tool 相位）→ 正常检查窗口和缓存，决定 ping 或停。tool 相位不是特殊状态。
 3. 其余情况投递 `timer.fired`，handler 检查 12h 窗口和缓存存活：
    - 没有请求锚点 → Stopped(`no_request`)
@@ -335,12 +334,14 @@ timer 到期时先 `session.get` 判断状态：
 运行期按 step 事件迁移，不再使用 `context` hook：
 
 - `Step.Started`：记录 `lastRequestAt = started`（dispatch 时刻），`requestStreaming = true`，取消当前 timer。它可能在首个输出时发，也可能在失败结算/stream 结束时补发；因此 pre-token 失败不会取消 timer。
-- `Step.Streamed`：响应体结束，`requestStreaming = false`；按 `lastRequestAt + interval` 重新 arm 一个 timer，工具执行期间到期就可以 ping。tool 相位不单独建模。
-- `Step.Ended`：带 usage；`requestAnchorAt = lastRequestAt`，结束 step，按最新时间锚点重新评估。
-- `Step.Failed`：**只要带有效 tokens，也同样刷新 `requestAnchorAt`**；没有 usage 才只清请求状态、按旧锚点重新评估。
-- 重试复用同一个 assistant message ID；每次 `Step.Started` 都覆盖 `lastRequestAt`，最终以最后成功或带 usage 的失败为准。
+- `Step.Streamed`：响应体结束，请求完成。`requestStreaming = false`，`requestAnchorAt = lastRequestAt`，清 `stopReason`，按 `lastRequestAt + interval` 排下一发，并把标题切到 ☀️。tool 相位不单独建模，长工具期间到期即可 ping。**这是保温状态真正启动/恢复的时点。**
+- `Step.Ended`：只提供 usage；不参与锚点、排期或标题。
+- `Step.Failed`：
+  - 见过 `Streamed`：请求已经完成，失败发生在 tool 相位，不改变保温状态；
+  - 没见过 `Streamed`：首 token 前失败，没有新的缓存证据；清请求状态后按现有时间锚点重新评估，标题只在最终状态变化时更新。
+- 重试复用同一个 assistant message ID；每次 `Step.Started` 都覆盖 `lastRequestAt`，最终以最后一次 `Streamed` 为准。
 
-失败但带 tokens 的请求（工具执行期间 Esc、content-filter、unknown finish）也是缓存证据，不能再一律丢弃；全 0 tokens 的失败行没有证据，跳过。
+请求是否算缓存证据只看 `Step.Streamed`，不要求 usage；首 token 前失败没有证据。
 
 ### compaction
 
@@ -348,7 +349,7 @@ compaction 后前缀已经换了，旧缓存不再代表当前上下文：
 
 - 只接 `session.compaction.started`。它覆盖自动、手动、native 和“预计算摘要被直接复用”的落地压缩；不覆盖后台 precompute。
 - 后台 precompute 只生成摘要、不替换当前上下文，前缀没变，因此**不应该**停止保温。原来的 `compaction` hook 会把 precompute 当成压缩，导致误停；该 hook 已移除。
-- handler 落 Stopped(`compacted`)，`clearTimer` + `setTitle(💤)`，并清空内存中的请求锚点、ping 锚点和 `lastRequestAt`；
+- handler 落 Stopped(`compacted`)，`clearTimer`，并由状态迁移同步标题（💤），清空内存中的请求锚点、ping 锚点和 `lastRequestAt`；
 - 不主动 ping；
 - 等下一条真实请求。
 
@@ -397,9 +398,9 @@ ping 前只看时间，因为此时还没有新的 usage；任一条件不满足
 
 12h 窗口从最近真实请求的 dispatch 算，间隔从 `max(最近真实请求 dispatch, 最近 ping.at)` 算。5 秒 grace 同时用于 timer 抖动和 restore / 交接：边界落在最近 5 秒内时补一次 ping，而不是直接判过期。
 
-模型响应体仍在流式返回（`requestStreaming`）时 timer 到期直接丢弃；`Step.Streamed` / `Step.Ended` / `Step.Failed` 会重新排。tool 相位不拦截 ping。
+模型响应体仍在流式返回（`requestStreaming`）时 timer 到期直接丢弃；`Step.Streamed` 会重新排，首 token 前的 `Step.Failed` 会重新评估。tool 相位不拦截 ping。
 
-注意 `Step.Started` 要等首个输出才发布：dispatch 后、首 token 之前 timer 到期不会丢弃，按旧锚点照常 ping。dispatch 不是缓存证据，这次 ping 是请求最终失败时保住旧前缀的保险；请求成功时由它自己的 usage 锚点续排，并与 ping 锚点取更晚者。
+注意 `Step.Started` 要等首个输出才发布：dispatch 后、首 token 之前 timer 到期不会丢弃，按旧锚点照常 ping。dispatch 不是缓存证据（运行期以 `Step.Streamed` 为完成证据），这次 ping 是请求最终失败时保住旧前缀的保险；请求完成（`Streamed`）后由它自己的 dispatch 锚点续排，并与 ping 锚点取更晚者。
 
 ping 成功时不走时间判断：旧锚点按定义已经到间隔边界，再拿它判断会误杀刚刚被证明存活的缓存。成功只更新 ping 锚点并直接排下一次。
 
@@ -439,7 +440,7 @@ miss = hit < minHitRate
 - `read == 0`：`hit == 0`，直接 miss；
 - 官方 `write > read`：在标准 ping 下会表现为 `hit < 0.5`，默认 `minHitRate = 0.8` 时判 miss；
 - ping prompt `P` 也在分母里，但只有 20~30 tokens，而 system + tools + instructions 固定前缀是几千 tokens，影响 <1%，不需要为它调整阈值；
-- 不需要上一发请求的 anchor 当 baseline，因此不受 stale anchor 和 Step.Ended 时序影响。
+- 不需要上一发请求的 anchor 当 baseline，因此不受 stale anchor 和终端事件时序影响。
 
 判断逻辑只有一条：
 
@@ -486,10 +487,10 @@ session:<sessionID> -> {
 | --- | --- | --- |
 | `enabled` | 用户意图 | 是 |
 | `pingAnchorAt` | 最后一次成功 ping 的时间锚点 | 是 |
-| `requestAnchorAt` | 最近一次有有效 usage 的真实请求时间锚点（成功或带 tokens 的失败） | 否，从 context 重建 / 事件更新 |
+| `requestAnchorAt` | 最近一次响应体结束（`Streamed`）的真实请求 dispatch 时间；恢复时从 context tokens 重建 | 否，从 context 重建 / 事件更新 |
 | `lastRequestAt` | 最近一次真实模型请求的 dispatch 时刻 | 否 |
 | `requestStreaming` | 响应体是否正在流式返回（`Step.Started` → `Step.Streamed`）；tool 相位不单独建模 | 否 |
-| `stopReason` | 运行时停止原因 | 否，仅用于日志和标题 |
+| `stopReason` | 运行时停止原因 | 否，仅用于日志和标题推导 |
 | `version` | 状态版本；timer 和 ping 靠它判断异步结果是否过期 | 否 |
 
 ## 配置
@@ -513,12 +514,12 @@ MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 
 ### 保温语义
 
-- **保温对象是缓存，不是成功请求**：锚点来自 usage 证据；失败请求只要带有效 tokens 也算缓存写入。首 token 前失败、没有 usage 的不算。
-- **失败请求不区分首 token 前后，按自身 dispatch 续排**：`Step.Failed` 没有 usage 时仍保留 `lastRequestAt`。这与官方 warming 在请求开始时重启 loop（`sent = now`）的语义一致；回退旧锚点反而偏离上游，实测也没有样本支持。pre-token 期间的 ping 仍是旧链保险。
+- **保温对象是缓存，不是成功请求**：运行期以 `Step.Streamed` 作为请求完成和缓存写入的证据，不要求 usage；首 token 前失败不算。恢复时以 `session.context` 的 tokens 作为锚点来源。
+- **失败按是否见过 `Streamed` 分流**：见过就是请求已完成后的 tool 相位失败，不改变保温状态；没见过就按现有锚点重新评估，不建立新锚点。首 token 前的失败仍沿用自身 dispatch 做基线，与官方 warming 在请求开始时重启 loop 的语义一致。
 - **只处理顶层会话，默认关闭，`/keep-warm` 显式开启**：避免子会话和批量成本，用户显式付费。
 - **锚点只保存时间戳**：排期只需要时间；`session.context` 是事实来源，不持久化 usage 明细。
 - **ping 命中率用 ping 自身 usage**：避免用上一发 anchor 做分母造成 stale；`minHitRate=0.8` 仍是暂定值，待真实样本校准。
-- **失败请求带 tokens 也是证据**：finish 已到达的失败同样产生 cache write；无 tokens 才跳过。
+- **Streamed 后的失败不需要 usage 也是证据**：响应体已经结束，前缀已被处理；Ended/Failed 的 usage 只用于观测，不参与排期。
 - **compaction 后直接停止，不靠 ping 证明前缀**：compaction 后 ping 仍可能命中旧缓存，数值会误导。
 - **只订阅 `session.compaction.started`，忽略后台 precompute**：precompute 不替换当前前缀，不应停止保温。
 
@@ -526,7 +527,7 @@ MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 
 - **移除 session hooks，请求生命周期用 `Step.*`**：context hook 的 message 转换是 O(history)，step 事件已经足够；`Step.Started.started` 作为 dispatch 时间。
 - **`Step.Streamed` 作为请求体结束，tool 相位不单独建模**：长工具 / question 期间要允许 ping；状态只保留 `requestStreaming`。
-- **pre-token 窗口接受为已知边界**：`dispatch → Step.Started` 之间不额外建模。dispatch 不是缓存证据（只有 usage 才是），请求可能失败；此时 timer 到期仍照常 ping，作为保住旧前缀缓存的保险，避免请求失败时旧链到期、后续全冷。若以后要严格抑制并发 ping，需要先有可靠的 dispatch 信号，并接受“请求失败就丢旧链”的风险。
+- **pre-token 窗口接受为已知边界**：`dispatch → Step.Started` 之间不额外建模。dispatch 不是缓存证据（运行期以 `Streamed` 为准），请求可能失败；此时 timer 到期仍照常 ping，作为保住旧前缀缓存的保险，避免请求失败时旧链到期、后续全冷。若以后要严格抑制并发 ping，需要先有可靠的 dispatch 信号，并接受“请求失败就丢旧链”的风险。
 - **去掉全局入口层 `incoming` / `route` / `busy` / hold**：全局 hold 会卡住旧实例和其他 location，导致 off 丢失和跨实例干扰。
 - **队列按 session 归 `WarmBus`，`WarmSession` 不引用队列**：`session.moved` 时队列归属不应随 warm 转移；队列也可能先于 runtime 存在。
 - **`ensureQueue` 显式调用，`emit` 不建队列、不判断类型**：队列创建是策略，不藏在入口；事实事件没有 runtime 就丢弃。调用点是 `createSession`、命令发 intent 前、`archived/deleted/moved` 适配器。
@@ -538,8 +539,8 @@ MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 ### reload 与新实例交接
 
 - **旧实例不订阅 `location.shutdown`，正常运转到 cleanup**：没有替代实例时继续保温是正确行为；旧实例只在被接管时停止。
-- **新实例通过进程内实例目录主动 takeover，不用 `location.shutdown`**：显式 ack、可等待写链、不依赖上游事件语义。记录使用 `globalThis`、协议版本和 `seq`；只接管同 directory、更旧的实例。
-- **takeover 顺序固定为**：停 timer → abort 订阅 → `bus.idle(warm)` → 写链 flush → closed。旧实例不再排期，事件和写链排空后才让新实例读。
+- **新实例通过进程内实例目录主动 takeover，不用 `location.shutdown`**：显式 ack、可等待 in-flight handler、不依赖上游事件语义。记录使用 `globalThis`、协议版本和 `seq`；只接管同 directory、更旧的实例。
+- **takeover 顺序固定为**：停 timer → abort 订阅 → `bus.idle(warm)` → closed。旧实例不再排期，事件和 in-flight handler 排空后才让新实例读。
 - **交接期 ping 宁多勿漏**：restore 统一使用 5s grace；错过一次可能直接判 expired，永久停止保温，多一次 ping 可接受。`enable` 仍用 grace 0。
 - **命令列表约 200ms 空档接受**：evict 后旧命令不可达，新命令在 location 重建后注册；提前注册把空档缩到最小，没有重叠期。
 - **并发 setup、N setup 失败不纳入常规流程**：当前依赖 location 重建串行；这些属于严重 bug，不为它们增加门控。
@@ -548,19 +549,21 @@ MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 ### 写入与持久化
 
 - **用户意图和终态在 handler 内直接 `await`**：`enabled`、归档、删除等必须完成，失败要回给命令。
-- **派生写走 per-session 写链**：ping 锚点和标题是异步副作用，不阻塞会话队列；每个 session 一条链，互不阻塞。
-- **关闭 session 等自己的写链完成再删除**：`closeSession` 标记 closed、停收队列、`await session.writes`，然后从 `warm.sessions` 删除；不需要额外集合。
-- **takeover / cleanup 逐个 session 等写链**：`settleWrites` 遍历当前 sessions，一个个 `await session.writes`，没有 warm 级聚合。
+- **派生写也在 handler 内 `await`**：ping 锚点和标题由当前 handler 写完再继续；失败只记日志，不影响后续状态迁移。
+- **每会话队列就是唯一序列化点**：所有写按事件 FIFO 执行，终端写自然排在前面的派生写之后，不需要额外写链。
+- **关闭 session 直接删除**：handler 已 `await` 自己的写，`closeSession` 只清 timer、标记 closed、停收队列并删除。
+- **takeover / cleanup 等 in-flight handler**：用 `bus.idle(warm)`；cleanup 保留 2 秒上限，不额外维护写屏障。
 - **enable 写盘期间 cleanup 按成功结算**：写前检查 closed；写盘已完成就返回成功，不回滚，也不在关闭后创建 runtime。
-- **ping handler 检查 `handingOff`，`emit` 对 closed warm 直接丢弃**：防止 idle 之后到达的 ping 结果继续 persist/setTitle。
-- **持久化只存 `enabled` + `pingAnchorAt`**：锚点已经足够；不存 usage 明细、stopReason 或版本字段。派生证据允许丢失。
+- **ping handler 检查 `handingOff`，`emit` 对 closed warm 直接丢弃**：防止 idle 之后到达的 ping 结果继续改状态或写。
+- **标题只在可见状态迁移时更新**：mark 由 `enabled` + `stopReason` 推导；只在 enable / restore、stop、请求结束后的重新排期、off / 归档时写，排期和请求生命周期不重复写标题。
+- **持久化只存 `enabled` + `pingAnchorAt`**：锚点已经足够；不存 usage 明细、stopReason 或版本字段。派生写失败只记日志。
 - **只有 `Session.NotFoundError` 才删记录**：其他读取错误保留记录，避免误删仍然有效的数据；restore 顶层错误重新抛出并清理半初始化 runtime。
 
 ### 工程约束
 
 - **不为运行时不存在的路径加防御**：只在真实生命周期窗口加检查；不为假想竞态增加 abort、回滚、超时或额外状态。
 - **测试不得生造运行时不会发生的 bug**：测试只覆盖真实调用路径，不通过直接调用已注销的闭包、保留已销毁状态来构造挂起。
-- **cleanup 期间的命令检查是真实需求**：cleanup 先置 `closed`，再等待写链；命令注册可能要到 cleanup 返回后才销毁，所以 command 入口必须检查 `warm.closed` / `bus.get`。
+- **cleanup 期间的命令检查是真实需求**：cleanup 先置 `closed`，再等 in-flight handler；命令注册可能要到 cleanup 返回后才销毁，所以 command 入口必须检查 `warm.closed` / `bus.get`。
 
 ### 放弃的替代方案
 
@@ -690,7 +693,7 @@ off 后标题：warm-real-deepseek（标记移除）
 ## 待研究
 
 - **命中率判据**：已改为 ping 自身 `cache.read / (input + read + write) < minHitRate`，默认 `0.8`；不再依赖上一发 anchor。阈值仍需更多缓存块粒度、部分失效和成本样本校准。
-- **失败/中断后的 timer 恢复**：已定；带 tokens 的 `Step.Failed` 也刷新锚点；没有 usage 就按旧锚点重新评估，锚点仍存活就重排，否则停止。
+- **失败/中断后的 timer 恢复**：已定；见过 `Step.Streamed` 的失败不改变保温状态；首 token 前的失败按现有锚点重新评估，锚点仍存活就重排，否则停止。
 - **适配器接入顺序**：已定用 `session.step.started/streamed/ended/failed` 做请求生命周期；`Step.Started` 提供 dispatch 时间，`Step.Streamed` 标记请求结束，`Step.Ended/Failed` 提供 usage。`context` hook 已移除。
 - **reload**：已实现「新旧实例交接」。`opencode reload` 的 location 重建路径在被执行中的 step / shell 拖住时，新旧实例会重叠；新实例通过进程内实例目录接管旧实例。改配置 / 插件文件走 `Plugin.activate`，严格串行。
 - **删除/归档清理**：事件形态已验证；懒清理 vs 事件即时清理仍待定。
@@ -704,15 +707,15 @@ off 后标题：warm-real-deepseek（标记移除）
 - compaction 后停止，等下一条真实请求。
 - 重启后从会话事实重新评估；tombstone 能在缓存仍存活时恢复。
 - `/keep-warm off` 保留 tombstone；归档等于 Off；删除会清理。
-- 请求开始由 `Step.Started` 记录 dispatch 时间，请求结束由 `Step.Streamed` 标记；长工具/question 等待期间允许 ping。
+- 请求完成由 `Step.Streamed` 标记：立刻确立锚点、清 `stopReason`、排下一发并切标题；`Step.Ended` 只提供 usage。
 - `requestStreaming` 时 timer 到期直接丢弃，由 step 结束事件重新排；tool 相位不特殊处理。
-- 带 tokens 的失败请求也作为缓存证据；无 tokens 的失败不刷新锚点。
+- `Step.Streamed` 后请求即视为完成，不依赖 usage；首 token 前失败不建立新锚点。
 - ping 命中率使用 ping 自身 usage，不再依赖上一发 anchor。
 - 只处理顶层会话。
 - 同一会话的事件按 FIFO 串行处理；操作事件内的 I/O 属于该操作，ping 的 `generate` 不占队列；不同会话互不阻塞。
 - 命令等待 intent handler 完成：校验失败回传给命令，成功时 timer 已排好；会话关闭后，已在队列里的 intent 事件仍会执行并结算 `settle`。
 - 命令关闭和归档都走 `deactivate` + `closeSession`；旧 ping 结果带状态版本，重排后不会污染新状态。
-- 中断/失败的 assistant 没有 tokens 时，不作为缓存证据；`request.started` 不刷新锚点，`request.succeeded` 或带 tokens 的 `request.failed` 才刷新。
-- 新实例 setup 时接管同 directory 的旧实例；旧实例停 timer、排空队列、flush 写链后才被关闭。
+- `step.started` 不刷新锚点；`step.streamed` 确定锚点与排期；首 token 前的 `step.failed` 只重新评估，不建立新锚点。
+- 新实例 setup 时接管同 directory 的旧实例；旧实例停 timer、排空队列和 in-flight handler 后才被关闭。
 - 交接期间到期的 ping 由新实例在 restore 后补发，不漏保温；普通 restart 也使用 5s grace。
 - 命令在订阅之前注册，handoff 期间保持可见；调用由 `Plugin.awaitActivation` 保证在 restore 之后执行。

@@ -89,10 +89,10 @@ type EventPayload =
   | { type: "session.archived" }
   | { type: "session.deleted" }
   | { type: "session.moved" }
-  | { type: "request.started" }
-  | { type: "request.streamed" }
-  | { type: "request.succeeded"; usage: TokenUsageInfo }
-  | { type: "request.failed"; usage?: TokenUsageInfo }
+  | { type: "step.started" }
+  | { type: "step.streamed" }
+  | { type: "step.ended"; usage: TokenUsageInfo }
+  | { type: "step.failed"; usage?: TokenUsageInfo }
   | { type: "compaction.started" }
   | { type: "timer.fired" }
   | { type: "ping.succeeded"; version: number; usage: TokenUsageInfo }
@@ -126,7 +126,6 @@ type WarmSession = {
   state: SessionState
   closed: boolean
   timer?: ReturnType<typeof setTimeout>
-  writes: Promise<void>
 }
 
 type SessionQueue = {
@@ -529,19 +528,17 @@ function createSession(warm: WarmPlugin, sessionID: string, stored: StoredState)
       version: 0,
     },
     closed: false,
-    writes: Promise.resolve(),
   }
   warm.sessions.set(sessionID, session)
   return session
 }
 
-/** 唯一的会话销毁入口：等本 session 写链落完再删除。 */
+/** 唯一的会话销毁入口。 */
 async function closeSession(warm: WarmPlugin, session: WarmSession): Promise<void> {
   clearTimer(session)
   session.closed = true
   bus.closeQueue(session.id)
 
-  await session.writes
   if (warm.sessions.get(session.id) === session) warm.sessions.delete(session.id)
 }
 
@@ -582,17 +579,6 @@ function abandonRequest(state: SessionState): void {
   setRequestStreaming(state, false)
 }
 
-/** 有有效 usage 就以 `lastRequestAt` 为时间记录锚点；失败请求同样适用。 */
-function commitUsage(state: SessionState, usage?: TokenUsageInfo): boolean {
-  const at = state.lastRequestAt
-  if (at === undefined || usage === undefined || usageTotal(usage) <= 0) return false
-
-  state.requestAnchorAt = at
-  state.stopReason = undefined
-  setRequestStreaming(state, false)
-  return true
-}
-
 function commitPing(state: SessionState, at: number): void {
   state.pingAnchorAt = at
   state.stopReason = undefined
@@ -620,30 +606,31 @@ function markDisabled(state: SessionState): void {
 
 // ------------------------------------------------------------------ I/O
 
-function queueWrite(warm: WarmPlugin, session: WarmSession, task: () => Promise<void>): void {
+/** 标题标记只由现有状态推导，不保存额外状态。 */
+const markOf = (state: SessionState): typeof WARM_MARK | typeof STOP_MARK | undefined =>
+  !state.enabled ? undefined : state.stopReason ? STOP_MARK : WARM_MARK
+
+/** 派生写失败只记日志，不影响后续状态迁移。 */
+async function persist(warm: WarmPlugin, session: WarmSession): Promise<void> {
   if (warm.closed || session.closed) return
 
-  session.writes = session.writes.then(task).catch((error) => {
+  try {
+    await warm.ctx.storage.set(keyOf(session.id), snapshotOf(session.state))
+  } catch (error) {
     log("write_failed", { sessionID: session.id, error: String(error) })
-  })
-}
-
-/** 逐个 session 等自己的写链；没有 warm 级聚合。 */
-async function settleWrites(warm: WarmPlugin): Promise<void> {
-  for (const session of [...warm.sessions.values()]) {
-    await session.writes
   }
 }
 
-function persist(warm: WarmPlugin, session: WarmSession): void {
-  queueWrite(warm, session, async () => {
-    await warm.ctx.storage.set(keyOf(session.id), snapshotOf(session.state))
-  })
-}
+/** 标题只在状态迁移时更新；失败只记日志。 */
+async function setTitle(
+  warm: WarmPlugin,
+  session: WarmSession,
+  mark?: typeof WARM_MARK | typeof STOP_MARK,
+): Promise<void> {
+  if (warm.closed || warm.handingOff || session.closed) return
 
-function setTitle(warm: WarmPlugin, session: WarmSession, mark?: typeof WARM_MARK | typeof STOP_MARK): void {
-  queueWrite(warm, session, async () => {
-    const info = await warm.ctx.session.get({ sessionID: session.id }).catch(() => undefined)
+  try {
+    const info = await warm.ctx.session.get({ sessionID: session.id })
     if (!info) return
 
     const current = info.title ?? ""
@@ -652,7 +639,20 @@ function setTitle(warm: WarmPlugin, session: WarmSession, mark?: typeof WARM_MAR
     if (next === current) return
 
     await warm.ctx.session.update({ sessionID: session.id, title: next })
-  })
+  } catch (error) {
+    log("title_failed", { sessionID: session.id, error: String(error) })
+  }
+}
+
+/** 只在明确会改 enabled / stopReason 的位置调用；mark 没变就不碰标题。 */
+async function syncTitle(
+  warm: WarmPlugin,
+  session: WarmSession,
+  before: ReturnType<typeof markOf>,
+): Promise<void> {
+  const after = markOf(session.state)
+  if (after === before) return
+  await setTitle(warm, session, after)
 }
 
 function clearTimer(session: WarmSession): void {
@@ -672,7 +672,6 @@ function takeOverWarm(warm: WarmPlugin): Promise<void> {
 
   warm.takeoverPromise = (async () => {
     await bus.idle(warm)
-    await settleWrites(warm)
     warm.closed = true
     log("takeover_done")
   })()
@@ -731,7 +730,6 @@ function ping(warm: WarmPlugin, session: WarmSession, version: number): void {
 // ------------------------------------------------------------------ 状态判断
 
 function stop(
-  warm: WarmPlugin,
   session: WarmSession,
   reason: StopReason,
   at: number,
@@ -740,7 +738,6 @@ function stop(
   markStopped(session.state, reason)
 
   clearTimer(session)
-  setTitle(warm, session, STOP_MARK)
   log("stop", { reason, at, ...fields })
 }
 
@@ -750,24 +747,22 @@ function armNext(warm: WarmPlugin, session: WarmSession, at: number): void {
 
   const next = at + warm.config.intervalMs
   setTimer(warm, session, next)
-  setTitle(warm, session, WARM_MARK)
   log("schedule", { at: next })
 }
 
 /** 用现有锚点尝试继续保温；锚点可能已经过期。 */
 function resume(warm: WarmPlugin, session: WarmSession, now: number, grace = 0): void {
   const result = evaluateWarmth(session.state, now, warm.config, grace)
-  if (result.kind === "stop") return stop(warm, session, result.reason, now)
+  if (result.kind === "stop") return stop(session, result.reason, now)
 
   armNext(warm, session, result.at)
 }
 
-function deactivate(warm: WarmPlugin, session: WarmSession, reason: "off" | "archived", at: number): void {
+function deactivate(session: WarmSession, reason: "off" | "archived", at: number): void {
   const { state } = session
   markDisabled(state)
 
   clearTimer(session)
-  setTitle(warm, session, undefined)
   log("disable", { reason, at })
 }
 
@@ -855,6 +850,7 @@ async function runIntentEnable(event: EventOf<"intent.enable">): Promise<void> {
     requestAnchorAt,
   })
   resume(warm, session, startedAt)
+  await setTitle(warm, session, markOf(session.state))
 }
 
 function onIntentDisable(event: EventOf<"intent.disable">): Promise<void> {
@@ -876,7 +872,12 @@ async function runIntentDisable(event: EventOf<"intent.disable">): Promise<void>
 
   if (stored === undefined) {
     const session = warm.sessions.get(sessionID)
-    if (session !== undefined) await closeSession(warm, session)
+    if (session !== undefined) {
+      const before = markOf(session.state)
+      deactivate(session, "off", event.at)
+      await syncTitle(warm, session, before)
+      await closeSession(warm, session)
+    }
     return
   }
 
@@ -891,11 +892,13 @@ async function runIntentDisable(event: EventOf<"intent.disable">): Promise<void>
   const session = warm.sessions.get(sessionID)
   if (session === undefined) return
 
-  deactivate(warm, session, "off", event.at)
+  const before = markOf(session.state)
+  deactivate(session, "off", event.at)
+  await syncTitle(warm, session, before)
   await closeSession(warm, session)
 }
 
-async function onRequestStarted(event: EventOf<"request.started">): Promise<void> {
+async function onStepStarted(event: EventOf<"step.started">): Promise<void> {
   const ctx = contextOf(event)
   if (ctx === undefined) return
   const { session } = ctx
@@ -906,7 +909,7 @@ async function onRequestStarted(event: EventOf<"request.started">): Promise<void
   clearTimer(session)
 }
 
-async function onRequestStreamed(event: EventOf<"request.streamed">): Promise<void> {
+async function onStepStreamed(event: EventOf<"step.streamed">): Promise<void> {
   const ctx = contextOf(event)
   if (ctx === undefined) return
   const { warm, session } = ctx
@@ -914,25 +917,24 @@ async function onRequestStreamed(event: EventOf<"request.streamed">): Promise<vo
 
   if (!state.enabled) return
 
+  const before = markOf(state)
+  const at = state.lastRequestAt
   endRequest(state)
-  // 请求体结束、tool 还在跑：先按 dispatch 时间排一发，长工具期间才能 ping。
-  if (state.lastRequestAt !== undefined && state.requestAnchorAt !== undefined) {
-    armNext(warm, session, state.lastRequestAt)
-  }}
 
-async function onRequestSucceeded(event: EventOf<"request.succeeded">): Promise<void> {
-  const ctx = contextOf(event)
-  if (ctx === undefined) return
-  const { warm, session } = ctx
-  const { state } = session
-
-  if (!state.enabled) return
-
-  if (!commitUsage(state, event.usage)) setRequestStreaming(state, false)
-  resume(warm, session, event.at)
+  // 响应体结束即视为请求完成：锚点、排期和标题都在这里确定，不等 Ended。
+  if (at !== undefined) {
+    state.requestAnchorAt = at
+    state.stopReason = undefined
+    armNext(warm, session, at)
+  }
+  await syncTitle(warm, session, before)
 }
 
-async function onRequestFailed(event: EventOf<"request.failed">): Promise<void> {
+async function onStepEnded(): Promise<void> {
+  // Streamed 已确定锚点和排期；Ended 只提供 usage，不参与保温状态。
+}
+
+async function onStepFailed(event: EventOf<"step.failed">): Promise<void> {
   const ctx = contextOf(event)
   if (ctx === undefined) return
   const { warm, session } = ctx
@@ -940,8 +942,13 @@ async function onRequestFailed(event: EventOf<"request.failed">): Promise<void> 
 
   if (!state.enabled) return
 
-  if (!commitUsage(state, event.usage)) abandonRequest(state)
+  // 见过 Streamed：请求已完成，失败发生在 tool 相位，不改变保温状态。
+  if (!state.requestStreaming) return
+
+  const before = markOf(state)
+  abandonRequest(state)
   resume(warm, session, event.at)
+  await syncTitle(warm, session, before)
 }
 
 async function onCompactionStarted(event: EventOf<"compaction.started">): Promise<void> {
@@ -951,8 +958,10 @@ async function onCompactionStarted(event: EventOf<"compaction.started">): Promis
 
   if (!session.state.enabled) return
 
-  stop(warm, session, "compacted", event.at)
+  const before = markOf(session.state)
+  stop(session, "compacted", event.at)
   dropEvidence(session.state)
+  await syncTitle(warm, session, before)
 }
 
 async function onTimerFired(event: EventOf<"timer.fired">): Promise<void> {
@@ -964,8 +973,13 @@ async function onTimerFired(event: EventOf<"timer.fired">): Promise<void> {
   if (!state.enabled || warm.handingOff) return
   if (state.requestStreaming) return
 
+  const before = markOf(state)
   const result = evaluateWarmth(state, event.at, warm.config, TIMER_GRACE_MS)
-  if (result.kind === "stop") return stop(warm, session, result.reason, event.at)
+  if (result.kind === "stop") {
+    stop(session, result.reason, event.at)
+    await syncTitle(warm, session, before)
+    return
+  }
 
   ping(warm, session, state.version)
   log("ping", { version: state.version })
@@ -979,17 +993,21 @@ async function onPingSucceeded(event: EventOf<"ping.succeeded">): Promise<void> 
 
   if (warm.handingOff || !state.enabled || event.version !== state.version) return
 
+  const before = markOf(state)
   const { usage } = event
   const result = evaluatePing(usage, warm.config.minHitRate)
 
   if (result.kind === "stop") {
-    return stop(warm, session, result.reason, event.at, result.log)
+    stop(session, result.reason, event.at, result.log)
+    await syncTitle(warm, session, before)
+    return
   }
 
   commitPing(state, event.at)
 
-  persist(warm, session)
+  await persist(warm, session)
   armNext(warm, session, event.at)
+  await syncTitle(warm, session, before)
 }
 
 async function onPingFailed(event: EventOf<"ping.failed">): Promise<void> {
@@ -999,7 +1017,9 @@ async function onPingFailed(event: EventOf<"ping.failed">): Promise<void> {
 
   if (warm.handingOff || !session.state.enabled || event.version !== session.state.version) return
 
-  stop(warm, session, "ping_failed", event.at, { error: event.error })
+  const before = markOf(session.state)
+  stop(session, "ping_failed", event.at, { error: event.error })
+  await syncTitle(warm, session, before)
 }
 
 const handlers: HandlerTable = {
@@ -1008,10 +1028,10 @@ const handlers: HandlerTable = {
   "session.archived": onArchived,
   "session.deleted": onDeleted,
   "session.moved": onMoved,
-  "request.started": onRequestStarted,
-  "request.streamed": onRequestStreamed,
-  "request.succeeded": onRequestSucceeded,
-  "request.failed": onRequestFailed,
+  "step.started": onStepStarted,
+  "step.streamed": onStepStreamed,
+  "step.ended": onStepEnded,
+  "step.failed": onStepFailed,
   "compaction.started": onCompactionStarted,
   "timer.fired": onTimerFired,
   "ping.succeeded": onPingSucceeded,
@@ -1104,7 +1124,10 @@ async function restoreSession(
     pingAnchorAt: stored.pingAnchorAt,
     requestAnchorAt: prepared.requestAt,
   })
-  if (session.state.enabled) resume(warm, session, Date.now(), TIMER_GRACE_MS)
+  if (session.state.enabled) {
+    resume(warm, session, Date.now(), TIMER_GRACE_MS)
+    await setTitle(warm, session, markOf(session.state))
+  }
   return session
 }
 
@@ -1170,7 +1193,9 @@ async function onArchived(event: EventOf<"session.archived">): Promise<void> {
 
   const current = warm.sessions.get(sessionID)
   if (current !== undefined) {
-    deactivate(warm, current, "archived", event.at)
+    const before = markOf(current.state)
+    deactivate(current, "archived", event.at)
+    await syncTitle(warm, current, before)
     await closeSession(warm, current)
   }
 }
@@ -1322,13 +1347,13 @@ export default Plugin.define({
 
             const emit = bus.bind({ warmId: warm.id, sessionId: event.data.sessionID, at })
             if (event.type === "session.step.started") {
-              emit({ type: "request.started" })
+              emit({ type: "step.started" })
             } else if (event.type === "session.step.streamed") {
-              emit({ type: "request.streamed" })
+              emit({ type: "step.streamed" })
             } else if (event.type === "session.step.ended") {
-              emit({ type: "request.succeeded", usage: event.data.tokens })
+              emit({ type: "step.ended", usage: event.data.tokens })
             } else if (event.type === "session.step.failed") {
-              emit({ type: "request.failed", usage: event.data.tokens })
+              emit({ type: "step.failed", usage: event.data.tokens })
             } else if (event.type === "session.compaction.started") {
               emit({ type: "compaction.started" })
             } else if (event.type === "session.archived") {
@@ -1370,7 +1395,7 @@ export default Plugin.define({
       for (const session of sessions) clearTimer(session)
 
       await Promise.race([
-        settleWrites(warm),
+        bus.idle(warm),
         new Promise<void>((resolve) => setTimeout(resolve, SHUTDOWN_GRACE_MS)),
       ])
 
