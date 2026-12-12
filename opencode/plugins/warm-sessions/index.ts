@@ -838,7 +838,12 @@ async function runIntentEnable(event: EventOf<"intent.enable">): Promise<void> {
   )
 
   if (warm.closed) throw new Error("实例已关闭")
-  await writeStored(warm, sessionID, stored)
+  try {
+    await writeStored(warm, sessionID, stored)
+  } catch (error) {
+    log("enable_write_failed", { sessionID, error: String(error) })
+    throw new Error(`写入保温状态失败：${String(error)}`)
+  }
   // 写盘已完成，意图已经落盘；cleanup 发生在写盘期间时按成功结算。
   if (warm.closed) return
 
@@ -861,15 +866,27 @@ async function runIntentDisable(event: EventOf<"intent.disable">): Promise<void>
   if (warm === undefined) throw new Error("实例已关闭")
 
   const sessionID = event.sessionId
-  const stored = await readStoredSafe(warm, sessionID)
+  let stored: StoredState | undefined
+  try {
+    stored = await readStored(warm, sessionID)
+  } catch (error) {
+    log("disable_read_failed", { sessionID, error: String(error) })
+    throw new Error(`读取保温状态失败：${String(error)}`)
+  }
+
   if (stored === undefined) {
     const session = warm.sessions.get(sessionID)
     if (session !== undefined) await closeSession(warm, session)
     return
   }
 
-  // 用户意图同步写透：即使插件立刻卸载，也不会再被保温。
-  await settleDisabled(warm, sessionID, stored.pingAnchorAt)
+  // 用户意图同步写透：即使插件立刻卸载，也不会再被保温。写失败则命令失败，运行时保持原状。
+  try {
+    await settleDisabled(warm, sessionID, stored.pingAnchorAt)
+  } catch (error) {
+    log("disable_write_failed", { sessionID, error: String(error) })
+    throw new Error(`更新保温状态失败：${String(error)}`)
+  }
 
   const session = warm.sessions.get(sessionID)
   if (session === undefined) return
@@ -1051,7 +1068,9 @@ async function prepareRestore(
     return { kind: "skip" }
   }
   if (info.time.archived != null) {
-    await settleDisabled(warm, sessionID, stored.pingAnchorAt)
+    await settleDisabled(warm, sessionID, stored.pingAnchorAt).catch((error) =>
+      log("restore_archive_settle_failed", { sessionID, error: String(error) }),
+    )
     return { kind: "skip" }
   }
 
@@ -1089,22 +1108,18 @@ async function restoreSession(
   return session
 }
 
-/** off / 归档的统一落盘：锚点还有效就留 tombstone，否则直接删记录。 */
+/** off / 归档的统一落盘：锚点还有效就留 tombstone，否则直接删记录。失败向上抛，由调用方决定策略。 */
 async function settleDisabled(
   warm: WarmPlugin,
   sessionID: string,
   anchorAt: number | undefined,
 ): Promise<void> {
   if (!anchorUsable(anchorAt, warm.config)) {
-    await warm.ctx.storage
-      .remove(keyOf(sessionID))
-      .catch((error) => log("disable_remove_failed", { sessionID, error: String(error) }))
+    await warm.ctx.storage.remove(keyOf(sessionID))
     return
   }
 
-  await writeStored(warm, sessionID, { enabled: false, pingAnchorAt: anchorAt }).catch((error) =>
-    log("disable_write_failed", { sessionID, error: String(error) }),
-  )
+  await writeStored(warm, sessionID, { enabled: false, pingAnchorAt: anchorAt })
 }
 
 async function restore(warm: WarmPlugin): Promise<void> {
@@ -1148,7 +1163,9 @@ async function onArchived(event: EventOf<"session.archived">): Promise<void> {
   const session = warm.sessions.get(sessionID)
   const anchorAt = session?.state.pingAnchorAt ?? (await readStoredSafe(warm, sessionID))?.pingAnchorAt
 
-  await settleDisabled(warm, sessionID, anchorAt)
+  await settleDisabled(warm, sessionID, anchorAt).catch((error) =>
+    log("archive_settle_failed", { sessionID, error: String(error) }),
+  )
   if (warm.closed || bus.get(warm.id) !== warm) return
 
   const current = warm.sessions.get(sessionID)

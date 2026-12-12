@@ -590,6 +590,83 @@ describe("warm-sessions", () => {
     await fake.cleanup()
   })
 
+  test("off 时存储读取失败，命令失败且保持保温", async () => {
+    const shared = createStorage()
+    const originalGet = shared.get
+    const fake = await createFake({ messages: [assistant(Date.now())], interval: "1h", storage: shared })
+    try {
+      await fake.command()
+      await waitFor(async () => (await stored(fake))?.enabled === true)
+
+      shared.get = async () => {
+        throw new Error("storage down")
+      }
+      await expect(fake.command("off")).rejects.toThrow("读取保温状态失败")
+
+      shared.get = originalGet
+      expect((await stored(fake))?.enabled).toBe(true)
+    } finally {
+      shared.get = originalGet
+      await fake.cleanup()
+    }
+  })
+
+  test("off 写 tombstone 失败时命令失败，记录保持 enabled", async () => {
+    const created = Date.now()
+    const shared = createStorage({ [key]: { enabled: true, pingAnchorAt: anchorOf(created) } })
+    const originalSet = shared.set
+    let failWrites = false
+    const fake = await createFake({
+      messages: [assistant(created)],
+      interval: "1h",
+      storage: shared,
+    })
+    try {
+      await waitFor(async () => (await stored(fake))?.enabled === true)
+
+      failWrites = true
+      shared.set = async (k, v) => {
+        if (failWrites) throw new Error("disk full")
+        return originalSet(k, v)
+      }
+      await expect(fake.command("off")).rejects.toThrow("更新保温状态失败")
+
+      failWrites = false
+      shared.set = originalSet
+      expect((await stored(fake))?.enabled).toBe(true)
+    } finally {
+      failWrites = false
+      shared.set = originalSet
+      await fake.cleanup()
+    }
+  })
+
+  test("off 删除记录失败时命令失败，记录保留", async () => {
+    const shared = createStorage()
+    const originalRemove = shared.remove
+    let failRemove = false
+    const fake = await createFake({ messages: [], interval: "1h", storage: shared })
+    try {
+      await fake.command()
+      await waitFor(async () => (await stored(fake))?.enabled === true)
+
+      failRemove = true
+      shared.remove = async (k) => {
+        if (failRemove) throw new Error("locked")
+        return originalRemove(k)
+      }
+      await expect(fake.command("off")).rejects.toThrow("更新保温状态失败")
+
+      failRemove = false
+      shared.remove = originalRemove
+      expect((await stored(fake))?.enabled).toBe(true)
+    } finally {
+      failRemove = false
+      shared.remove = originalRemove
+      await fake.cleanup()
+    }
+  })
+
   test("move 后源实例停止，目标 location 接管", async () => {
     const shared = createStorage()
     const created = Date.now()
