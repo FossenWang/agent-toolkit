@@ -334,7 +334,7 @@ describe("warm-sessions", () => {
     )
   })
 
-  test("timer 在 session.get 期间被 compaction 取消，不 ping", async () => {
+  test("timer 的 session.get 期间 compaction 排在后面，ping 后停止", async () => {
     const created = Date.now()
     await withFake(
       { messages: [assistant(created)], interval: "20ms", duration: "1h", getDelayMs: 700 },
@@ -346,7 +346,8 @@ describe("warm-sessions", () => {
         await compactionStarted(fake)
         await waitFor(() => fake.updates.some((update) => update.title === "💤"), 3000)
         await Bun.sleep(900)
-        expect(fake.generated).toBe(0)
+        // session.get 在队列内，compaction 只能排在其后；timer 先 ping 一次，然后 compaction 停止。
+        expect(fake.generated).toBe(1)
       },
     )
   })
@@ -471,12 +472,12 @@ describe("warm-sessions", () => {
     })
   })
 
-  test("实例关闭时，排队中的 enable 命令失败", async () => {
+  test("cleanup 期间已在处理的 enable 命令完成", async () => {
     const fake = await createFake({ messages: [], getDelayMs: 100 })
     const pending = fake.command().catch((error: unknown) => error as Error)
     await fake.cleanup()
     const result = await pending
-    expect(result instanceof Error ? result.message : "").toContain("实例已关闭")
+    expect(result).toBeUndefined()
   })
 
   test("cleanup 未返回时命令立即失败", async () => {
@@ -622,7 +623,7 @@ describe("warm-sessions", () => {
       shared.get = async () => {
         throw new Error("storage down")
       }
-      await expect(fake.command("off")).rejects.toThrow("读取保温状态失败")
+      await expect(fake.command("off")).rejects.toThrow("storage down")
 
       shared.get = originalGet
       expect((await stored(fake))?.enabled).toBe(true)
@@ -650,7 +651,7 @@ describe("warm-sessions", () => {
         if (failWrites) throw new Error("disk full")
         return originalSet(k, v)
       }
-      await expect(fake.command("off")).rejects.toThrow("更新保温状态失败")
+      await expect(fake.command("off")).rejects.toThrow("disk full")
 
       failWrites = false
       shared.set = originalSet
@@ -676,7 +677,7 @@ describe("warm-sessions", () => {
         if (failRemove) throw new Error("locked")
         return originalRemove(k)
       }
-      await expect(fake.command("off")).rejects.toThrow("更新保温状态失败")
+      await expect(fake.command("off")).rejects.toThrow("locked")
 
       failRemove = false
       shared.remove = originalRemove
@@ -843,7 +844,7 @@ describe("warm-sessions", () => {
     )
   })
 
-  test("takeover 后到达的 ping 结果不落盘", async () => {
+  test("takeover 等待在途 ping 落盘", async () => {
     const oldFake = await createFake({
       messages: [assistant(Date.now())],
       interval: "20ms",
@@ -858,7 +859,8 @@ describe("warm-sessions", () => {
       newFake = await createFake({ messages: [assistant(Date.now())], interval: "1h", duration: "1h" })
       await Bun.sleep(200)
 
-      expect((await stored(oldFake))?.pingAnchorAt).toBeUndefined()
+      // drain 会等在途 ping，锚点必须保留。
+      expect((await stored(oldFake))?.pingAnchorAt).toBeDefined()
     } finally {
       await oldFake.cleanup()
       await newFake?.cleanup()

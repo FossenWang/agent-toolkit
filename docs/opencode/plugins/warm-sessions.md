@@ -173,7 +173,7 @@ type HandlerTable = {
 | 归档 | 适配器 `ensureQueue`；handler：落盘 → `deactivate` + `closeSession` |
 | 删除 | 适配器 `ensureQueue`；handler：删记录 → `closeSession` |
 | 会话关闭 | 没有其他 warm 管理时 `closeQueue` 标记 `closing`，停止接收事实事件；显式 `ensureQueue` 会重新打开；剩余事件 drain 且无 runtime 后删除队列 |
-| 插件卸载 | 清 timer、等 in-flight handler 收尾（上限 2s）、注销；队列里剩余事件继续由 handler 收尾 |
+| 插件卸载 | dispose 命令、abort 订阅、清 timer、drain 完队列和在途工作，再注销；不设超时 |
 
 事实读取失败就不创建；没有占位、没有 hydrate、没有重试。
 
@@ -257,17 +257,15 @@ setup 完全不等事件；`flushPending` 之后返回。
 
 1. 标记 `handingOff`；
 2. 清掉所有 timer；
-3. abort 自己的事件订阅；
-4. `bus.idle(warm)`：等该实例自己的事件和 in-flight handler，不等其他 location；
-5. resolve；标记 `closed`，记录留到 cleanup。
+3. `drain`：dispose 命令 → abort 订阅 → 等队列和在途工作（包括 ping）→ 标记 session closed → 注销；
+4. resolve；`closed` 在 drain 末尾设置，记录留到 cleanup。
 
 交接期间：
 
 - 已排队的事实和 intent 正常执行；
-- `timer.fired` no-op，不再 ping；
-- `setTimer` / `armNext` 不再排期；
-- 新实例只在 restore 之后才排 timer；旧实例不再排新 timer。在途 `session.generate()` 不会取消，仍有极小概率多发一次；
-- ping 结果 handler 检查 `handingOff`，避免 idle 之后追加状态变更或写。
+- 旧实例的 title / ping 锚点写入允许发生，新实例 restore 后会 reconcile；
+- 在途 `session.generate()` 会被 drain 等到结果，锚点不会因为交接丢失；
+- 新实例的 1 秒 takeover 上限保留：超时后允许重叠，旧实例靠 `restoreSession` 的 `closed/handingOff` 检查停止继续创建 runtime。
 
 ### Ping 的交接保证
 
@@ -311,21 +309,19 @@ setup 完全不等事件；`flushPending` 之后返回。
 
 ### timer
 
-timer 到期时先 `session.get` 判断状态：
+timer 回调只做一次同步 `bus.emit(timer.fired, version)`，不做 I/O：
 
-1. 响应体仍在流式返回（`requestStreaming`）→ 到期直接丢弃；`Step.Streamed` 会重新排，首 token 前的 `Step.Failed` 会重新评估。
-2. 其余情况（空闲或 tool 相位）→ 正常检查窗口和缓存，决定 ping 或停。tool 相位不是特殊状态。
-3. 其余情况投递 `timer.fired`，handler 检查 12h 窗口和缓存存活：
-   - 没有请求锚点 → Stopped(`no_request`)
-   - 窗口结束 → Stopped(`idle`)
-   - 缓存已过期 → Stopped(`expired`)
-   - 否则调用 `ping(version)`。
+1. `session.get`、location 校验、version 校验、`requestStreaming` 检查全部在 `onTimerFired` 里做。
+2. 响应体仍在流式返回（`requestStreaming`）→ 直接丢弃；`Step.Streamed` 会重新排，首 token 前的 `Step.Failed` 会重新评估。
+3. 其余情况（空闲或 tool 相位）→ 正常检查窗口和缓存，决定 ping 或停。tool 相位不是特殊状态。
+4. 窗口结束 / 缓存过期 → Stopped；否则调用 `ping(version)`。
 
 ### ping 结果
 
 - 成功：用 ping **自己的 usage** 计算命中率 `cache.read / (input + read + write)`；达到 `minHitRate` 就更新 ping 锚点，`persist` + `schedule`。
 - 失败：直接 Stopped(`ping_failed`)，不再排期；失败请求不更新 ping 锚点。
 - 命中率不足：Stopped(`cache_miss`)，默认 `minHitRate = 0.8`；`read == 0` 由同一条覆盖。
+- ping 的 `generate` 不占会话队列；warm 记录在途 ping，drain 时等它们落地，锚点不会因卸载/交接丢失。
 - ping prompt `P` 也计入分母，但实测只有 20~30 tokens，而 system + tools + instructions 固定前缀是几千 tokens，对阈值影响 <1%，不需要单独调整。
 - 停止后不会立刻 ping；等下一条真实请求重新建立锚点。
 
@@ -540,7 +536,10 @@ MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 
 - **旧实例不订阅 `location.shutdown`，正常运转到 cleanup**：没有替代实例时继续保温是正确行为；旧实例只在被接管时停止。
 - **新实例通过进程内实例目录主动 takeover，不用 `location.shutdown`**：显式 ack、可等待 in-flight handler、不依赖上游事件语义。记录使用 `globalThis`、协议版本和 `seq`；只接管同 directory、更旧的实例。
-- **takeover 顺序固定为**：停 timer → abort 订阅 → `bus.idle(warm)` → closed。旧实例不再排期，事件和 in-flight handler 排空后才让新实例读。
+- **takeover 顺序固定为**：标记 handingOff → drain（dispose 命令 → abort 订阅 → 清 timer → 等队列和在途 ping → 标记 session closed → 注销）→ closed。旧实例的写允许发生，新实例 restore 后 reconcile。
+- **cleanup 与 takeover 共用 drain，不设超时**：慢 IO 是故障，cleanup 跟着慢；不用超时换“关闭后仍在写”的不确定状态。
+- **允许 setup/takeover 重叠，但只允许一个实例继续写状态**：takeover 的 1 秒上限保留；超时后旧实例靠 `restoreSession` 的 `closed/handingOff` 检查停止创建 runtime。
+- **ping 结果必须等落地**：`session.generate` 不占队列，warm 记录在途 ping；drain 等它完成，锚点不会丢。
 - **交接期 ping 宁多勿漏**：restore 统一使用 5s grace；错过一次可能直接判 expired，永久停止保温，多一次 ping 可接受。`enable` 仍用 grace 0。
 - **命令列表约 200ms 空档接受**：evict 后旧命令不可达，新命令在 location 重建后注册；提前注册把空档缩到最小，没有重叠期。
 - **并发 setup、N setup 失败不纳入常规流程**：当前依赖 location 重建串行；这些属于严重 bug，不为它们增加门控。
@@ -552,11 +551,13 @@ MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 - **派生写也在 handler 内 `await`**：ping 锚点和标题由当前 handler 写完再继续；失败只记日志，不影响后续状态迁移。
 - **每会话队列就是唯一序列化点**：所有写按事件 FIFO 执行，终端写自然排在前面的派生写之后，不需要额外写链。
 - **关闭 session 直接删除**：handler 已 `await` 自己的写，`closeSession` 只清 timer、标记 closed、停收队列并删除。
-- **takeover / cleanup 等 in-flight handler**：用 `bus.idle(warm)`；cleanup 保留 2 秒上限，不额外维护写屏障。
-- **enable 写盘期间 cleanup 按成功结算**：写前检查 closed；写盘已完成就返回成功，不回滚，也不在关闭后创建 runtime。
-- **ping handler 检查 `handingOff`，`emit` 对 closed warm 直接丢弃**：防止 idle 之后到达的 ping 结果继续改状态或写。
+- **takeover / cleanup 等 in-flight handler 和在途 ping**：用 `drain`（队列 + `work`）；cleanup 不设超时，不额外维护写屏障。
+- **enable 写盘期间 cleanup 按成功结算**：写盘完成后不再创建 runtime；命令入口在 `draining` 时直接失败。
+- **`bus.emit` 不再检查 `closed`**：drain 完成后先 unregister 再 closed，晚到的事件查不到 warm。
+- **命令在 drain 开始时 dispose transform**：cleanup 窗口内不再有新命令；已开始执行的命令由 drain 等待并结算。
 - **标题只在可见状态迁移时更新**：mark 由 `enabled` + `stopReason` 推导；只在 enable / restore、stop、请求结束后的重新排期、off / 归档时写，排期和请求生命周期不重复写标题。
 - **持久化只存 `enabled` + `pingAnchorAt`**：锚点已经足够；不存 usage 明细、stopReason 或版本字段。派生写失败只记日志。
+- **session closed 先于 warm closed**：drain 先标记所有 session，再 `closeQueue` / `unregister`；`hasRuntime` 不再看 `warm.closed`。
 - **只有 `Session.NotFoundError` 才删记录**：其他读取错误保留记录，避免误删仍然有效的数据；restore 顶层错误重新抛出并清理半初始化 runtime。
 
 ### 工程约束
@@ -712,10 +713,10 @@ off 后标题：warm-real-deepseek（标记移除）
 - `Step.Streamed` 后请求即视为完成，不依赖 usage；首 token 前失败不建立新锚点。
 - ping 命中率使用 ping 自身 usage，不再依赖上一发 anchor。
 - 只处理顶层会话。
-- 同一会话的事件按 FIFO 串行处理；操作事件内的 I/O 属于该操作，ping 的 `generate` 不占队列；不同会话互不阻塞。
+- 同一会话的事件按 FIFO 串行处理；操作事件内的 I/O 属于该操作；ping 的 `generate` 不占队列，由 warm 的在途工作集合跟踪，drain 时等它落地；不同会话互不阻塞。
 - 命令等待 intent handler 完成：校验失败回传给命令，成功时 timer 已排好；会话关闭后，已在队列里的 intent 事件仍会执行并结算 `settle`。
 - 命令关闭和归档都走 `deactivate` + `closeSession`；旧 ping 结果带状态版本，重排后不会污染新状态。
 - `step.started` 不刷新锚点；`step.streamed` 确定锚点与排期；首 token 前的 `step.failed` 只重新评估，不建立新锚点。
-- 新实例 setup 时接管同 directory 的旧实例；旧实例停 timer、排空队列和 in-flight handler 后才被关闭。
+- 新实例 setup 时接管同 directory 的旧实例；旧实例 drain 完队列和在途 ping 后才被关闭；交接期间的旧实例写由新实例 reconcile。
 - 交接期间到期的 ping 由新实例在 restore 后补发，不漏保温；普通 restart 也使用 5s grace。
 - 命令在订阅之前注册，handoff 期间保持可见；调用由 `Plugin.awaitActivation` 保证在 restore 之后执行。
