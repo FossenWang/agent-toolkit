@@ -1,6 +1,6 @@
 # warm-sessions — 按会话保温 prompt cache
 
-> 状态：MVP 主路径已实现（enable / timer / ping / 证据锚点 / compaction / off / 命中率 miss / 新旧实例交接），剩余细节见 `local/TODO.md`。实现为 WarmBus + per-session 队列 + 命名 handler；请求开始/结束锚定 `session.step.started` / `session.step.streamed`，ping 命中率使用 ping 自身 usage。
+> 状态：MVP 主路径已实现（enable / timer / ping / 证据锚点 / compaction / off / 命中率 miss / 新旧实例交接）。实现为 WarmBus + per-session 队列 + 命名 handler；请求开始/结束锚定 `session.step.started` / `session.step.streamed`，ping 命中率使用 ping 自身 usage。剩余事项见本文「仍未验证」与「待研究」。
 
 ## 目标
 
@@ -156,6 +156,8 @@ type HandlerTable = {
 
 `intent.enable` handler 把清理后的快照（`enabled` + 可用锚点）一次同步写透，不经过写链；ping 产生的锚点仍走写链，允许异步和丢失。
 
+命令驱动的写透失败会回传给命令，不静默成功：`intent.enable` 写盘失败、`intent.disable` 的读取或落盘失败都会让 `/keep-warm` 报错，运行时保持原状。归档、删除这类事实驱动路径仍只记日志，因为运行时必须继续收尾。
+
 卸载时不等队列排空：`bus.unregister` 删除空队列，非空队列继续 drain；`emit` 在实例注销后直接丢弃，handler 拿不到 warm 就 no-op 或结算失败。
 
 ### 会话与队列的生命周期
@@ -167,7 +169,7 @@ type HandlerTable = {
 | 启动 scan 到 enabled | 读事实 → `createSession` → `ensureQueue` |
 | `/keep-warm` | `ensureQueue` → `emitIntent` 投 `intent.enable` 并等待 → handler：写盘 → `createSession` → `applyFacts` → `resume` |
 | move | 适配器 `ensureQueue`；`session.moved` handler：关旧运行时 → 目标实例 `restoreSession` |
-| off | 适配器/命令 `ensureQueue`；`intent.disable` handler：落盘 → `deactivate` + `closeSession` |
+| off | 适配器/命令 `ensureQueue`；`intent.disable` handler：落盘（失败则命令失败、运行时保持原状）→ `deactivate` + `closeSession` |
 | 归档 | 适配器 `ensureQueue`；handler：落盘 → `deactivate` + `closeSession` |
 | 删除 | 适配器 `ensureQueue`；handler：删记录 → `closeSession` |
 | 会话关闭 | 没有其他 warm 管理时 `closeQueue` 标记 `closing`，停止接收事实事件；显式 `ensureQueue` 会重新打开；剩余事件 drain 且无 runtime 后删除队列 |
@@ -397,6 +399,8 @@ ping 前只看时间，因为此时还没有新的 usage；任一条件不满足
 
 模型响应体仍在流式返回（`requestStreaming`）时 timer 到期直接丢弃；`Step.Streamed` / `Step.Ended` / `Step.Failed` 会重新排。tool 相位不拦截 ping。
 
+注意 `Step.Started` 要等首个输出才发布：dispatch 后、首 token 之前 timer 到期不会丢弃，按旧锚点照常 ping。dispatch 不是缓存证据，这次 ping 是请求最终失败时保住旧前缀的保险；请求成功时由它自己的 usage 锚点续排，并与 ping 锚点取更晚者。
+
 ping 成功时不走时间判断：旧锚点按定义已经到间隔边界，再拿它判断会误杀刚刚被证明存活的缓存。成功只更新 ping 锚点并直接排下一次。
 
 ping 失败即停：失败没有产生缓存证据，按“无法证明缓存还活着”处理，不排下一次。
@@ -411,7 +415,7 @@ ping 失败即停：失败没有产生缓存证据，按“无法证明缓存还
 cache.read < cache.write
 ```
 
-来源：`local/reference/opencode-warming/warming.ts:123-130`。
+来源：OpenCode 上游 warming 插件（`packages/core/src/plugin/warming.ts` 中的 cache miss 判断）。
 
 这是**官方实现的特殊写法**，不是通用模型。它的问题：
 
@@ -468,6 +472,7 @@ session:<sessionID> -> {
 
 - `enabled` 是显式字段，不靠 key 是否存在来推断。
 - `/keep-warm off` 保留 tombstone：`enabled:false`，`pingAnchorAt` 保留。再次开启时可以复用最后一次 ping 锚点；如果缓存已冷，仍然落 Stopped。
+- `/keep-warm off` 的读取或落盘失败会让命令失败，内存里的保温状态保持不变；不会出现“界面已关闭、重启后又恢复”的情况。
 - 归档同样写 `enabled:false`；取消归档不自动恢复保温。
 - 请求锚点不持久化，从 `session.context` 重建。
 - 不持久化 stop reason、窗口锚点、统计字段、事件日志。
@@ -504,9 +509,12 @@ MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 
 记录设计过程中真正影响实现的选择，以及放弃过的替代方案，避免以后重复讨论。
 
+**决策原则：为运行时真实情况服务。** 这个插件有明确的运行时意义，按真实会话的请求节奏、缓存命中和成本做取舍。所有决策优先回答“运行时会不会发生、发生多频繁、代价多大”，用会话数据、日志和上游行为作依据：能证明会发生的才防，不能证明的极端假设不预置防御，防御成本必须与运行时收益相称。下面每条决策都按这条原则评估。
+
 ### 保温语义
 
 - **保温对象是缓存，不是成功请求**：锚点来自 usage 证据；失败请求只要带有效 tokens 也算缓存写入。首 token 前失败、没有 usage 的不算。
+- **失败请求不区分首 token 前后，按自身 dispatch 续排**：`Step.Failed` 没有 usage 时仍保留 `lastRequestAt`。这与官方 warming 在请求开始时重启 loop（`sent = now`）的语义一致；回退旧锚点反而偏离上游，实测也没有样本支持。pre-token 期间的 ping 仍是旧链保险。
 - **只处理顶层会话，默认关闭，`/keep-warm` 显式开启**：避免子会话和批量成本，用户显式付费。
 - **锚点只保存时间戳**：排期只需要时间；`session.context` 是事实来源，不持久化 usage 明细。
 - **ping 命中率用 ping 自身 usage**：避免用上一发 anchor 做分母造成 stale；`minHitRate=0.8` 仍是暂定值，待真实样本校准。
@@ -518,7 +526,7 @@ MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 
 - **移除 session hooks，请求生命周期用 `Step.*`**：context hook 的 message 转换是 O(history)，step 事件已经足够；`Step.Started.started` 作为 dispatch 时间。
 - **`Step.Streamed` 作为请求体结束，tool 相位不单独建模**：长工具 / question 期间要允许 ping；状态只保留 `requestStreaming`。
-- **pre-token 窗口接受为已知边界**：`dispatch → Step.Started` 之间不额外建模；若以后要严格抑制，需要新的 dispatch 信号。
+- **pre-token 窗口接受为已知边界**：`dispatch → Step.Started` 之间不额外建模。dispatch 不是缓存证据（只有 usage 才是），请求可能失败；此时 timer 到期仍照常 ping，作为保住旧前缀缓存的保险，避免请求失败时旧链到期、后续全冷。若以后要严格抑制并发 ping，需要先有可靠的 dispatch 信号，并接受“请求失败就丢旧链”的风险。
 - **去掉全局入口层 `incoming` / `route` / `busy` / hold**：全局 hold 会卡住旧实例和其他 location，导致 off 丢失和跨实例干扰。
 - **队列按 session 归 `WarmBus`，`WarmSession` 不引用队列**：`session.moved` 时队列归属不应随 warm 转移；队列也可能先于 runtime 存在。
 - **`ensureQueue` 显式调用，`emit` 不建队列、不判断类型**：队列创建是策略，不藏在入口；事实事件没有 runtime 就丢弃。调用点是 `createSession`、命令发 intent 前、`archived/deleted/moved` 适配器。
@@ -582,7 +590,7 @@ MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
 
 ### 做法
 
-- 在 `local/` 下写一个临时插件，注册一个类似 `/warm-probe` 的命令。
+- 写一个临时探针插件，注册一个类似 `/warm-probe` 的命令；验证完从配置移除并删除。
 - 只观察，不决策：注册 `context` / `compaction` / `generate` hook，订阅 `step.*` / `execution.*` / `compaction.*` / `archived` / `deleted` 等事件。
 - 命令执行时记录 `session.get`、`session.context` 摘要，并在需要时调用一次 `session.generate` 记录 usage。
 - 输出 JSONL trace；跑完把插件从配置移除、reload、删除探针会话。
