@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { Cause, DateTime, Effect, Exit, Queue } from "effect"
 import { WarmBus } from "../../opencode/plugins/warm-sessions/index.ts"
 import { createFake, createStorage, waitFor, type FakeOptions } from "./helpers.ts"
 
@@ -9,7 +10,7 @@ const usage = { input: 100, output: 1, reasoning: 0, cache: { read: 1000, write:
 const assistant = (created: number, tokens: typeof usage | null = usage) => ({
   id: `msg_${created}`,
   type: "assistant",
-  time: { created },
+  time: { created: DateTime.makeUnsafe(created) },
   tokens,
   finish: "stop",
   content: [],
@@ -22,7 +23,7 @@ type Anchor = number
 const anchorOf = (at: number): Anchor => at
 
 const stored = async (fake: Awaited<ReturnType<typeof createFake>>) => {
-  return (await fake.storage.get(key)) as
+  return (await Effect.runPromise(fake.storage.get(key))) as
     | { enabled?: boolean; pingAnchorAt?: Anchor }
     | undefined
 }
@@ -95,7 +96,8 @@ describe("warm-sessions", () => {
     await withFake({ messages: [] }, async (fake) => {
       await fake.command()
       await waitFor(() => fake.logs.length > 0)
-      expect(fake.logs.some(([tag]) => tag === "[warm-sessions]")).toBe(true)
+      expect(fake.logs.every(({ annotations }) => annotations.plugin === "warm-sessions")).toBe(true)
+      expect(fake.logs.some(({ message }) => typeof message[0] === "string")).toBe(true)
     })
   })
 
@@ -485,14 +487,21 @@ describe("warm-sessions", () => {
     const originalSet = shared.set
     let blocked = false
     let release: (() => void) | undefined
-    shared.set = async (k, v) => {
-      if (blocked) {
-        await new Promise<void>((resolve) => {
-          release = resolve
-        })
-      }
-      return originalSet(k, v)
-    }
+    shared.set = (k, v) =>
+      Effect.gen(function* () {
+        if (blocked) {
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                release = () => {
+                  blocked = false
+                  resolve()
+                }
+              }),
+          )
+        }
+        yield* originalSet(k, v)
+      })
 
     const fake = await createFake({
       storage: shared,
@@ -508,6 +517,8 @@ describe("warm-sessions", () => {
       await waitFor(() => release !== undefined)
 
       cleaning = fake.cleanup()
+      // drain 开始会 dispose 命令；等到这个信号再确认命令入口已拒绝。写入仍被阻塞，cleanup 不会返回。
+      await fake.disposeStarted
       const result = await fake.command().catch((error: unknown) => error as Error)
       expect(result instanceof Error ? result.message : "").toContain("实例已关闭")
 
@@ -525,14 +536,18 @@ describe("warm-sessions", () => {
     const originalSet = shared.set
     let blocked = false
     let release: (() => void) | undefined
-    shared.set = async (k, v) => {
-      if (blocked) {
-        await new Promise<void>((resolve) => {
-          release = resolve
-        })
-      }
-      return originalSet(k, v)
-    }
+    shared.set = (k, v) =>
+      Effect.gen(function* () {
+        if (blocked) {
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                release = resolve
+              }),
+          )
+        }
+        yield* originalSet(k, v)
+      })
 
     const fake = await createFake({ storage: shared, messages: [assistant(Date.now())] })
     let cleaning: Promise<void> | undefined
@@ -608,7 +623,7 @@ describe("warm-sessions", () => {
     await waitFor(async () => (await stored(fake))?.enabled === true)
 
     await fake.command("off")
-    expect(await shared.get(key)).toBeUndefined()
+    expect(await Effect.runPromise(shared.get(key))).toBeUndefined()
     await fake.cleanup()
   })
 
@@ -620,9 +635,7 @@ describe("warm-sessions", () => {
       await fake.command()
       await waitFor(async () => (await stored(fake))?.enabled === true)
 
-      shared.get = async () => {
-        throw new Error("storage down")
-      }
+      shared.get = () => Effect.fail(new Error("storage down"))
       await expect(fake.command("off")).rejects.toThrow("storage down")
 
       shared.get = originalGet
@@ -647,10 +660,7 @@ describe("warm-sessions", () => {
       await waitFor(async () => (await stored(fake))?.enabled === true)
 
       failWrites = true
-      shared.set = async (k, v) => {
-        if (failWrites) throw new Error("disk full")
-        return originalSet(k, v)
-      }
+      shared.set = (k, v) => (failWrites ? Effect.fail(new Error("disk full")) : originalSet(k, v))
       await expect(fake.command("off")).rejects.toThrow("disk full")
 
       failWrites = false
@@ -673,10 +683,7 @@ describe("warm-sessions", () => {
       await waitFor(async () => (await stored(fake))?.enabled === true)
 
       failRemove = true
-      shared.remove = async (k) => {
-        if (failRemove) throw new Error("locked")
-        return originalRemove(k)
-      }
+      shared.remove = (k) => (failRemove ? Effect.fail(new Error("locked")) : originalRemove(k))
       await expect(fake.command("off")).rejects.toThrow("locked")
 
       failRemove = false
@@ -694,14 +701,15 @@ describe("warm-sessions", () => {
     const originalSet = shared.set
     let delayPersist = false
     let persistStarted = false
-    shared.set = async (k, v) => {
-      const stored = v as { enabled?: boolean; pingAnchorAt?: number } | undefined
-      if (delayPersist && stored?.enabled === true && stored.pingAnchorAt !== undefined) {
-        persistStarted = true
-        await Bun.sleep(20)
-      }
-      return originalSet(k, v)
-    }
+    shared.set = (k, v) =>
+      Effect.gen(function* () {
+        const stored = v as { enabled?: boolean; pingAnchorAt?: number } | undefined
+        if (delayPersist && stored?.enabled === true && stored.pingAnchorAt !== undefined) {
+          persistStarted = true
+          yield* Effect.sleep(20)
+        }
+        yield* originalSet(k, v)
+      })
 
     const fake = await createFake({
       messages: [assistant(Date.now())],
@@ -754,7 +762,7 @@ describe("warm-sessions", () => {
       await Bun.sleep(80)
       expect(target!.generated).toBe(0)
 
-      targetMessages[0]!.time.created = Date.now()
+      targetMessages[0]!.time.created = DateTime.makeUnsafe(Date.now())
       source.setSessionLocation("/b")
       target!.setSessionLocation("/b")
       await source.run({ id: "evt_moved", type: "session.moved", data: { sessionID } })
@@ -776,44 +784,47 @@ describe("warm-sessions", () => {
     const bus = new WarmBus()
     const warm = {
       id: "w",
-      closed: false,
-      ready: false,
       pending: [] as unknown[],
       sessions: new Map(),
     }
     bus.register(warm as never)
 
-    bus.ensureQueue("s1")
-    bus.emit({ type: "session.deleted", warmId: "w", sessionId: "s1" })
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* bus.ensureQueue(warm as never, "s1")
+        yield* bus.emit({ type: "session.deleted", warmId: "w", sessionId: "s1" })
+      }),
+    )
     await Bun.sleep(20)
-    expect(warm.pending.length).toBe(1)
-    expect(bus.queues.get("s1")?.events.length).toBe(0)
+    expect(warm.pending?.length ?? 0).toBe(1)
+    expect(Queue.sizeUnsafe(bus.queueOf("s1")!.events)).toBe(0)
 
-    bus.flushPending("w")
+    await Effect.runPromise(bus.flushPending("w"))
     await Bun.sleep(30)
-    expect(warm.pending.length).toBe(0)
-    expect(bus.queues.has("s1")).toBe(false)
+    expect(warm.pending).toBeUndefined()
+    expect(bus.queueOf("s1")).toBeUndefined()
   })
 
-  test("ensureQueue 重新打开已关闭的队列", () => {
+  test("ensureQueue 重新打开已关闭的队列", async () => {
     const bus = new WarmBus()
-    const first = bus.ensureQueue("s1")
+    const warm = { id: "w", sessions: new Map() }
+    const first = await Effect.runPromise(bus.ensureQueue(warm as never, "s1"))
     bus.closeQueue("s1")
     expect(first.closing).toBe(true)
 
-    const second = bus.ensureQueue("s1")
+    const second = await Effect.runPromise(bus.ensureQueue(warm as never, "s1"))
     expect(second).toBe(first)
     expect(first.closing).toBe(false)
   })
 
-  test("closeQueue 在其他 warm 仍管理 session 时不停收", () => {
+  test("closeQueue 在其他 warm 仍管理 session 时不停收", async () => {
     const bus = new WarmBus()
-    const queue = bus.ensureQueue("s1")
-    bus.register({
+    const warm = {
       id: "w",
-      closed: false,
       sessions: new Map([["s1", {}]]),
-    } as never)
+    }
+    bus.register(warm as never)
+    const queue = await Effect.runPromise(bus.ensureQueue(warm as never, "s1"))
 
     bus.closeQueue("s1")
     expect(queue.closing).toBe(false)
@@ -871,10 +882,11 @@ describe("warm-sessions", () => {
     const shared = createStorage()
     const originalSet = shared.set
     let delayed = false
-    shared.set = async (k, v) => {
-      if (delayed) await Bun.sleep(80)
-      return originalSet(k, v)
-    }
+    shared.set = (k, v) =>
+      Effect.gen(function* () {
+        if (delayed) yield* Effect.sleep(80)
+        yield* originalSet(k, v)
+      })
 
     const messages = [assistant(Date.now())]
     const oldFake = await createFake({ storage: shared, messages, interval: "30ms", duration: "1h" })

@@ -1,36 +1,10 @@
 import { promises as fs } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import plugin from "../../opencode/plugins/warm-sessions/index.ts"
+import { Cause, Effect, Exit, Logger, Queue, References, Scope, Stream } from "effect"
+import { setup } from "../../opencode/plugins/warm-sessions/index.ts"
 
-/**
- * 测试期捕获插件日志。
- * 多个 fake 并存时共用同一捕获，最后一个 cleanup 才恢复原 console.info。
- */
-const originalInfo = console.info
-let sinks: Set<(args: unknown[]) => void> | undefined
-
-const acquireConsole = (sink: (args: unknown[]) => void): void => {
-  if (sinks === undefined) {
-    sinks = new Set()
-    console.info = (...args: unknown[]) => {
-      if (process.env.WARM_SESSIONS_LOGS === "1") originalInfo(...args)
-      for (const current of sinks ?? []) current(args)
-    }
-  }
-  sinks.add(sink)
-}
-
-const releaseConsole = (sink: (args: unknown[]) => void): void => {
-  if (sinks === undefined) return
-  sinks.delete(sink)
-  if (sinks.size === 0) {
-    console.info = originalInfo
-    sinks = undefined
-  }
-}
-
-export type Ctx = Parameters<typeof plugin.setup>[0]
+export type Ctx = Parameters<typeof setup>[0]
 
 export type Usage = {
   input: number
@@ -59,7 +33,7 @@ export type FakeOptions = {
   initial?: Record<string, unknown>
   getDelayMs?: number
   generateDelayMs?: number
-  storage?: ReturnType<typeof memoryStorage>
+  storage?: FakeStorage
 }
 
 export type QueuedEvent = {
@@ -68,17 +42,31 @@ export type QueuedEvent = {
   data: Record<string, any>
 }
 
-const memoryStorage = (initial: Record<string, unknown> = {}) => {
+export type FakeStorage = {
+  get: (key: string) => Effect.Effect<unknown, unknown>
+  set: (key: string, value: unknown) => Effect.Effect<void, unknown>
+  remove: (key: string) => Effect.Effect<void, unknown>
+  scan: (options: {
+    prefix: string
+    limit?: number
+    after?: string
+  }) => Effect.Effect<{ entries: { key: string; value: unknown }[]; next?: string }, unknown>
+}
+
+/** 测试期捕获插件日志；setup 及其 fork 出来的 fiber 共用同一 logger。 */
+const memoryStorage = (initial: Record<string, unknown> = {}): FakeStorage => {
   const map = new Map<string, unknown>(Object.entries(initial))
   return {
-    get: async (key: string) => map.get(key),
-    set: async (key: string, value: unknown) => {
-      map.set(key, value)
-    },
-    remove: async (key: string) => {
-      map.delete(key)
-    },
-    scan: async ({
+    get: (key: string) => Effect.sync(() => map.get(key)),
+    set: (key: string, value: unknown) =>
+      Effect.sync(() => {
+        map.set(key, value)
+      }),
+    remove: (key: string) =>
+      Effect.sync(() => {
+        map.delete(key)
+      }),
+    scan: ({
       prefix,
       limit = 100,
       after,
@@ -86,42 +74,18 @@ const memoryStorage = (initial: Record<string, unknown> = {}) => {
       prefix: string
       limit?: number
       after?: string
-    }) => {
-      const rows = [...map.entries()]
-        .filter(([key]) => key.startsWith(prefix) && (after === undefined || key > after))
-        .sort(([a], [b]) => a.localeCompare(b))
-        .slice(0, limit)
-        .map(([key, value]) => ({ key, value }))
-      return { entries: rows, ...(rows.length === limit && rows.length > 0 ? { next: rows[rows.length - 1]!.key } : {}) }
-    },
-  }
-}
-
-const queue = () => {
-  let items: QueuedEvent[] = []
-  let waiters: (() => void)[] = []
-  let closed = false
-
-  const wake = () => waiters.splice(0).forEach((resolve) => resolve())
-
-  return {
-    push(event: QueuedEvent) {
-      items.push(event)
-      wake()
-    },
-    close() {
-      closed = true
-      wake()
-    },
-    async *iterate(signal?: AbortSignal) {
-      while (!closed && !signal?.aborted) {
-        if (items.length === 0) {
-          await new Promise<void>((resolve) => waiters.push(resolve))
-          continue
+    }) =>
+      Effect.sync(() => {
+        const rows = [...map.entries()]
+          .filter(([key]) => key.startsWith(prefix) && (after === undefined || key > after))
+          .sort(([a], [b]) => a.localeCompare(b))
+          .slice(0, limit)
+          .map(([key, value]) => ({ key, value }))
+        return {
+          entries: rows,
+          ...(rows.length === limit && rows.length > 0 ? { next: rows[rows.length - 1]!.key } : {}),
         }
-        yield items.shift()!
-      }
-    },
+      }),
   }
 }
 
@@ -132,9 +96,13 @@ export const createFake = async (options: FakeOptions = {}) => {
   const dataHome = await fs.mkdtemp(path.join(os.tmpdir(), "warm-sessions-test-"))
   const previousDataHome = process.env.XDG_DATA_HOME
   process.env.XDG_DATA_HOME = dataHome
-  const events = queue()
-  const hooks = new Map<string, (event: any) => Promise<void> | void>()
-  const commands = new Map<string, (input: any) => Promise<void>>()
+  const events = Effect.runSync(Queue.unbounded<QueuedEvent, Cause.Done>())
+  const commands = new Map<string, (input: any) => Effect.Effect<void, unknown>>()
+  let markDisposed!: () => void
+  /** drain 开始时会 dispose 命令；用它代替轮询等待。 */
+  const disposeStarted = new Promise<void>((resolve) => {
+    markDisposed = resolve
+  })
   const updates: { sessionID: string; title?: string }[] = []
   let generated = 0
   let gets = 0
@@ -156,32 +124,31 @@ export const createFake = async (options: FakeOptions = {}) => {
   }
 
   const session = {
-    hook: async (name: string, callback: (event: any) => Promise<void> | void) => {
-      hooks.set(name, callback)
-      return { dispose: async () => undefined }
-    },
-    get: async () => {
-      gets += 1
-      if (options.getDelayMs) await Bun.sleep(options.getDelayMs)
-      if (options.getThrows) throw new Error("Session not found")
-      if (options.getError !== undefined) throw options.getError
-      return { ...info, title }
-    },
-    context: async () => options.messages ?? [],
-    generate: async () => {
-      generated += 1
-      if (options.generateDelayMs) await Bun.sleep(options.generateDelayMs)
-      if (options.generateThrows) throw new Error("provider error")
-      return {
-        text: "OK",
-        tokens: options.usage ?? { input: 100, output: 1, reasoning: 0, cache: { read: 1000, write: 0 } },
-        cost: 0,
-      }
-    },
-    update: async (input: { sessionID: string; title?: string }) => {
-      updates.push(input)
-      if (input.title !== undefined) title = input.title
-    },
+    get: (_input: { sessionID: string }) =>
+      Effect.gen(function* () {
+        gets += 1
+        if (options.getDelayMs) yield* Effect.sleep(options.getDelayMs)
+        if (options.getThrows) return yield* Effect.fail(new Error("Session not found"))
+        if (options.getError !== undefined) return yield* Effect.fail(options.getError)
+        return { ...info, title }
+      }),
+    context: (_input: { sessionID: string }) => Effect.sync(() => options.messages ?? []),
+    generate: (_input: { sessionID: string; prompt: string }) =>
+      Effect.gen(function* () {
+        generated += 1
+        if (options.generateDelayMs) yield* Effect.sleep(options.generateDelayMs)
+        if (options.generateThrows) return yield* Effect.fail(new Error("provider error"))
+        return {
+          text: "OK",
+          tokens: options.usage ?? { input: 100, output: 1, reasoning: 0, cache: { read: 1000, write: 0 } },
+          cost: 0,
+        }
+      }),
+    update: (input: { sessionID: string; title?: string }) =>
+      Effect.sync(() => {
+        updates.push(input)
+        if (input.title !== undefined) title = input.title
+      }),
   }
 
   const fake = {
@@ -192,49 +159,62 @@ export const createFake = async (options: FakeOptions = {}) => {
     location: { directory: options.location ?? "/project" },
     storage,
     command: {
-      transform: async (callback: (editor: { add: (definition: any) => void }) => void) => {
-        callback({
-          add: (definition: { name: string; execute: (input: any) => Promise<void> }) => {
-            commands.set(definition.name, definition.execute)
-          },
-        })
-        return { dispose: async () => undefined }
-      },
+      transform: (callback: (editor: { add: (definition: any) => void }) => void) =>
+        Effect.sync(() => {
+          callback({
+            add: (definition: { name: string; execute: (input: any) => Effect.Effect<void, unknown> }) => {
+              commands.set(definition.name, definition.execute)
+            },
+          })
+          return { dispose: Effect.sync(() => markDisposed()) }
+        }),
     },
     session,
     event: {
-      subscribe: ({ signal }: { signal?: AbortSignal }) => events.iterate(signal),
+      subscribe: (_input?: { types?: ReadonlyArray<string> }) => Stream.fromQueue(events),
     },
   }
 
-  const logs: unknown[][] = []
-  const sink = (args: unknown[]) => logs.push(args)
-  acquireConsole(sink)
+  const logs: { message: readonly unknown[]; annotations: Record<string, unknown> }[] = []
+  const logger = Logger.make<unknown, void>(({ message, fiber }) => {
+    const annotations = fiber.getRef(References.CurrentLogAnnotations)
+    logs.push({ message: Array.isArray(message) ? message : [message], annotations })
+  })
+  const loggers = [logger]
+  if (process.env.WARM_SESSIONS_LOGS === "1") loggers.push(Logger.consoleLogFmt)
+  const logLayer = Logger.layer(loggers, { mergeWithExisting: false })
 
-  let cleanup: Awaited<ReturnType<typeof plugin.setup>>
+  const scope = Effect.runSync(Scope.make())
+  const runnable = setup(fake as unknown as Ctx).pipe(
+    Effect.provideService(Scope.Scope, scope),
+    Effect.provide(logLayer),
+    Effect.provideService(References.MinimumLogLevel, "Debug"),
+  )
+
   try {
-    cleanup = await plugin.setup(fake as unknown as Ctx)
+    await Effect.runPromise(runnable)
   } catch (error) {
-    releaseConsole(sink)
+    await Effect.runPromise(Scope.close(scope, Exit.void)).catch(() => undefined)
     throw error
   }
+
   let cleaned = false
 
   const run = async (event: { type: string; data: Record<string, any>; id: string }) => {
-    events.push(event)
+    Queue.offerUnsafe(events, event)
     await Bun.sleep(5)
   }
 
   const command = async (text = "") => {
     const execute = commands.get("keep-warm")
     if (!execute) throw new Error("keep-warm command not registered")
-    await execute({ sessionID: "ses_test", prompt: { text }, delivery: "steer" })
-  }
-
-  const hook = async (name: string, event: any = { sessionID: "ses_test", messages: [] }) => {
-    const callback = hooks.get(name)
-    if (!callback) throw new Error(`${name} hook not registered`)
-    await callback(event)
+    const exit = await Effect.runPromiseExit(
+      execute({ sessionID: "ses_test", prompt: { text }, delivery: "steer" }).pipe(
+        Effect.provide(logLayer),
+        Effect.provideService(References.MinimumLogLevel, "Debug"),
+      ),
+    )
+    if (Exit.isFailure(exit)) throw Cause.squash(exit.cause)
   }
 
   return {
@@ -243,20 +223,24 @@ export const createFake = async (options: FakeOptions = {}) => {
     events,
     logs,
     command,
-    hook,
     run,
+    disposeStarted,
     cleanup: async () => {
       if (cleaned) return
       cleaned = true
-      events.close()
+      Queue.endUnsafe(events)
       try {
-        await cleanup?.()
+        await Effect.runPromise(
+          Scope.close(scope, Exit.void).pipe(
+            Effect.provide(logLayer),
+            Effect.provideService(References.MinimumLogLevel, "Debug"),
+          ),
+        )
       } finally {
-        releaseConsole(sink)
+        if (previousDataHome === undefined) delete process.env.XDG_DATA_HOME
+        else process.env.XDG_DATA_HOME = previousDataHome
+        await fs.rm(dataHome, { recursive: true, force: true })
       }
-      if (previousDataHome === undefined) delete process.env.XDG_DATA_HOME
-      else process.env.XDG_DATA_HOME = previousDataHome
-      await fs.rm(dataHome, { recursive: true, force: true })
     },
     get generated() {
       return generated

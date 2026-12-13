@@ -9,6 +9,7 @@
         "@tsconfig/bun": "^1.0.12",
         "@types/bun": "^1.4.5",
         "bats": "1.13.0",
+        "effect": "4.1.0",
         "typescript": "^7.0.2",
       },
     },
