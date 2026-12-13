@@ -42,6 +42,10 @@ type PingResult = { kind: "warm" } | { kind: "stop"; reason: "no_request" | "cac
 
 type WarmWindow = { durationMs: number; intervalMs: number }
 
+type IntervalSource = "model" | "model-auto" | "auto-ttl" | "auto-fallback" | "global"
+
+type WarmSettings = WarmWindow & { intervalSource: IntervalSource; ttlMs?: number }
+
 type ModelInfo = Effect.Success<ReturnType<Plugin.Context["model"]["list"]>>["data"][number]
 
 type WarmthResult = { kind: "warm"; at: number } | { kind: "stop"; reason: "no_request" | "idle" | "expired" }
@@ -108,7 +112,8 @@ type EventDraft = EventScope & EventPayload
 type WarmSession = {
   id: string
   state: SessionState
-  settings: WarmWindow
+  settings: WarmSettings
+  model?: SessionInfo["model"]
   ping?: object
   timer?: { fiber: Fiber.Fiber<void>; token: object }
 }
@@ -436,6 +441,26 @@ const anchorUsable = (anchorAt: number | undefined, config: WarmConfig, now = Da
 const usageTotal = (usage: TokenUsageInfo): number =>
   usage.input + usage.cache.read + usage.cache.write
 
+function modelFields(session: WarmSession) {
+  return session.model === undefined
+    ? {}
+    : { providerID: session.model.providerID, modelID: session.model.id }
+}
+
+function pingLogFields(usage: TokenUsageInfo, minHitRate: number) {
+  const total = usageTotal(usage)
+  return {
+    input: usage.input,
+    output: usage.output,
+    reasoning: usage.reasoning,
+    cacheRead: usage.cache.read,
+    cacheWrite: usage.cache.write,
+    total,
+    hitRate: total === 0 ? 0 : usage.cache.read / total,
+    minHitRate,
+  }
+}
+
 /** 只用 ping 自己的 usage 判断命中；分母就是这次 ping 的完整 prompt。 */
 const evaluatePing = (usage: TokenUsageInfo, minHitRate: number): PingResult => {
   const total = usageTotal(usage)
@@ -531,7 +556,7 @@ function createSession(
   warm: WarmPlugin,
   sessionID: string,
   stored: StoredState,
-  settings: WarmWindow,
+  settings: WarmSettings,
 ): Effect.Effect<WarmSession> {
   const session: WarmSession = {
     id: sessionID,
@@ -784,7 +809,18 @@ function ping(warm: WarmPlugin, session: WarmSession): Effect.Effect<void> {
 
 function stop(session: WarmSession, reason: StopReason, at: number, fields?: Record<string, unknown>): Effect.Effect<void> {
   markStopped(session)
-  return clearTimer(session).pipe(Effect.andThen(logInfo("stop", { reason, at, ...fields })))
+  return clearTimer(session).pipe(
+    Effect.andThen(
+      logInfo("stop", {
+        reason,
+        at,
+        requestAnchorAt: session.state.requestAnchorAt,
+        pingAnchorAt: session.state.pingAnchorAt,
+        ...modelFields(session),
+        ...fields,
+      }),
+    ),
+  )
 }
 
 /** 从某个时间锚点续上下一发。 */
@@ -854,6 +890,7 @@ function runIntentEnable(event: EventOf<"intent.enable">): Effect.Effect<void, u
     const existingSession = warm.sessions.get(sessionID)
     const session = existingSession ?? (yield* createSession(warm, sessionID, stored, settings))
     session.settings = settings
+    session.model = info.model
     applyFacts(session, { enabled: true, pingAnchorAt: stored.pingAnchorAt, requestAnchorAt })
     yield* resume(warm, session, startedAt)
     yield* setTitle(warm, session, undefined)
@@ -943,19 +980,33 @@ function onTimerFired(event: EventOf<"timer.fired">): Effect.Effect<void, unknow
     const { warm, session } = ctx
     const { state } = session
 
-    if (session.timer?.token !== event.timer) return
-    if (state.requestStreaming) return
+    if (session.timer?.token !== event.timer) {
+      yield* logInfo("ping_skipped", { reason: "timer_stale", ...modelFields(session) })
+      return
+    }
+    if (state.requestStreaming) {
+      yield* logInfo("ping_skipped", { reason: "streaming", ...modelFields(session) })
+      return
+    }
 
     const queue = bus.queueOf(session.id)
-    if (queue !== undefined && queue.ping.pollUnsafe() === undefined) return
+    if (queue !== undefined && queue.ping.pollUnsafe() === undefined) {
+      yield* logInfo("ping_skipped", { reason: "in_flight", ...modelFields(session) })
+      return
+    }
 
     const info = yield* warm.ctx.session.get({ sessionID: sid(session.id) })
     if (!sameLocation(warm, info)) {
-      yield* logInfo("timer_location_changed", { sessionID: session.id })
+      yield* logInfo("ping_skipped", {
+        reason: "location_changed",
+        session: info.location.directory,
+        ...modelFields(session),
+      })
       yield* closeSession(warm, session)
       return
     }
     session.settings = yield* resolveWindow(warm, info.model)
+    session.model = info.model
     const before = markOf(state)
     const result = evaluateWarmth(state, event.at, session.settings, TIMER_GRACE_MS)
     if (result.kind === "stop") {
@@ -965,7 +1016,17 @@ function onTimerFired(event: EventOf<"timer.fired">): Effect.Effect<void, unknow
     }
 
     yield* ping(warm, session)
-    yield* logInfo("ping")
+    yield* logInfo("ping", {
+      ...modelFields(session),
+      intervalMs: session.settings.intervalMs,
+      durationMs: session.settings.durationMs,
+      intervalSource: session.settings.intervalSource,
+      ...(session.settings.ttlMs === undefined ? {} : { ttlMs: session.settings.ttlMs }),
+      requestAnchorAt: state.requestAnchorAt,
+      pingAnchorAt: state.pingAnchorAt,
+      lastRequestAt: state.lastRequestAt,
+      sinceLastRequestMs: event.at - (state.lastRequestAt ?? state.requestAnchorAt ?? event.at),
+    })
   })
 }
 
@@ -984,9 +1045,22 @@ function onPingSucceeded(event: EventOf<"ping.succeeded">): Effect.Effect<void> 
     const { warm, session } = ctx
     const { state } = session
     if (session.ping !== event.ping) return
-    if (yield* stalePing(warm, session, event)) return
+    const fields = pingLogFields(event.usage, warm.config.minHitRate)
+    if (yield* stalePing(warm, session, event)) {
+      yield* logInfo("ping_stale", { ...modelFields(session), ...fields, durationMs: Date.now() - event.at })
+      return
+    }
     const before = markOf(state)
     const result = evaluatePing(event.usage, warm.config.minHitRate)
+    yield* logInfo("ping_result", {
+      ...modelFields(session),
+      ...fields,
+      verdict: result.kind === "stop" ? result.reason : "warm",
+      durationMs: Date.now() - event.at,
+      ...(result.kind === "stop"
+        ? {}
+        : { nextAt: Math.max(event.at, state.lastRequestAt ?? event.at) + session.settings.intervalMs }),
+    })
     if (result.kind === "stop") {
       yield* stop(session, result.reason, event.at, result.log)
       yield* setTitle(warm, session, before)
@@ -1005,7 +1079,11 @@ function onPingFailed(event: EventOf<"ping.failed">): Effect.Effect<void> {
     if (ctx === undefined) return
     const { warm, session } = ctx
     if (session.ping !== event.ping) return
-    if (yield* stalePing(warm, session, event)) return
+    if (yield* stalePing(warm, session, event)) {
+      yield* logInfo("ping_stale", { ...modelFields(session), durationMs: Date.now() - event.at, error: event.error })
+      return
+    }
+    yield* logInfo("ping_failed", { ...modelFields(session), error: event.error, durationMs: Date.now() - event.at })
     const before = markOf(session.state)
     yield* stop(session, "ping_failed", event.at, { error: event.error })
     yield* setTitle(warm, session, before)
@@ -1127,6 +1205,7 @@ function restoreSession(
     const prepared = yield* prepareRestore(warm, sessionID, stored)
     if (prepared.kind === "skip" || warm.draining) return undefined
     const session = yield* createSession(warm, sessionID, stored, yield* resolveWindow(warm, prepared.model))
+    session.model = prepared.model
     applyFacts(session, {
       enabled: stored.enabled,
       pingAnchorAt: stored.pingAnchorAt,
@@ -1288,17 +1367,27 @@ function lookupModel(warm: WarmPlugin, ref: SessionInfo["model"]): Effect.Effect
 }
 
 /** 全局配置 + model 的 settings.warmSessions 覆盖；"auto" 取 cache.ttl 的 90%，没有 TTL 时 4 分钟。 */
-function resolveWindow(warm: WarmPlugin, ref: SessionInfo["model"]): Effect.Effect<WarmWindow> {
+function resolveWindow(warm: WarmPlugin, ref: SessionInfo["model"]): Effect.Effect<WarmSettings> {
   return Effect.gen(function* () {
     const info = yield* lookupModel(warm, ref)
     const settings = info?.settings as { cache?: { ttl?: string }; warmSessions?: unknown } | undefined
     const local = Option.getOrUndefined(decodeWarmSessions(settings?.warmSessions))
+    const ttlMs = parseDuration(settings?.cache?.ttl)
+    const source: IntervalSource =
+      local?.interval === undefined
+        ? warm.config.interval === "auto"
+          ? ttlMs === undefined
+            ? "auto-fallback"
+            : "auto-ttl"
+          : "global"
+        : local.interval === "auto"
+          ? "model-auto"
+          : "model"
     const rawInterval = local?.interval ?? warm.config.interval
     const interval = rawInterval === "auto" ? "auto" : parseDuration(rawInterval, 4 * 60_000)!
     const durationMs = local?.duration === undefined ? warm.config.durationMs : parseDuration(local.duration, warm.config.durationMs)!
-    const ttl = parseDuration(settings?.cache?.ttl)
-    const intervalMs = interval === "auto" ? (ttl === undefined ? 4 * 60_000 : ttl * 0.9) : interval
-    return { intervalMs, durationMs }
+    const intervalMs = interval === "auto" ? (ttlMs === undefined ? 4 * 60_000 : ttlMs * 0.9) : interval
+    return { intervalMs, durationMs, intervalSource: source, ...(ttlMs === undefined ? {} : { ttlMs }) }
   })
 }
 
