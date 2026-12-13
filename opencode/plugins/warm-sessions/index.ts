@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { Plugin } from "@opencode/plugin/effect"
+import type { CommandEditor } from "@opencode/plugin/effect/command"
 import { Cause, DateTime, Deferred, Effect, Fiber, Option, Queue, Schema, Scope, Stream } from "effect"
 
 // warm-sessions：按会话保温 prompt cache。
@@ -1301,17 +1302,34 @@ function dispatchBusEvent(warm: WarmPlugin, event: BusEvent): Effect.Effect<void
 
 const onBusEvent = (warm: WarmPlugin) => (event: BusEvent) => dispatchBusEvent(warm, event)
 
-/** `/keep-warm [off]`：校验参数后发 intent，并等 handler 结算。 */
-function runKeepWarm(warm: WarmPlugin, sessionID: string, text: string): Effect.Effect<void, unknown> {
-  const argument = text.trim()
-  if (argument !== "" && argument !== "off") return Effect.fail(new Error("用法：/keep-warm [off]"))
+/** 校验实例后发 intent，并等 handler 结算。 */
+function runIntent(warm: WarmPlugin, sessionID: string, payload: IntentPayload): Effect.Effect<void, unknown> {
   if (warm.draining || bus.get(warm.id) !== warm) {
     return Effect.fail(new Error("实例已关闭"))
   }
   const emit = bus.bind({ warmId: warm.id, sessionId: sessionID })
-  return bus
-    .ensureQueue(warm, sessionID)
-    .pipe(Effect.andThen(emitIntent(emit, argument === "off" ? { type: "intent.disable" } : { type: "intent.enable" })))
+  return bus.ensureQueue(warm, sessionID).pipe(Effect.andThen(emitIntent(emit, payload)))
+}
+
+function runKeepWarm(warm: WarmPlugin, sessionID: string): Effect.Effect<void, unknown> {
+  return runIntent(warm, sessionID, { type: "intent.enable" })
+}
+
+function runStopWarm(warm: WarmPlugin, sessionID: string): Effect.Effect<void, unknown> {
+  return runIntent(warm, sessionID, { type: "intent.disable" })
+}
+
+function addCommands(warm: WarmPlugin, editor: CommandEditor): void {
+  editor.add({
+    name: "keep-warm",
+    description: "为当前会话保温 prompt cache",
+    execute: (input) => runKeepWarm(warm, input.sessionID),
+  })
+  editor.add({
+    name: "stop-warm",
+    description: "停止当前会话的保温",
+    execute: (input) => runStopWarm(warm, input.sessionID),
+  })
 }
 
 export const setup = (ctx: Plugin.Context): Effect.Effect<void, never, Scope.Scope> =>
@@ -1341,13 +1359,7 @@ export const setup = (ctx: Plugin.Context): Effect.Effect<void, never, Scope.Sco
 
 function* activateFlow(warm: WarmPlugin) {
   // 命令先注册：handoff 期间列表不断档；调用由 Plugin.awaitActivation 兜底。
-  const command = yield* warm.ctx.command.transform((editor) => {
-    editor.add({
-      name: "keep-warm",
-      description: "为当前会话保温 prompt cache",
-      execute: (input) => runKeepWarm(warm, input.sessionID, input.prompt.text),
-    })
-  })
+  const command = yield* warm.ctx.command.transform((editor) => addCommands(warm, editor))
   warm.commandDispose = command.dispose
 
   // setup 期间事件进入 warm.pending；生命周期事件先确保有队列。

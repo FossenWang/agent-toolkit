@@ -205,11 +205,11 @@ export const createFake = async (options: FakeOptions = {}) => {
     await Bun.sleep(5)
   }
 
-  const command = async (text = "") => {
-    const execute = commands.get("keep-warm")
-    if (!execute) throw new Error("keep-warm command not registered")
+  const command = async (name = "keep-warm") => {
+    const execute = commands.get(name)
+    if (!execute) throw new Error(`${name} command not registered`)
     const exit = await Effect.runPromiseExit(
-      execute({ sessionID: "ses_test", prompt: { text }, delivery: "steer" }).pipe(
+      execute({ sessionID: "ses_test", prompt: { text: "" }, delivery: "steer" }).pipe(
         Effect.provide(logLayer),
         Effect.provideService(References.MinimumLogLevel, "Debug"),
       ),

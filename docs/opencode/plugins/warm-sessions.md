@@ -27,7 +27,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 | 项 | 行为 |
 | --- | --- |
 | 开启 | `/keep-warm`，幂等；只对当前顶层会话生效 |
-| 关闭 | `/keep-warm off`；保留 tombstone，见“持久化” |
+| 关闭 | `/stop-warm`；保留 tombstone，见“持久化” |
 | 默认 | 关闭；未开启的会话不参与任何保温判断 |
 | 范围 | 只处理顶层会话，subagent 不参与 |
 | 空会话 | 可以开启，但没有真实请求锚点，停在 Stopped(`no_request`) |
@@ -167,7 +167,7 @@ type HandlerTable = {
 
 `intent.enable` handler 把清理后的快照（`enabled` + 可用锚点）一次写透；ping 产生的锚点在对应 handler 内写完再继续排期。所有写都由每会话队列串行化，不再有独立的写链。
 
-命令驱动的写透失败会回传给命令，不静默成功：`intent.enable` 写盘失败、`intent.disable` 的读取或落盘失败都会让 `/keep-warm` 报错，运行时保持原状。归档、删除这类事实驱动路径仍只记日志，因为运行时必须继续收尾。
+命令驱动的写透失败会回传给命令，不静默成功：`intent.enable` 写盘失败、`intent.disable` 的读取或落盘失败都会让 `/stop-warm` 报错，运行时保持原状。归档、删除这类事实驱动路径仍只记日志，因为运行时必须继续收尾。
 
 卸载时 `drain` 会等队列剩余事件和在途 ping；`bus.unregister` 之后 `emit` 直接丢弃，handler 拿不到 warm 就 no-op 或结算失败。
 
@@ -179,8 +179,9 @@ type HandlerTable = {
 | --- | --- |
 | 启动 scan 到 enabled | 读事实 → `createSession` → `ensureQueue` |
 | `/keep-warm` | `ensureQueue` → `emitIntent` 投 `intent.enable` 并等待 → handler：写盘 → `createSession` → `applyFacts` → `resume` |
+| `/stop-warm` | `ensureQueue` → `emitIntent` 投 `intent.disable` 并等待 → handler：落盘 → `deactivate` + `closeSession` |
 | move | 适配器 `ensureQueue`；`session.moved` handler：关旧运行时 → 目标实例 `restoreSession` |
-| off | 适配器/命令 `ensureQueue`；`intent.disable` handler：落盘（失败则命令失败、运行时保持原状）→ `deactivate` + `closeSession` |
+| `/stop-warm` | 命令 `ensureQueue`；`intent.disable` handler：落盘（失败则命令失败、运行时保持原状）→ `deactivate` + `closeSession` |
 | 归档 | 适配器 `ensureQueue`；handler：落盘 → `deactivate` + `closeSession` |
 | 删除 | 适配器 `ensureQueue`；handler：删记录 → `closeSession` |
 | 会话关闭 | 没有其他 warm 管理时 `closeQueue` 标记 `closing`，停止接收事实事件；显式 `ensureQueue` 会重新打开；worker 处理完剩余事件且无 runtime 后删除队列 |
@@ -481,8 +482,8 @@ session:<sessionID> -> {
 说明：
 
 - `enabled` 是显式字段，不靠 key 是否存在来推断。
-- `/keep-warm off` 保留 tombstone：`enabled:false`，`pingAnchorAt` 保留。再次开启时可以复用最后一次 ping 锚点；如果缓存已冷，仍然落 Stopped。
-- `/keep-warm off` 的读取或落盘失败会让命令失败，内存里的保温状态保持不变；不会出现“界面已关闭、重启后又恢复”的情况。
+- `/stop-warm` 保留 tombstone：`enabled:false`，`pingAnchorAt` 保留。再次开启时可以复用最后一次 ping 锚点；如果缓存已冷，仍然落 Stopped。
+- `/stop-warm` 的读取或落盘失败会让命令失败，内存里的保温状态保持不变；不会出现“界面已关闭、重启后又恢复”的情况。
 - 归档同样写 `enabled:false`；取消归档不自动恢复保温。
 - 请求锚点不持久化，从 `session.context` 重建。
 - 不持久化 stop reason、窗口锚点、统计字段、事件日志。
@@ -721,7 +722,7 @@ off 后标题：warm-real-deepseek（标记移除）
 - ping 成功会续上 ping 锚点；零命中或自命中率不足会停止，且不再发 ping。
 - compaction 后停止，等下一条真实请求。
 - 重启后从会话事实重新评估；tombstone 能在缓存仍存活时恢复。
-- `/keep-warm off` 保留 tombstone；归档等于 Off；删除会清理。
+- `/stop-warm` 保留 tombstone；归档等于 Off；删除会清理。
 - 请求完成由 `Step.Streamed` 标记：立刻确立锚点、清 `stopped`、排下一发并切标题；`Step.Ended` 只提供 usage。
 - `requestStreaming` 时 timer 到期直接丢弃，由 step 结束事件重新排；tool 相位不特殊处理。
 - `Step.Streamed` 后请求即视为完成，不依赖 usage；首 token 前失败不建立新锚点。

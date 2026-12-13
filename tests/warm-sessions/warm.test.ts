@@ -252,7 +252,7 @@ describe("warm-sessions", () => {
       async (fake) => {
         await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
 
-        await fake.command("off")
+        await fake.command("stop-warm")
         await waitFor(async () => (await stored(fake))?.enabled === false)
         await waitFor(() => fake.updates.some((update) => update.title === ""))
       },
@@ -622,7 +622,7 @@ describe("warm-sessions", () => {
     await fake.command()
     await waitFor(async () => (await stored(fake))?.enabled === true)
 
-    await fake.command("off")
+    await fake.command("stop-warm")
     expect(await Effect.runPromise(shared.get(key))).toBeUndefined()
     await fake.cleanup()
   })
@@ -636,7 +636,7 @@ describe("warm-sessions", () => {
       await waitFor(async () => (await stored(fake))?.enabled === true)
 
       shared.get = () => Effect.fail(new Error("storage down"))
-      await expect(fake.command("off")).rejects.toThrow("storage down")
+      await expect(fake.command("stop-warm")).rejects.toThrow("storage down")
 
       shared.get = originalGet
       expect((await stored(fake))?.enabled).toBe(true)
@@ -661,7 +661,7 @@ describe("warm-sessions", () => {
 
       failWrites = true
       shared.set = (k, v) => (failWrites ? Effect.fail(new Error("disk full")) : originalSet(k, v))
-      await expect(fake.command("off")).rejects.toThrow("disk full")
+      await expect(fake.command("stop-warm")).rejects.toThrow("disk full")
 
       failWrites = false
       shared.set = originalSet
@@ -684,7 +684,7 @@ describe("warm-sessions", () => {
 
       failRemove = true
       shared.remove = (k) => (failRemove ? Effect.fail(new Error("locked")) : originalRemove(k))
-      await expect(fake.command("off")).rejects.toThrow("locked")
+      await expect(fake.command("stop-warm")).rejects.toThrow("locked")
 
       failRemove = false
       shared.remove = originalRemove
@@ -723,7 +723,7 @@ describe("warm-sessions", () => {
       await waitFor(() => fake.generated >= 1)
       await waitFor(() => persistStarted)
 
-      await fake.command("off")
+      await fake.command("stop-warm")
 
       delayPersist = false
       expect((await stored(fake))?.enabled).toBe(false)
