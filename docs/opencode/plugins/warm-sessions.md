@@ -40,14 +40,14 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 保温对象是**当前前缀缓存**，不是请求。请求只是缓存写入的载体。
 
 - **缓存锚点（anchor）**：一次缓存写入的时间证据。运行期以响应体结束（`Step.Streamed`）作为真实请求完成的证据；恢复时从 `session.context` 的 tokens 推断。prompt usage 不参与请求锚点的判断，只用于 ping 命中率。
-- **缓存寿命**：MVP 只走无 TTL 路径，等于配置的 ping 间隔，默认 25 分钟。时间基准取 `max(最近真实请求 dispatch, 最近 ping.at)`。
+- **缓存寿命**：等于配置的 ping 间隔；`interval: "auto"` 取 model `cache.ttl` 的 90%，没有 TTL 时 4 分钟。时间基准取 `max(最近真实请求 dispatch, 最近 ping.at)`。
 - **缓存存活**：`now < 时间基准 + 缓存寿命`。
-- **12 小时窗口**：从最近一次真实请求的 dispatch 算；ping 不延长。窗口是成本上限，时间到即停，即使缓存还活着。
+- **保温窗口（`duration`）**：默认 30 分钟，可被 model 的 `settings.warmSessions.duration` 覆盖；从最近一次真实请求的 dispatch 算，ping 不延长。时间到即停，即使缓存还活着。
 - **状态**：Off / Scheduled / Stopped。Stopped 是运行时结果，不持久化 stop reason；重启时重新评估。
 
 ### 时间示例
 
-上一条真实请求在 8:08，默认间隔 25 分钟：
+上一条真实请求在 8:08，配置间隔 25 分钟：
 
 ```text
 8:08  真实请求（缓存锚点）
@@ -385,7 +385,7 @@ move 只涉及 location 资格，不涉及所有权协商：
 
 | 条件 | 结果 |
 | --- | --- |
-| 12 小时窗口结束 | Stopped(`idle`) |
+| `duration` 窗口结束 | Stopped(`idle`) |
 | compaction | Stopped(`compacted`) |
 | 命中率不足：`read / (input + read + write) < minHitRate`（含 `read == 0`） | Stopped(`cache_miss`)，默认 `0.8`，暂定 |
 | ping 请求最终失败（且不是旧锚点结果） | Stopped(`ping_failed`) |
@@ -401,12 +401,12 @@ move 只涉及 location 资格，不涉及所有权协商：
 
 ping 前用时间判断，ping 后用结果判断，两者对称：
 
-- ping 前：请求锚点存在、未越过 12h 窗口、`max(最近真实请求 dispatch, 最近 ping.at)` 未越过间隔（timer 路径额外给 5 秒 grace）。
+- ping 前：请求锚点存在、未越过 `duration` 窗口、`max(最近真实请求 dispatch, 最近 ping.at)` 未越过间隔（timer 路径额外给 5 秒 grace）。
 - ping 后：本次 ping 自身的缓存命中率达到 `minHitRate`。
 
 ping 前只看时间，因为此时还没有新的 usage；任一条件不满足就停，不补 ping。
 
-12h 窗口从最近真实请求的 dispatch 算，间隔从 `max(最近真实请求 dispatch, 最近 ping.at)` 算。5 秒 grace 同时用于 timer 抖动和 restore / 交接：边界落在最近 5 秒内时补一次 ping，而不是直接判过期。
+`duration` 窗口从最近真实请求的 dispatch 算，间隔从 `max(最近真实请求 dispatch, 最近 ping.at)` 算。5 秒 grace 同时用于 timer 抖动和 restore / 交接：边界落在最近 5 秒内时补一次 ping，而不是直接判过期。
 
 模型响应体仍在流式返回（`requestStreaming`）时 timer 到期直接丢弃；`Step.Streamed` 会重新排，首 token 前的 `Step.Failed` 会重新评估。tool 相位不拦截 ping。
 
@@ -506,16 +506,38 @@ timer / ping 的过期判断不使用状态字段，直接比较事件携带的 
 
 ## 配置
 
-配置面照官方 warming：
+全局默认值放在插件 options：
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `prompt` | 官方 keep-alive prompt | ping 使用的提示词 |
-| `interval` | `25m` | ping 间隔；无 TTL 路径下同时作为假定缓存寿命 |
-| `duration` | `12h` | 保温窗口，从最近一次真实请求算 |
+| `interval` | `"auto"` | ping 间隔；`auto` 取 `cache.ttl` 的 90%，没有 TTL 时 4 分钟 |
+| `duration` | `30m` | 保温窗口，从最近一次真实请求算 |
 | `minHitRate` | `0.8` | ping 自身缓存命中率阈值；暂定，待实测校准 |
 
-MVP 不读取 `model.settings.cache.ttl`，只实现无 TTL 路径。
+每个 model 可以在 `settings.warmSessions` 覆盖 `interval` / `duration`：
+
+```jsonc
+{
+  "providers": {
+    "opencode-go": {
+      "models": {
+        "deepseek-v4.1-flash": {
+          "settings": {
+            "cache": { "ttl": "1h" },
+            "warmSessions": { "interval": "auto", "duration": "12 hours" }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+- 读取时机：enable、restore、timer 触发时，用 `session.get().model` 找 model 设置；
+- 没有 `settings.warmSessions` 的模型继续用全局默认；
+- `interval: "auto"` 使用同一 model 的 `cache.ttl` 的 90%，没有 TTL 时 4 分钟；
+- 不复用 `cache.warming`：官方插件会对它生效，即使全局 `warming: false`，会和本插件重复 ping。
 
 ## 关键决策
 

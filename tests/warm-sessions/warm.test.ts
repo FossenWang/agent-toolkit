@@ -111,6 +111,27 @@ describe("warm-sessions", () => {
     })
   })
 
+  test("model 的 settings.warmSessions 覆盖全局 interval", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [assistant(created)],
+        interval: "1h",
+        duration: "12h",
+        model: {
+          providerID: "p",
+          id: "m",
+          ttl: "10m",
+          warmSessions: { interval: "20ms", duration: "1h" },
+        },
+      },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.generated >= 1)
+      },
+    )
+  })
+
   test("开启时已经过期则不 ping", async () => {
     const created = Date.now() - 10_000
     await withFake({ messages: [assistant(created)], interval: "30ms", duration: "1h" }, async (fake) => {

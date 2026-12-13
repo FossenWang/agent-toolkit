@@ -10,8 +10,8 @@ import { Cause, DateTime, Deferred, Effect, Fiber, Option, Queue, Schema, Scope,
 
 const DEFAULTS = {
   prompt: "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK",
-  intervalMs: 25 * 60_000,
-  durationMs: 12 * 60 * 60_000,
+  interval: "auto" as "auto" | number,
+  durationMs: 30 * 60_000,
   /** 部分 miss 比例阈值；暂定值，待真实样本校准。 */
   minHitRate: 0.8,
 } as const
@@ -26,7 +26,7 @@ const TIMER_GRACE_MS = 5_000
 
 // ------------------------------------------------------------------ 类型
 
-type WarmConfig = { prompt: string; intervalMs: number; durationMs: number; minHitRate: number }
+type WarmConfig = { prompt: string; interval: "auto" | number; durationMs: number; minHitRate: number }
 
 type StoredState = {
   enabled: boolean
@@ -41,6 +41,8 @@ type PingMissLog = { read: number; total: number; hit: number; minHitRate: numbe
 type PingResult = { kind: "warm" } | { kind: "stop"; reason: "no_request" | "cache_miss"; log?: PingMissLog }
 
 type WarmWindow = { durationMs: number; intervalMs: number }
+
+type ModelInfo = Effect.Success<ReturnType<Plugin.Context["model"]["list"]>>["data"][number]
 
 type WarmthResult = { kind: "warm"; at: number } | { kind: "stop"; reason: "no_request" | "idle" | "expired" }
 
@@ -106,6 +108,7 @@ type EventDraft = EventScope & EventPayload
 type WarmSession = {
   id: string
   state: SessionState
+  settings: WarmWindow
   ping?: object
   timer?: { fiber: Fiber.Fiber<void>; token: object }
 }
@@ -424,8 +427,11 @@ const snapshotOf = (state: SessionState): StoredState => ({
 })
 
 /** 离线记录只值这个锚点：超过假定缓存寿命就没有保留价值。 */
+const offlineIntervalMs = (config: WarmConfig): number =>
+  config.interval === "auto" ? 4 * 60_000 : config.interval
+
 const anchorUsable = (anchorAt: number | undefined, config: WarmConfig, now = Date.now()): boolean =>
-  anchorAt !== undefined && now < anchorAt + config.intervalMs
+  anchorAt !== undefined && now < anchorAt + offlineIntervalMs(config)
 
 const usageTotal = (usage: TokenUsageInfo): number =>
   usage.input + usage.cache.read + usage.cache.write
@@ -521,10 +527,16 @@ const stillValid = (warm: WarmPlugin, session: WarmSession): boolean =>
 // ------------------------------------------------------------------ 会话对象
 
 /** 唯一的会话创建入口：会话出现时保证队列已存在。 */
-function createSession(warm: WarmPlugin, sessionID: string, stored: StoredState): Effect.Effect<WarmSession> {
+function createSession(
+  warm: WarmPlugin,
+  sessionID: string,
+  stored: StoredState,
+  settings: WarmWindow,
+): Effect.Effect<WarmSession> {
   const session: WarmSession = {
     id: sessionID,
     state: { enabled: stored.enabled, requestStreaming: false, stopped: false },
+    settings,
   }
   return bus
     .ensureQueue(warm, sessionID)
@@ -778,13 +790,13 @@ function stop(session: WarmSession, reason: StopReason, at: number, fields?: Rec
 /** 从某个时间锚点续上下一发。 */
 function armNext(warm: WarmPlugin, session: WarmSession, at: number): Effect.Effect<void> {
   if (!stillValid(warm, session)) return Effect.void
-  const next = at + warm.config.intervalMs
+  const next = at + session.settings.intervalMs
   return setTimer(warm, session, next).pipe(Effect.andThen(logDebug("schedule", { at: next })))
 }
 
 /** 用现有锚点尝试继续保温；锚点可能已经过期。 */
 function resume(warm: WarmPlugin, session: WarmSession, now: number, grace = 0): Effect.Effect<void> {
-  const result = evaluateWarmth(session.state, now, warm.config, grace)
+  const result = evaluateWarmth(session.state, now, session.settings, grace)
   return result.kind === "stop" ? stop(session, result.reason, now) : armNext(warm, session, result.at)
 }
 
@@ -838,7 +850,10 @@ function runIntentEnable(event: EventOf<"intent.enable">): Effect.Effect<void, u
     const requestAnchorAt = yield* readRequestAtSafe(warm, sessionID)
     const stored = snapshotForEnable(previous, requestAnchorAt)
     yield* writeStored(warm, sessionID, stored)
-    const session = warm.sessions.get(sessionID) ?? (yield* createSession(warm, sessionID, stored))
+    const settings = yield* resolveWindow(warm, info.model)
+    const existingSession = warm.sessions.get(sessionID)
+    const session = existingSession ?? (yield* createSession(warm, sessionID, stored, settings))
+    session.settings = settings
     applyFacts(session, { enabled: true, pingAnchorAt: stored.pingAnchorAt, requestAnchorAt })
     yield* resume(warm, session, startedAt)
     yield* setTitle(warm, session, undefined)
@@ -940,8 +955,9 @@ function onTimerFired(event: EventOf<"timer.fired">): Effect.Effect<void, unknow
       yield* closeSession(warm, session)
       return
     }
+    session.settings = yield* resolveWindow(warm, info.model)
     const before = markOf(state)
-    const result = evaluateWarmth(state, event.at, warm.config, TIMER_GRACE_MS)
+    const result = evaluateWarmth(state, event.at, session.settings, TIMER_GRACE_MS)
     if (result.kind === "stop") {
       yield* stop(session, result.reason, event.at)
       yield* setTitle(warm, session, before)
@@ -1051,7 +1067,7 @@ const isSessionMissing = (error: unknown): boolean => {
   return record._tag === "Session.NotFoundError" || record.name === "SessionNotFoundError"
 }
 
-type PrepareResult = { kind: "ready"; requestAt?: number } | { kind: "skip" }
+type PrepareResult = { kind: "ready"; requestAt?: number; model?: SessionInfo["model"] } | { kind: "skip" }
 
 /** 读会话事实，决定跳过、写归档终态，还是可以恢复。 */
 function prepareRestore(
@@ -1085,7 +1101,7 @@ function prepareRestore(
     )
     if (anchor === null) return { kind: "skip" } as const
 
-    return { kind: "ready", requestAt: anchor } as const
+    return { kind: "ready", requestAt: anchor, model: info.model } as const
   })
 }
 
@@ -1110,7 +1126,7 @@ function restoreSession(
   return Effect.gen(function* () {
     const prepared = yield* prepareRestore(warm, sessionID, stored)
     if (prepared.kind === "skip" || warm.draining) return undefined
-    const session = yield* createSession(warm, sessionID, stored)
+    const session = yield* createSession(warm, sessionID, stored, yield* resolveWindow(warm, prepared.model))
     applyFacts(session, {
       enabled: stored.enabled,
       pingAnchorAt: stored.pingAnchorAt,
@@ -1237,21 +1253,63 @@ function onMoved(event: EventOf<"session.moved">): Effect.Effect<void> {
   })
 }
 
+const WARM_SESSIONS = Schema.Struct({
+  interval: Schema.optional(Schema.Union([Schema.Literal("auto"), Schema.String])),
+  duration: Schema.optional(Schema.String),
+})
+
+const decodeWarmSessions = Schema.decodeUnknownOption(WARM_SESSIONS)
+
+function parseDuration(value: unknown, fallback?: number): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value
+  if (typeof value !== "string") return fallback
+  const match = /^(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|seconds?|m|minutes?|h|hours?|d|days?)$/i.exec(value.trim())
+  if (!match) return fallback
+  const amount = Number(match[1])
+  const unit = (match[2] ?? "").toLowerCase()
+  const ms = unit.startsWith("ms")
+    ? 1
+    : unit.startsWith("s")
+      ? 1000
+      : unit.startsWith("m")
+        ? 60_000
+        : unit.startsWith("h")
+          ? 3_600_000
+          : 86_400_000
+  return amount * ms
+}
+
+function lookupModel(warm: WarmPlugin, ref: SessionInfo["model"]): Effect.Effect<ModelInfo | undefined> {
+  if (ref === undefined) return Effect.succeed(undefined)
+  return warm.ctx.model.list().pipe(
+    Effect.map(({ data }) => data.find((model) => model.providerID === ref.providerID && model.id === ref.id)),
+    Effect.orElseSucceed(() => undefined),
+  )
+}
+
+/** 全局配置 + model 的 settings.warmSessions 覆盖；"auto" 取 cache.ttl 的 90%，没有 TTL 时 4 分钟。 */
+function resolveWindow(warm: WarmPlugin, ref: SessionInfo["model"]): Effect.Effect<WarmWindow> {
+  return Effect.gen(function* () {
+    const info = yield* lookupModel(warm, ref)
+    const settings = info?.settings as { cache?: { ttl?: string }; warmSessions?: unknown } | undefined
+    const local = Option.getOrUndefined(decodeWarmSessions(settings?.warmSessions))
+    const rawInterval = local?.interval ?? warm.config.interval
+    const interval = rawInterval === "auto" ? "auto" : parseDuration(rawInterval, 4 * 60_000)!
+    const durationMs = local?.duration === undefined ? warm.config.durationMs : parseDuration(local.duration, warm.config.durationMs)!
+    const ttl = parseDuration(settings?.cache?.ttl)
+    const intervalMs = interval === "auto" ? (ttl === undefined ? 4 * 60_000 : ttl * 0.9) : interval
+    return { intervalMs, durationMs }
+  })
+}
+
 function readConfig(options: Readonly<Record<string, unknown>> | undefined): WarmConfig {
   const decode = (schema: Schema.Constraint, value: unknown): unknown =>
     Option.getOrUndefined(Schema.decodeUnknownOption(schema as never)(value))
 
-  const duration = (value: unknown, fallback: number): number => {
-    if (typeof value === "number" && Number.isFinite(value) && value > 0) return value
-    if (typeof value !== "string") return fallback
-    if (value === "auto") return fallback
-    const match = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/.exec(value.trim())
-    if (!match) return fallback
-    const amount = Number(match[1])
-    const unit = match[2]
-    const ms =
-      unit === "ms" ? 1 : unit === "s" ? 1000 : unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : 86_400_000
-    return amount * ms
+  const interval = (value: unknown): "auto" | number => {
+    if (value === undefined) return DEFAULTS.interval
+    if (value === "auto") return "auto"
+    return parseDuration(value, 4 * 60_000)!
   }
 
   const rate = (value: unknown, fallback: number): number =>
@@ -1261,8 +1319,8 @@ function readConfig(options: Readonly<Record<string, unknown>> | undefined): War
 
   return {
     prompt: typeof prompt === "string" ? prompt : DEFAULTS.prompt,
-    intervalMs: duration(decode(Schema.Union([Schema.String, Schema.Number]), options?.interval), DEFAULTS.intervalMs),
-    durationMs: duration(decode(Schema.Union([Schema.String, Schema.Number]), options?.duration), DEFAULTS.durationMs),
+    interval: interval(decode(Schema.Union([Schema.String, Schema.Number]), options?.interval)),
+    durationMs: parseDuration(decode(Schema.Union([Schema.String, Schema.Number]), options?.duration), DEFAULTS.durationMs)!,
     minHitRate: rate(decode(Schema.Number, options?.minHitRate), DEFAULTS.minHitRate),
   }
 }
