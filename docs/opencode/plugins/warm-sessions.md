@@ -1,6 +1,6 @@
 # warm-sessions — 按会话保温 prompt cache
 
-> 状态：MVP 主路径已实现（enable / timer / ping / 证据锚点 / compaction / off / 命中率 miss / 新旧实例交接）。实现为 Effect 原生的 WarmBus + per-session 队列 + 命名 handler；请求开始/结束锚定 `session.step.started` / `session.step.streamed`，ping 命中率使用 ping 自身 usage。剩余事项见 [warm-sessions-verification.md](warm-sessions-verification.md)。
+> 状态：MVP 主路径已实现（enable / timer / ping / 证据锚点 / compaction / off / 命中率 miss / 新旧实例交接）。实现为 Effect 原生的实例级队列 + per-session 队列 + `WarmRuntime` 依赖注入 + 命名 handler；请求开始/结束锚定 `session.step.started` / `session.step.streamed`，ping 命中率使用 ping 自身 usage。剩余事项见 [warm-sessions-verification.md](warm-sessions-verification.md)。
 
 ## 目标
 
@@ -30,7 +30,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 | 关闭 | `/stop-warm`；保留 tombstone，见[持久化](warm-sessions-internals.md#持久化) |
 | 默认 | 关闭；未开启的会话不参与任何保温判断 |
 | 范围 | 只处理顶层会话，subagent 不参与 |
-| 空会话 | 可以开启，但没有真实请求锚点，停在 Stopped(`no_request`) |
+| 空会话 | 没有真实请求锚点，`/keep-warm` 被拒绝；先发一条消息再开启 |
 | 归档 | 归档等于 Off；取消归档不自动恢复，需要重新 `/keep-warm` |
 | 删除 | 结束生命周期并清理存储 |
 | 反馈 | 标题标记 ☀️ / 💤，日志留痕；不写合成消息 |
@@ -84,13 +84,13 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 3. 读 `session.context` 得到真实锚点和最新 completed compaction。恢复时 assistant 只要有 tokens 就可以作为请求锚点，不要求它成功结束；aborted 也可能带真实 tokens，全 0 tokens 才跳过。
 4. 恢复直接应用状态（`applyFacts` + `resume`），不经过事件队列；恢复不是事件。
 5. `resume` 使用 5s grace：超过间隔但在 5s 内仍判 warm，排到时间锚点 + 间隔（可能已过去，下一 tick 立即触发）；超出 grace 才进入 Stopped。
-6. `/keep-warm` 用 `emitIntent` 投 `intent.enable` 并等待结果；handler 校验父会话、归档和 location，把清理后的快照（`enabled` + 可用锚点）**写透后再继续**，再 `createSession` → `applyFacts` → `resume`。
+6. `/keep-warm` 用 `emitIntent` 投 `intent.enable` 并等待结果；handler 校验父会话、归档和 location，读取 `session.context` 与 tombstone 的 `pingAnchorAt`，先用当前窗口 `evaluateWarmth` 判定；判 warm 才写 `enabled:true` 并 `activateSession`，否则保留 tombstone 并让命令失败。
 
 开启命令不伪造锚点、不立即 ping。
 
 ### timer
 
-timer fiber 到期后只做一次 `bus.emit(timer.fired, timer)`，不做 I/O：
+timer fiber 到期后只做一次 `warm.emit({ type: "timer.fired", ... })`，不做 I/O：
 
 1. `session.get`、location 校验、timer token 校验、`requestStreaming` 检查全部在 `onTimerFired` 里做；如果本会话已有 ping 在跑（`SessionQueue.ping.pollUnsafe()` 为 `undefined`），直接跳过这次 timer。
 2. 响应体仍在流式返回（`requestStreaming`）→ 直接丢弃；`Step.Streamed` 会重新排，首 token 前的 `Step.Failed` 会重新评估。
@@ -146,7 +146,7 @@ move 只涉及 location 资格，不涉及所有权协商：
 - 两边各执行一次时，后到的事件看到目标已有会话就自然 no-op。
 - 不需要解析事件方向，也不需要请求对方释放。
 
-同一进程内，`session.moved` 会同时投给旧 location 和新 location 的实例，所以两边都会看到。模块按 location 求值，两个实例各有自己的 `bus` 和会话队列，两份事件各自串行；目标实例会自己 restore，不需要共享队列。
+同一进程内，`session.moved` 会同时投给旧 location 和新 location 的实例，所以两边都会看到。模块按 location 求值，两个实例各有自己的队列和会话状态，两份事件各自串行；目标实例会自己 restore，不需要共享队列。
 
 ## 停止判据
 
@@ -277,7 +277,7 @@ miss = hit < minHitRate
 - `Step.Streamed` 后请求即视为完成，不依赖 usage；首 token 前失败不建立新锚点。
 - ping 命中率使用 ping 自身 usage；结果是否有效按 `event.at` 与 `lastRequestAt` 的先后判断，不再依赖上一发 anchor。
 - 只处理顶层会话。
-- 同一会话的事件按 FIFO 串行处理；操作事件内的 I/O 属于该操作；ping 的 `generate` 不占队列，由 warm 的在途工作集合跟踪，drain 时等它落地；不同会话互不阻塞。
+- 同一实例内同一会话的事件按 FIFO 串行处理；操作事件内的 I/O 属于该操作；ping 的 `generate` 不占队列，由 warm 的在途工作集合跟踪，drain 时等它落地；不同会话、不同实例互不阻塞。
 - 命令等待 intent handler 完成：校验失败回传给命令，成功时 timer 已排好；会话关闭后，已在队列里的 intent 事件仍会执行并结算 `reply`。
 - 命令关闭和归档都走 `deactivate` + `closeSession`；旧 ping 结果带状态版本，重排后不会污染新状态。
 - `step.started` 不刷新锚点；`step.streamed` 确定锚点与排期；首 token 前的 `step.failed` 只重新评估，不建立新锚点。

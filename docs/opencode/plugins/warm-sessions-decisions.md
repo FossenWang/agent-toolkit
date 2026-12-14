@@ -25,10 +25,13 @@
 - **`Step.Streamed` 作为请求体结束，tool 相位不单独建模**：长工具 / question 期间要允许 ping；状态只保留 `requestStreaming`。
 - **pre-token 窗口接受为已知边界**：`dispatch → Step.Started` 之间不额外建模。dispatch 不是缓存证据（运行期以 `Streamed` 为准），请求可能失败；此时 timer 到期仍照常 ping，作为保住旧前缀缓存的保险，避免请求失败时旧链到期、后续全冷。若以后要严格抑制并发 ping，需要先有可靠的 dispatch 信号，并接受“请求失败就丢旧链”的风险。
 - **去掉全局入口层 `incoming` / `route` / `busy` / hold**：全局 hold 会卡住旧实例和其他 location，导致 off 丢失和跨实例干扰。
-- **队列按 session 归 `WarmBus`，`WarmSession` 不引用队列**：`session.moved` 时队列归属不应随 warm 转移；队列也可能先于 runtime 存在。
-- **`ensureQueue` 显式调用，`emit` 不建队列、不判断类型**：队列创建是策略，不藏在入口；事实事件没有 runtime 就丢弃。调用点是 `createSession`、命令发 intent 前、`archived/deleted/moved` 适配器。
-- **`WarmPlugin.pending` 承担 setup 缓冲**：setup 期间没有 runtime，事件先入 pending，restore 后 `flushPending`；不需要全局 hold，setup 不等事件。
-- **closing 队列停收事实但不替换，显式 `ensureQueue` 重新打开**：同一 session 必须保持一条 FIFO；off→enable、move 才不会拆成两个消费者。删除条件是 drain 空且没有 runtime。
+- **每个插件实例直接持有队列状态，`WarmSession` 不引用队列**：队列按 session 串行化本实例的事件；`session.moved` 时源实例和目标实例各自处理，不转移队列，也不需要全局 `warms` 注册表。
+- **`WarmRuntime` 用 `Context.Service` 注入实例依赖**：业务函数通过 R 类型声明 `WarmRuntime`，在 `setup` 边界一次 provide；命令 executor 由 OpenCode 在 setup Effect 之外调用，`activateFlow` 内创建 `executeIntent` 闭包，命令执行时用 `Effect.provideService` 补 `WarmRuntime`。避免用 `provideContext` 替换整个 Context。
+- **纯查询用实例方法，不包 Effect**：`queueOf` / `sameLocation` / `stillValid` / `contextOf` 只读实例状态，直接做成 `WarmPlugin` 方法；不要为了省一个 `warm` 参数把它们变成 `WarmEffect`，Effect 值比函数参数重。
+- **`warm.ensureQueue` 显式调用，`warm.emit` 不建队列**：队列创建是策略，不藏在入口；外部事实由适配器准入后再 `warm.emit`，内部事件与生命周期事件直接通过 `warm.emit` 投递。调用点是 `createSession`、命令发 intent 前、`archived/deleted/moved` 适配器。
+- **实例的 `pending` 承担 setup 缓冲**：setup 期间没有 runtime，事件先入 pending，restore 后 `warm.flushPending`；不需要全局 hold，setup 不等事件。
+- **不引入队列 `closing` 状态**：关闭会话只撤销所有权，不再从队列侧丢弃内部事件；外部事实在适配器准入处停止。同一实例内同一 session 仍只保留一条 FIFO；off→enable 不会拆成两个消费者。
+- **关闭后已入队事件要处理完**：timer / ping / intent 和在关闭前已经入队的事实继续按 FIFO 执行；worker 等队列空、在途 ping 结束且没有 runtime 后才删除队列。
 - **命令先注册、再订阅**：handoff 期间命令列表不断档；调用由 `Plugin.awaitActivation` 保证在 restore 之后执行。
 - **intent 用 `reply` Deferred 结果通道，命令只发事件**：所有操作走同一条队列，命令侧不直接改状态。
 
@@ -50,26 +53,29 @@
 - **用户意图和终态在 handler 内直接 `yield*`**：`enabled`、归档、删除等必须完成，失败要回给命令。
 - **派生写也在 handler 内 `yield*`**：ping 锚点和标题由当前 handler 写完再继续；失败只记日志，不影响后续状态迁移。
 - **每会话队列就是唯一序列化点**：所有写按事件 FIFO 执行，终端写自然排在前面的派生写之后，不需要额外写链。
-- **关闭 session 直接删除**：handler 已完成自己的写，`closeSession` 只清 timer、从 `sessions` 删除并停收队列。
+- **关闭 session 直接删除**：handler 已完成自己的写，`closeSession` 只清 timer、从 `sessions` 删除；队列继续处理已入队事件和在途 ping。
 - **takeover / cleanup 等 in-flight handler 和在途 ping**：用 `drain`（队列 + `SessionQueue.ping`）；cleanup 不设超时，不额外维护写屏障。
 - **enable 写盘期间 cleanup 按成功结算**：写盘完成后不再创建 runtime；命令入口在 `draining` 时直接失败。
-- **`bus.emit` 不检查 drain 状态**：drain 完成后先 unregister，晚到的事件查不到 warm；会话是否还活着只看 `sessions` 里是否还是同一个对象。
+- **外部事实在适配器入口拒绝未接管会话**：不靠队列 `closing` 丢事件，队列函数不判断 `sessions` 所有权；`warm.emit` 仍不检查 drain 状态，drain 完成后没有可写队列，晚到事件自然丢弃。会话是否还活着只看 `sessions` 里是否还是同一个对象。
 - **命令在 drain 开始时 dispose transform**：cleanup 窗口内不再有新命令；已开始执行的命令由 drain 等待并结算。
 - **标题只在可见状态迁移时更新**：mark 由 `enabled` + `stopped` 推导；只在 enable / restore、stop、请求结束后的重新排期、off / 归档时写，排期和请求生命周期不重复写标题。
+- **关闭不按时间删锚点**：`/stop-warm` / 归档只写 `{enabled:false, pingAnchorAt}`；是否还能复用由 enable 时的当前窗口判定，不在关闭时丢证据。
+- **enable 先判定再写 enabled:true**：无请求锚点或已过期时命令失败，保留 tombstone，避免盘上 enabled:true、运行时却已 stop。
 - **持久化只存 `enabled` + `pingAnchorAt`**：锚点已经足够；不存 usage 明细、停止原因或版本字段。派生写失败只记日志。
-- **会话先于 warm 退出**：drain 先 `warm.sessions.clear()` 再 `closeQueue` / `unregister`；`hasRuntime` 只看 `sessions` 里是否还有该会话。
+- **会话先于 warm 退出**：drain 先 `warm.sessions.clear()` 再 `unregister`；`hasRuntime` 只看 `sessions` 里是否还有该会话，队列按空 + 无 runtime 自行删除。
 - **只有 `Session.NotFoundError` 才删记录**：其他读取错误保留记录，避免误删仍然有效的数据；restore 顶层错误重新抛出并清理半初始化 runtime。
 
 ### 工程约束
 
 - **不为运行时不存在的路径加防御**：只在真实生命周期窗口加检查；不为假想竞态增加 abort、回滚、超时或额外状态。
 - **测试不得生造运行时不会发生的 bug**：测试只覆盖真实调用路径，不通过直接调用已注销的闭包、保留已销毁状态来构造挂起。
-- **cleanup 期间的命令检查是真实需求**：cleanup 先置 `draining`，再等 in-flight handler；命令注册可能要到 cleanup 返回后才销毁，所以 command 入口必须检查 `warm.draining` / `bus.get`。
+- **cleanup 期间的命令检查是真实需求**：cleanup 先置 `warm.draining`，再等 in-flight handler；命令注册可能要到 cleanup 返回后才销毁，所以 command 入口必须检查 `warm.draining`。
 
 ### 放弃的替代方案
 
 - **跨进程 ownership：owner / socket / epoch / claim**：同一 data dir 只有一个 server，没有并行 reload；这套机制是在补偿不存在的场景。
-- **per-warm bus / per-location bus**：bus 粒度和队列归属会被 move、共享模块、旧新实例重叠搅在一起；最终用 per-warm pending + per-warm idle。
+- **全局 `WarmBus` + `warms` Map + 事件 `warmId`**：实例身份已经由 `WarmRuntime` 和函数调用边界确定，再在事件里重复路由会让 handler 依赖全局注册表；改为实例直接持有队列，事件只带 `sessionId`。
+- **为单个实例依赖引入 `Layer`**：每个 setup 只提供一个具体 `WarmRuntime`，没有多层依赖图；`Effect.provideService` 足够，`Layer` 的 memo map 和 scope 只会增加装配成本。
 - **全局 `incoming` + hold + route**：hold 是全局的，会阻塞其他实例；而且 route 会把已排队的 hold 清掉。
 - **`WarmSession` 拥有队列 / `WarmPlugin.queues`**：`session.moved` 时 source 和 target 各有一份，归属权和顺序都不清。
 - **事件溯源 / replay / reducer / Step 中间架构**：当前只需要 FIFO + handler，不引入第二份真相。
@@ -86,4 +92,4 @@
 - 长循环、全局调度器。
 - 自定义日志文件、统计字段存储。
 
-旧实现的 1700 行不是这次设计的基础；这次只保留“缓存锚点 + WarmBus + per-session 队列 + 命名 handler”。
+旧实现的 1700 行不是这次设计的基础；这次只保留“缓存锚点 + 实例级队列 + per-session 队列 + WarmRuntime 注入 + 命名 handler”。

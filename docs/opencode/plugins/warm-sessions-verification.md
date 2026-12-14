@@ -95,6 +95,22 @@ off 后标题：warm-real-deepseek（标记移除）
 
 说明主路径的 enable / timer / ping / 续期 / off 已在真实会话跑通。测试会话已删除，配置已恢复。
 
+### 2026-12-13 结构与依赖注入重构
+
+- 队列状态改为插件实例独占，删除事件 `warmId` 和全局 `warms` 注册表。
+- `WarmRuntime` 通过 `Context.Service` 注入，enable / restore 共用 `planRestore`。
+- 自动化验证：`bun test tests/warm-sessions`、`bun run typecheck`、`bun run typecheck:tsc`。
+- 本轮未重跑真机；reload / move 的真实 provider 行为仍按下方未验证项跟踪。
+
+### 2026-12-14 重新设计 close session
+
+- 删除 `SessionQueue.closing` 与 `closeQueue`：关闭会话只清 timer、撤销 `sessions` 所有权，不再从队列侧丢弃内部事件。
+- 适配器准入外部事实：外部事实只对已接管会话（或 setup 缓冲期）入队；生命周期事件仍先 `warm.ensureQueue`；队列函数不持有会话所有权判断。
+- worker 等队列空、在途 ping 结束且没有 runtime 后回收队列；`drain` 不再可能因 closing 队列丢弃 ping 完成事件而挂起。
+- 自动化验证：`bun test tests/warm-sessions`（含 1 个已知 P2 `test.failing`）、`bun run typecheck`、`bun run typecheck:tsc`。
+- 锚点落盘不再按离线固定间隔清理；`/stop-warm` 保留 `pingAnchorAt`，enable 先按当前窗口判定再写 `enabled:true`。
+- 本轮未重跑真机；reload / move 的真实 provider 行为仍按下方未验证项跟踪。
+
 ### 仍未验证
 
 - 真正的 provider 错误（非用户中断）的 `step.failed` 形态

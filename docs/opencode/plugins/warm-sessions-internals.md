@@ -2,50 +2,54 @@
 
 > 主文档见 [warm-sessions.md](warm-sessions.md)。
 
-## 架构：WarmBus + Effect 队列
+## 架构：实例队列 + Effect
 
 ```text
 生产者（事件订阅 / timer / ping / command）
   → command: emitIntent(emit, payload)     // 命令侧：塞入 reply Deferred，返回可等待的结果
-  → bus.emit(draft: EventDraft)            // 返回 Effect，补齐 at / id
-  → warm.pending !== undefined ? warm.pending : SessionQueue
+  → 外部事实: 适配器准入 → warm.emit(draft) // 只接收已接管会话；setup 缓冲期例外
+  → 内部事件 / 生命周期: warm.emit(draft)   // 返回 Effect，补齐 at / id
+  → pending !== undefined ? pending : SessionQueue
   → 每会话 worker fiber：Queue.take → handlers[event.type](event)
 ```
 
 - 插件是 Effect 原生实现：`setup(ctx)` 返回 `Effect<void, never, Scope>`，命令注册、事件订阅与交接监听 fork 在插件 scope 上，scope 关闭即卸载；timer 用 `Effect.forkDetach`，靠 `clearTimer` / `drain` 显式中断。
-- setup 期间事件进入 `warm.pending`，restore 后 `flushPending` 一次性入队。
-- 队列按 `sessionId` 维护，由 `WarmBus` 持有；同一 session 只有一个 worker，跨 warm 共享；`WarmSession` 不引用队列。
-- 队列创建是显式的：`createSession`、命令发 intent 前、生命周期事件适配器调用 `ensureQueue`；`ensureQueue` 不看 `sessions`，没有 WarmSession 也能建队列、收事件。
-- 事实事件没有队列就丢弃；`emit` 不判断事件类型，也不创建队列。
+- `WarmRuntime` 是 `Context.Service`，插件实例在 setup 边界注入；handler、worker、timer、ping 和订阅 fiber 从 context 获取同一个实例，不再逐层传 `warm` 参数。
+- setup 期间事件进入实例的 `pending`，restore 后 `warm.flushPending` 一次性入队。
+- 每个插件实例直接持有 `queues`；队列按 `sessionId` 维护，同一实例内同一 session 只有一个 worker。`WarmSession` 不引用队列，不同实例的队列不共享。
+- 队列创建是显式的：`createSession`、命令发 intent 前、生命周期事件适配器调用 `warm.ensureQueue`；`warm.ensureQueue` 不看 `sessions`，没有 WarmSession 也能建队列、收事件。
+- 外部事实在适配器 `dispatchBusEvent` 里准入：只放行本实例已接管的会话，或 setup 缓冲期；生命周期事件直接 `warm.ensureQueue` + `warm.emit`，没有 runtime 也能处理。队列函数只负责投递和串行化，不判断会话是否该收事实。
 - 命令用 `emitIntent` 把 `reply: Deferred` 塞进 `intent.enable` / `intent.disable` payload，再等待 handler 结算。
 - 请求开始/结束不来自 hook：`step.started` 由 `session.step.started` 生成（`at` 用 payload 的 dispatch 时间），`step.streamed` 由 `session.step.streamed` 生成；`step.ended` / `step.failed` 来自 `session.step.ended` / `session.step.failed`。
 - 插件不再注册任何 session hook：请求、compaction、生命周期全部来自事件订阅；command 只发 intent，timer / ping 只发内部事件。
-- 会话关闭后队列 `closing=true`，事实事件不再入队；显式 `ensureQueue`（enable / 生命周期）会重新打开同一个队列，不替换；worker 处理完最后一条、队列为空且没有 runtime 后删除队列。
+- 会话关闭只撤销所有权：`closeSession` 清 timer、从 `sessions` 删除，不关闭队列；外部事实从此不再入队，已入队事件和内部事件继续由 worker 处理完。
 - worker 在 draining 下持续消费，直到队列为空且本队列没有在途 ping 才关闭并退出；正常模式下队列为空且没有 runtime 时退出。`Queue.take` 只在队列正常 end 时退出，fiber 被中断会继续向上抛。
 
 ### 术语
 
 | 项 | 含义 |
 | --- | --- |
-| `WarmBus` | 模块级：`warms` 注册表 + 按 `sessionID` 的 `queues`，以及 `emit` / `ensureQueue` / `flushPending` |
-| `EventScope` | `{ warmId, sessionId, at? }`，事件路由字段，可整体绑定 |
-| `EventDraft` | `EventScope & payload`，`emit` 的入参 |
-| `Event` | `{ id, warmId, sessionId, at } & payload` |
-| `SessionQueue` | 按 `sessionID` 的 FIFO：`events`（Effect `Queue<Event, Cause.Done>`）+ `worker` fiber + `ping`（最近一次 ping 的 fiber）+ `closing`；由 `WarmBus` 持有 |
-| `WarmPlugin.pending` | setup 期间的事件缓冲，restore 后 `flushPending` |
+| `WarmRuntime` | `Context.Service`，当前插件实例的依赖；R 类型为 `WarmRuntime` |
+| `WarmPlugin.queues` | 实例持有的 `sessionID -> SessionQueue`；队列生命周期独立于 `WarmSession` |
+| `WarmPlugin.pending` | setup 期间的事件缓冲，restore 后 `warm.flushPending` |
+| `WarmPlugin.draining` | 实例级关闭标记，停止接收新命令/事件 |
+| `queueScope` | 队列 worker 的宿主 scope |
+| `EventScope` | `{ sessionId, at? }`，事件路由字段，可整体绑定 |
+| `EventDraft` | `EventScope & payload`，`warm.emit` 的入参 |
+| `Event` | `{ id, sessionId, at } & payload` |
+| `SessionQueue` | 按 `sessionID` 的 FIFO：`events`（Effect `Queue<Event, Cause.Done>`）+ `worker` fiber + `ping`（最近一次 ping 的 fiber）；由实例的 `queues` 持有 |
 | `WarmSession` | `state` + timer（fiber + 身份 token）+ ping 身份 token；会话存在与否只看 `sessions` 里是否还有同一个对象 |
-| `bind(scope)` | 绑定路由字段（`warmId` / `sessionId` / 可选 `at`），返回 `(payload) => Effect<void>`；`at` 缺省由 `emit` 补 `Date.now()` |
+| `warm.bind(scope)` | 绑定路由字段（`sessionId` / 可选 `at`），返回 `(payload) => WarmEffect<void>`；`at` 缺省由 `warm.emit` 补 `Date.now()` |
 | `emitIntent` | 命令侧：给 `intent.*` payload 塞入 `reply` Deferred，返回可等待的 Effect |
-| `Handler<E>` | 事件 handler 类型：`(event: E) => Effect<void>` |
+| `Handler<E>` | 事件 handler 类型：`(event: E) => Effect<void, unknown, WarmRuntime>` |
 | `reply` | 仅 intent payload：`Deferred<void, unknown>`，handler 结束时以成功或失败结算命令 |
-| handler | 只接收 `event`，内部从 `warms` / `sessions` 解析 |
+| handler | 只接收 `event`，通过 `yield* WarmRuntime` / `warm.contextOf(event)` 解析当前实例和会话 |
 
 ### 事件契约
 
 ```ts
 type Event = {
-  id: string        // `${type}:${warmId}:${sessionId}:${at}`
-  warmId: string
+  id: string        // `${type}:${sessionId}:${at}`
   sessionId: string
   at: number        // 事实发生的时刻；payload 有就用，否则 Date.now()
 } & EventPayload
@@ -67,11 +71,12 @@ ping.succeeded / ping.failed
 
 `timer.fired` / `ping.*` 的 payload 携带身份 token；handler 用 token 判断结果是否过期。
 
-- 队列显式创建：`createSession`、命令发 intent 前、生命周期事件适配器调用 `ensureQueue`。
-- 事实事件只投已有队列，没有就丢弃；`emit` 不判断类型。
-- 生命周期事件也进入会话队列，由 handler 统一处理，不再直接调用适配器函数。
-- `bus.emit` 负责补齐 `at` 和 `id`，id 只用于日志和排障，不做去重。
-- setup 期间 `emit` 写入 `warm.pending`；`flushPending` 之后才进入队列。
+- 队列显式创建：`createSession`、命令发 intent 前、生命周期事件适配器调用 `warm.ensureQueue`。
+- 外部事实由适配器准入：本实例已接管该会话，或处于 setup 缓冲期，才写入队列；没有 runtime 的会话不再接收新的外部事实。
+- 生命周期事件也进入会话队列，由 handler 统一处理，不再直接调用适配器函数；它们先 `warm.ensureQueue`，没有 runtime 也能执行。
+- `warm.emit` 负责补齐 `at` 和 `id`，id 只用于日志和排障，不做去重。
+- setup 期间 `warm.emit` 写入实例的 `pending`；`warm.flushPending` 之后才进入队列。
+- 会话关闭后，已经入队的内部事件（timer / ping / intent）和已排队事实继续处理；只有之后到达的外部事实在适配器入口被拒绝。
 
 ### Handler
 
@@ -82,10 +87,28 @@ type HandlerTable = {
 ```
 
 - handler 签名只接收 `event`，内部是 `Effect.gen`，I/O 用 `yield*`；
-- 队列在进入 handler 之前不做 warm / session 检查，所有已入队事件都交给 handler；
-- 事实 handler 用 `contextOf` 解析，拿不到就 no-op；生命周期 handler 用 `warmOf`，拿不到就 return；
+- 队列在进入 handler 之前不做实例 / session 检查，所有已入队事件都交给 handler；
+- 事实 handler 用 `warm.contextOf(event)` 解析，拿不到就 no-op；生命周期 handler 直接 `yield* WarmRuntime`；
 - `intent.enable` / `intent.disable` 的 handler 用 `Deferred.complete(event.reply, runIntentX(event))` 结算：成功完成命令的 Deferred，失败写入同一个 Deferred；命令侧用 `emitIntent` 造同一条结果通道；
 - 每条事件在 worker 里单独 `Effect.catchCause`，失败只记 `handler_failed` 日志，不打断后续。
+
+### Effect 依赖注入
+
+`WarmRuntime` 使用 Effect 4 的 `Context.Service` 定义：
+
+```ts
+export class WarmRuntime extends Context.Service<WarmRuntime, WarmPlugin>()(
+  "agent-toolkit/warm-sessions/WarmRuntime",
+) {}
+
+type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
+```
+
+- 业务函数不再接收 `warm: WarmPlugin`，而是在 Effect 内 `const warm = yield* WarmRuntime`；R 类型明确记录依赖，漏提供会在类型检查时失败。
+- `setup` 创建实例后，用 `Effect.provideService(WarmRuntime, warm)` 包住 activation。worker、订阅、timer、ping 和交接监听都是从已注入的 fiber fork 出来，自动继承 context。
+- 命令 executor 由 OpenCode 在 setup Effect 之外调用；`activateFlow` 内创建 `executeIntent` 闭包，命令执行时用 `Effect.provideService` 补 `WarmRuntime`。纯查询用 `WarmPlugin` 的同步方法，不包成 Effect。
+- 这里不需要 `Layer`：每个 setup 只构造一个具体实例，没有多层装配或共享依赖图；`Layer.succeed` 也能提供同一个值，但会额外引入 memo map 和 layer scope，收益不足。
+- 队列状态随实例创建，因此事件不需要 `warmId`；实例注册表仍保留在模块级，只负责新旧实例交接，不参与事件路由。
 
 ### 日志
 
@@ -107,51 +130,53 @@ type HandlerTable = {
 | 用户意图 / 终态 | `enabled`、删除、归档 | 在 handler 里 `yield*` 写透；失败回给命令 |
 | 派生证据 | ping 的 `pingAnchorAt`、标题 | 在同一个 handler 里 `yield*`；失败只记日志 |
 
-`intent.enable` handler 把清理后的快照（`enabled` + 可用锚点）一次写透；ping 产生的锚点在对应 handler 内写完再继续排期。所有写都由每会话队列串行化，不再有独立的写链。
+`intent.enable` handler 先用 `session.context` 与 tombstone 的 `pingAnchorAt` 判定；判 warm 才写 `enabled:true` 并创建 runtime，过期/无锚点则保留 tombstone 并让命令失败。ping 产生的锚点在对应 handler 内写完再继续排期。所有写都由每会话队列串行化，不再有独立的写链。
 
 命令驱动的写透失败会回传给命令，不静默成功：`intent.enable` 写盘失败、`intent.disable` 的读取或落盘失败都会让 `/stop-warm` 报错，运行时保持原状。归档、删除这类事实驱动路径仍只记日志，因为运行时必须继续收尾。
 
-卸载时 `drain` 会等队列剩余事件和在途 ping；`bus.unregister` 之后 `emit` 直接丢弃，handler 拿不到 warm 就 no-op 或结算失败。
+卸载时 `drain` 会等本实例队列剩余事件和在途 ping；drain 后队列为空且没有 runtime，晚到事件因无队列而丢弃。事实 handler 拿不到 session 就 no-op，命令入口在 `draining` 时直接失败。
 
 ### 会话与队列的生命周期
 
-**会话对象存在 ⇔ 归本实例管理且 enabled。会话队列按 `sessionID` 由 `WarmBus` 持有；`WarmSession` 不引用队列。**
+**会话对象存在 ⇔ 归本实例管理且 enabled。每个实例的 `queues` 按 `sessionID` 持有自己的队列；`WarmSession` 不引用队列。**
 
 | 时机 | 动作 |
 | --- | --- |
-| 启动 scan 到 enabled | 读事实 → `createSession` → `ensureQueue` |
-| `/keep-warm` | `ensureQueue` → `emitIntent` 投 `intent.enable` 并等待 → handler：写盘 → `createSession` → `applyFacts` → `resume` |
-| `/stop-warm` | `ensureQueue` → `emitIntent` 投 `intent.disable` 并等待 → handler：落盘 → `deactivate` + `closeSession` |
-| move | 适配器 `ensureQueue`；`session.moved` handler：关旧运行时 → 目标实例 `restoreSession` |
-| `/stop-warm` | 命令 `ensureQueue`；`intent.disable` handler：落盘（失败则命令失败、运行时保持原状）→ `deactivate` + `closeSession` |
-| 归档 | 适配器 `ensureQueue`；handler：落盘 → `deactivate` + `closeSession` |
-| 删除 | 适配器 `ensureQueue`；handler：删记录 → `closeSession` |
-| 会话关闭 | 没有其他 warm 管理时 `closeQueue` 标记 `closing`，停止接收事实事件；显式 `ensureQueue` 会重新打开；worker 处理完剩余事件且无 runtime 后删除队列 |
+| 启动 scan 到 enabled | 读事实 → `createSession` → `warm.ensureQueue` |
+| `/keep-warm` | `warm.ensureQueue` → `emitIntent` 投 `intent.enable` 并等待 → handler：写盘 → `createSession` → `applyFacts` → `resume` |
+| `/stop-warm` | `warm.ensureQueue` → `emitIntent` 投 `intent.disable` 并等待 → handler：落盘 → `deactivate` + `closeSession` |
+| move | 各实例适配器 `warm.ensureQueue`；`session.moved` handler：非目标实例关闭自己的运行时，目标实例 `restoreSession` |
+| `/stop-warm` | 命令 `warm.ensureQueue`；`intent.disable` handler：落盘（失败则命令失败、运行时保持原状）→ `deactivate` + `closeSession` |
+| 归档 | 适配器 `warm.ensureQueue`；handler：落盘 → `deactivate` + `closeSession` |
+| 删除 | 适配器 `warm.ensureQueue`；handler：删记录 → `closeSession` |
+| 会话关闭 | `closeSession` 清 timer、从 `sessions` 删除，不再接收外部事实；队列继续处理已入队事件和在途 ping，空且无 runtime 后删除 |
 | 插件卸载 | scope 关闭：dispose 命令、中断订阅，`drain` 显式中断 timer fiber、排空队列和在途工作，再注销；不设超时 |
 
 事实读取失败就不创建；没有占位、没有 hydrate、没有重试。
 
+enable 与 restore 共用 `planRestore` 读取会话事实并判断资格，再共用 `activateSession` 创建/复用会话、应用锚点、排期和更新标题；两种入口的差异只在存储写入与失败策略。
+
 ### 每会话串行
 
-- 每个 `sessionID` 一条 FIFO、一个 worker fiber；同一 session 的事件天然串行，不需要额外锁。worker 在 draining 下排空队列且没有在途 ping 后退出。
-- 跨会话在 `yield*` 处交错。
-- `warm.sessions.has(sessionId)` 表示当前实例负责这个会话的运行时。
+- 每个实例内，每个 `sessionID` 一条 FIFO、一个 worker fiber；同一实例收到的同一 session 事件天然串行，不需要额外锁。worker 在 draining 下排空队列且没有在途 ping 后退出。
+- 跨会话、跨实例在 `yield*` 处交错；`session.moved` 由源实例和目标实例各自处理，不转移队列。
+- `warm.sessions.has(sessionId)` 表示当前实例负责这个会话的运行时；没有 runtime 的队列处理完当前事件后回收。
 - 过期的 timer / ping 结果由 token 身份丢弃：handler 比较 `session.timer.token` / `session.ping` 与事件携带的 token。正在执行的 ping 由 `SessionQueue.ping.pollUnsafe()` 判断；只允许一个 ping，有在途 ping 时 timer 触发直接跳过。
 - 这不是事件溯源：不持久化事件日志，不支持 replay。
 
-### 为什么保留 WarmBus
+### 为什么队列挂在实例上
 
-WarmBus 的本质是 per-session 队列：同一会话的事件按 FIFO 串行处理，跨会话在 `yield*` 处交错。handler 可以等待存储和 session API；同一会话仍有单写通道，后续事件不会和当前 handler 重叠。
+队列的本质是 per-session FIFO：同一会话的事件按 FIFO 串行处理，跨会话在 `yield*` 处交错。handler 可以等待存储和 session API；同一会话仍有单写通道，后续事件不会和当前 handler 重叠。队列状态直接挂在插件实例上，因为实例就是当前唯一的事件序列化边界。
 
 - **切分**：生产者（事件订阅 / timer / ping / command）只产生事实与意图，不持有状态机；handler 做迁移，I/O 在 handler 内按操作需要执行。
 - **故障隔离**：worker 对每条事件单独 `catchCause`；一条失败只记日志，后续事件和其他会话继续，异常不会回传给生产者。
 - **统一投递**：所有事件走同一条入口，操作和事实共用会话队列，顺序由 FIFO 决定。
-- **setup 缓冲**：`warm.pending` 有值时 `emit` 只写入其中；`flushPending` 把它清为 `undefined` 后按顺序入队。没有全局入口队列，也没有 hold/busy。
+- **setup 缓冲**：`pending` 有值时 `warm.emit` 只写入其中；`warm.flushPending` 把它清为 `undefined` 后按顺序入队。没有全局入口队列，也没有 hold/busy。
 - **结果通道**：只有 intent 事件的 payload 带 `reply` Deferred，由 handler 结算；队列本身不认识结果。
 
 它不提供事务语义：handler 改到一半失败，留下的仍是半截状态；也不提供并发正确性，那由 `enabled` / `lastRequestAt` / `requestStreaming` / timer 与 ping 的 fiber 身份和会话存在性判断保证。
 
-保留的前提是三条契约：`emit` 零 I/O（只做内存入队）、不抛错、handler 短小；异常必须记录，不能静默吞掉。边界为功能服务；如果某天它开始逼着功能变形，再重新评估。
+保留的前提是三条契约：`warm.emit` 零 I/O（只做内存入队）、不抛错、handler 短小；异常必须记录，不能静默吞掉。边界为功能服务；如果某天它开始逼着功能变形，再重新评估。
 
 ### 实例与 location
 
@@ -165,7 +190,9 @@ WarmBus 的本质是 per-session 队列：同一会话的事件按 FIFO 串行�
 - 重叠期由「新旧实例交接」处理，不依赖 `location.shutdown`；没有新实例时旧实例正常运转到 cleanup。见下一节。
 - ownership 不需要跨实例协商。`warm.sessions` 里有这个会话，就等于本实例在负责它（enabled 的会话才保留，off / archived 会关闭）。
 
-location 身份是 `directory + workspaceID`，统一由 `sameLocation` 比较。它只用在 restore、timer 的 location 变化和 move 目标匹配；命令入口信任 OpenCode 的 location 路由。
+location 身份是 `directory + workspaceID`，统一由 `warm.sameLocation` 比较。它只用在 restore、timer 的 location 变化和 move 目标匹配；命令入口信任 OpenCode 的 location 路由。
+
+`session.moved` 会投给所有实例，但每个实例只处理自己的队列和运行时：新 location 不匹配时关闭自己的会话，匹配时读取存储并恢复。队列不随 move 转移，也不跨实例共享；源实例和目标实例之间没有额外的所有权协商。
 
 多进程共享 data dir 不由插件处理，那是 OpenCode 的职责。两个 server 同时运行可能出现双 ping，这是明确放弃的支持范围；不为一个上游没有实现的假设增加插件复杂度。
 
@@ -199,13 +226,13 @@ type InstanceRecord = {
 ### 新实例 setup
 
 1. 注册命令：早于订阅，handoff 期间命令列表不断档；
-2. 启动事件订阅，setup 期间 `emit` 只写入 `warm.pending`；
+2. 启动事件订阅，setup 期间 `warm.emit` 只写入 `pending`；
 3. 登记实例，拿 `seq`，并 fork 一个等待 `stop` 的 fiber；
 4. 对同 directory、更旧的实例 `Deferred.succeed(record.stop)`，等 `record.done`，总上限 1s；
 5. `restore`：创建 `WarmSession` 和队列，使用 5s grace；
-6. `flushPending`：把 `warm.pending` 清为 `undefined`，其中的事件按顺序入队。
+6. `warm.flushPending`：把 `pending` 清为 `undefined`，其中的事件按顺序入队。
 
-setup 完全不等事件；`flushPending` 之后返回。
+setup 完全不等事件；`warm.flushPending` 之后返回。
 
 ### 旧实例接管
 
@@ -213,7 +240,7 @@ setup 完全不等事件；`flushPending` 之后返回。
 
 1. 置 `draining`；
 2. 清掉所有 timer fiber；
-3. `drain`：dispose 命令 → 中断订阅 → 清 timer → 等 worker 排空队列和在途 ping → 清空 `sessions` → 注销；
+3. `drain`：dispose 命令 → 中断订阅 → 清 timer → 等本实例 worker 排空队列和在途 ping → 清空 `sessions` → 注销；
 4. 完成 `done`；实例记录留到 cleanup。
 
 交接期间：

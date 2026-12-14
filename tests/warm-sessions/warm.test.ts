@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { Cause, DateTime, Effect, Exit, Queue } from "effect"
-import { WarmBus } from "../../opencode/plugins/warm-sessions/index.ts"
+import { Cause, DateTime, Deferred, Effect, Exit, Option, Queue, Scope } from "effect"
+import { WarmPlugin, WarmRuntime } from "../../opencode/plugins/warm-sessions/index.ts"
 import { createFake, createStorage, waitFor, type FakeOptions } from "./helpers.ts"
 
 const sessionID = "ses_test"
@@ -38,6 +38,15 @@ const withFake = async (options: FakeOptions, body: (fake: Awaited<ReturnType<ty
 }
 
 type Fake = Awaited<ReturnType<typeof createFake>>
+
+const createQueueWarm = (overrides: Record<string, unknown> = {}) => {
+  const ctx = { options: {}, location: { directory: "/project" }, storage: { remove: () => Effect.void } }
+  const warm = new WarmPlugin(ctx as never, Effect.runSync(Scope.make()))
+  Object.assign(warm, overrides)
+  const run = <A, E>(effect: Effect.Effect<A, E, WarmRuntime>) =>
+    Effect.runPromise(effect.pipe(Effect.provideService(WarmRuntime, warm as never)))
+  return { warm, run }
+}
 
 let eventSeq = 0
 const eventID = () => `evt_test_${++eventSeq}`
@@ -83,17 +92,16 @@ const compactionStarted = (fake: Fake) =>
   })
 
 describe("warm-sessions", () => {
-  test("空会话开启后落 Stopped(no_request)，不发 ping", async () => {
+  test("空会话开启被拒绝，不发 ping", async () => {
     await withFake({ messages: [] }, async (fake) => {
-      await fake.command()
-      await waitFor(async () => (await stored(fake))?.enabled === true)
-      await waitFor(() => fake.updates.some((update) => update.title === "💤"))
+      await expect(fake.command()).rejects.toThrow("缓存证据已过期")
+      await waitFor(async () => (await stored(fake))?.enabled === false)
       expect(fake.generated).toBe(0)
     })
   })
 
   test("测试期捕获插件日志", async () => {
-    await withFake({ messages: [] }, async (fake) => {
+    await withFake({ messages: [assistant(Date.now())], interval: "1h" }, async (fake) => {
       await fake.command()
       await waitFor(() => fake.logs.length > 0)
       expect(fake.logs.every(({ annotations }) => annotations.plugin === "warm-sessions")).toBe(true)
@@ -132,11 +140,10 @@ describe("warm-sessions", () => {
     )
   })
 
-  test("开启时已经过期则不 ping", async () => {
+  test("开启时已经过期则命令失败，不 ping", async () => {
     const created = Date.now() - 10_000
     await withFake({ messages: [assistant(created)], interval: "30ms", duration: "1h" }, async (fake) => {
-      await fake.command()
-      await waitFor(() => fake.updates.some((update) => update.title === "💤"))
+      await expect(fake.command()).rejects.toThrow("缓存证据已过期")
       await Bun.sleep(100)
       expect(fake.generated).toBe(0)
     })
@@ -198,18 +205,25 @@ describe("warm-sessions", () => {
   })
 
   test("真实请求 Streamed 后按锚点排期并 ping", async () => {
-    await withFake({ messages: [], interval: "30ms", duration: "1h" }, async (fake) => {
-      await fake.command()
-      await waitFor(() => fake.updates.some((update) => update.title === "💤"))
+    await withFake(
+      {
+        messages: [],
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(Date.now()) } },
+        interval: "30ms",
+        duration: "1h",
+      },
+      async (fake) => {
+        await waitFor(() => fake.updates.some((update) => update.title === "💤"))
 
-      await stepStarted(fake)
-      await stepStreamed(fake)
-      // 标题在 Streamed 就应翻 ☀️，不等 Ended。
-      await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
-      await stepEnded(fake, usage)
+        await stepStarted(fake)
+        await stepStreamed(fake)
+        // 标题在 Streamed 就应翻 ☀️，不等 Ended。
+        await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
+        await stepEnded(fake, usage)
 
-      await waitFor(() => fake.generated >= 1)
-    })
+        await waitFor(() => fake.generated >= 1)
+      },
+    )
   })
 
   test("正常请求不重复写标题", async () => {
@@ -234,17 +248,24 @@ describe("warm-sessions", () => {
   })
 
   test("首 token 前失败不刷新锚点", async () => {
-    await withFake({ messages: [], interval: "30ms", duration: "1h" }, async (fake) => {
-      await fake.command()
-      await waitFor(() => fake.updates.some((update) => update.title === "💤"))
+    await withFake(
+      {
+        messages: [],
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(Date.now()) } },
+        interval: "30ms",
+        duration: "1h",
+      },
+      async (fake) => {
+        await waitFor(() => fake.updates.some((update) => update.title === "💤"))
 
-      await stepStarted(fake)
-      await stepFailed(fake)
+        await stepStarted(fake)
+        await stepFailed(fake)
 
-      await Bun.sleep(100)
-      expect(fake.generated).toBe(0)
-      expect(fake.updates.some((update) => update.title === "☀️")).toBe(false)
-    })
+        await Bun.sleep(100)
+        expect(fake.generated).toBe(0)
+        expect(fake.updates.some((update) => update.title === "☀️")).toBe(false)
+      },
+    )
   })
 
   test("compaction 立即停止并取消 timer", async () => {
@@ -280,7 +301,59 @@ describe("warm-sessions", () => {
     )
   })
 
-  test("启动时按锚点寿命清理 tombstone", async () => {
+  test("off 后窗口内重新开启沿用 ping 锚点", async () => {
+    const now = Date.now()
+    const shared = createStorage({
+      [key]: { enabled: true, pingAnchorAt: anchorOf(now - 5 * 60_000) },
+    })
+    await withFake(
+      {
+        messages: [assistant(now - 40 * 60_000)],
+        storage: shared,
+        model: {
+          providerID: "provider",
+          id: "model",
+          warmSessions: { interval: "25m", duration: "2h" },
+        },
+      },
+      async (fake) => {
+        await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
+
+        await fake.command("stop-warm")
+        await waitFor(async () => (await stored(fake))?.enabled === false)
+        expect((await stored(fake))?.pingAnchorAt).toBe(now - 5 * 60_000)
+
+        await fake.command("keep-warm")
+        await waitFor(async () => (await stored(fake))?.enabled === true)
+        await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
+      },
+    )
+  })
+
+  test("off 后超窗重新开启失败并保留 ping 锚点", async () => {
+    const now = Date.now()
+    const shared = createStorage({
+      [key]: { enabled: false, pingAnchorAt: anchorOf(now - 30 * 60_000) },
+    })
+    await withFake(
+      {
+        messages: [assistant(now - 40 * 60_000)],
+        storage: shared,
+        model: {
+          providerID: "provider",
+          id: "model",
+          warmSessions: { interval: "25m", duration: "2h" },
+        },
+      },
+      async (fake) => {
+        await expect(fake.command("keep-warm")).rejects.toThrow("缓存证据已过期")
+        expect((await stored(fake))?.enabled).toBe(false)
+        expect((await stored(fake))?.pingAnchorAt).toBe(now - 30 * 60_000)
+      },
+    )
+  })
+
+  test("启动时保留 disabled tombstone", async () => {
     const fresh = await createFake({
       messages: [],
       initial: { [key]: { enabled: false, pingAnchorAt: anchorOf(Date.now()) } },
@@ -298,7 +371,7 @@ describe("warm-sessions", () => {
       interval: "5m",
     })
     try {
-      expect(await stored(stale)).toBeUndefined()
+      expect((await stored(stale))?.enabled).toBe(false)
     } finally {
       await stale.cleanup()
     }
@@ -390,7 +463,7 @@ describe("warm-sessions", () => {
   test("部分 miss 低于 minHitRate 停止", async () => {
     await withFake(
       {
-        messages: [],
+        messages: [assistant(Date.now())],
         interval: "40ms",
         duration: "1h",
         usage: { input: 300, output: 1, reasoning: 0, cache: { read: 700, write: 0 } },
@@ -441,17 +514,24 @@ describe("warm-sessions", () => {
   })
 
   test("Streamed 后失败仍继续保温，不依赖 usage", async () => {
-    await withFake({ messages: [], interval: "30ms", duration: "1h" }, async (fake) => {
-      await fake.command()
-      await waitFor(() => fake.updates.some((update) => update.title === "💤"))
+    await withFake(
+      {
+        messages: [],
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(Date.now()) } },
+        interval: "30ms",
+        duration: "1h",
+      },
+      async (fake) => {
+        await waitFor(() => fake.updates.some((update) => update.title === "💤"))
 
-      await stepStarted(fake)
-      await stepStreamed(fake)
-      await stepFailed(fake)
+        await stepStarted(fake)
+        await stepStreamed(fake)
+        await stepFailed(fake)
 
-      await waitFor(() => fake.generated >= 1)
-      expect(fake.updates.some((update) => update.title === "☀️")).toBe(true)
-    })
+        await waitFor(() => fake.generated >= 1)
+        expect(fake.updates.some((update) => update.title === "☀️")).toBe(true)
+      },
+    )
   })
 
   test("只管理 session 所在 location 的会话", async () => {
@@ -496,7 +576,7 @@ describe("warm-sessions", () => {
   })
 
   test("cleanup 期间已在处理的 enable 命令完成", async () => {
-    const fake = await createFake({ messages: [], getDelayMs: 100 })
+    const fake = await createFake({ messages: [assistant(Date.now())], interval: "1h", getDelayMs: 100 })
     const pending = fake.command().catch((error: unknown) => error as Error)
     await fake.cleanup()
     const result = await pending
@@ -637,14 +717,16 @@ describe("warm-sessions", () => {
     }
   })
 
-  test("off 没有可复用锚点时直接删除记录", async () => {
+  test("off 没有 ping 锚点时仍写 disabled 记录", async () => {
     const shared = createStorage()
-    const fake = await createFake({ messages: [], interval: "1h", duration: "1h", storage: shared })
+    const fake = await createFake({ messages: [assistant(Date.now())], interval: "1h", duration: "1h", storage: shared })
     await fake.command()
     await waitFor(async () => (await stored(fake))?.enabled === true)
 
     await fake.command("stop-warm")
-    expect(await Effect.runPromise(shared.get(key))).toBeUndefined()
+    const value = (await Effect.runPromise(shared.get(key))) as { enabled?: boolean; pingAnchorAt?: number } | undefined
+    expect(value?.enabled).toBe(false)
+    expect(value?.pingAnchorAt).toBeUndefined()
     await fake.cleanup()
   })
 
@@ -690,29 +772,6 @@ describe("warm-sessions", () => {
     } finally {
       failWrites = false
       shared.set = originalSet
-      await fake.cleanup()
-    }
-  })
-
-  test("off 删除记录失败时命令失败，记录保留", async () => {
-    const shared = createStorage()
-    const originalRemove = shared.remove
-    let failRemove = false
-    const fake = await createFake({ messages: [], interval: "1h", storage: shared })
-    try {
-      await fake.command()
-      await waitFor(async () => (await stored(fake))?.enabled === true)
-
-      failRemove = true
-      shared.remove = (k) => (failRemove ? Effect.fail(new Error("locked")) : originalRemove(k))
-      await expect(fake.command("stop-warm")).rejects.toThrow("locked")
-
-      failRemove = false
-      shared.remove = originalRemove
-      expect((await stored(fake))?.enabled).toBe(true)
-    } finally {
-      failRemove = false
-      shared.remove = originalRemove
       await fake.cleanup()
     }
   })
@@ -802,53 +861,145 @@ describe("warm-sessions", () => {
   })
 
   test("setup 期间进入 pending，flush 后入队", async () => {
-    const bus = new WarmBus()
-    const warm = {
-      id: "w",
-      pending: [] as unknown[],
-      sessions: new Map(),
-    }
-    bus.register(warm as never)
+    const { warm, run } = createQueueWarm({
+      sessions: new Map<string, unknown>([["s1", { id: "s1" }]]),
+    })
 
-    await Effect.runPromise(
+    await run(
       Effect.gen(function* () {
-        yield* bus.ensureQueue(warm as never, "s1")
-        yield* bus.emit({ type: "session.deleted", warmId: "w", sessionId: "s1" })
+        yield* warm.ensureQueue("s1")
+        yield* warm.emit({ type: "session.deleted", sessionId: "s1" })
       }),
     )
     await Bun.sleep(20)
     expect(warm.pending?.length ?? 0).toBe(1)
-    expect(Queue.sizeUnsafe(bus.queueOf("s1")!.events)).toBe(0)
+    expect(Queue.sizeUnsafe(warm.queues.get("s1")!.events)).toBe(0)
 
-    await Effect.runPromise(bus.flushPending("w"))
-    await Bun.sleep(30)
+    await run(warm.flushPending())
+    await waitFor(() => warm.queues.get("s1") === undefined)
     expect(warm.pending).toBeUndefined()
-    expect(bus.queueOf("s1")).toBeUndefined()
+    await run(warm.drainQueues())
   })
 
-  test("ensureQueue 重新打开已关闭的队列", async () => {
-    const bus = new WarmBus()
-    const warm = { id: "w", sessions: new Map() }
-    const first = await Effect.runPromise(bus.ensureQueue(warm as never, "s1"))
-    bus.closeQueue("s1")
-    expect(first.closing).toBe(true)
+  test("无 runtime 的生命周期事件处理后回收队列", async () => {
+    const { warm, run } = createQueueWarm()
+    await run(warm.ensureQueue("s1"))
+    warm.pending = undefined
 
-    const second = await Effect.runPromise(bus.ensureQueue(warm as never, "s1"))
+    await run(warm.emit({ type: "session.deleted", sessionId: "s1" }))
+    await waitFor(() => warm.queues.get("s1") === undefined)
+    await run(warm.drainQueues())
+  })
+
+  test("ensureQueue 幂等", async () => {
+    const { warm, run } = createQueueWarm()
+    const first = await run(warm.ensureQueue("s1"))
+    const second = await run(warm.ensureQueue("s1"))
     expect(second).toBe(first)
-    expect(first.closing).toBe(false)
+    await run(warm.drainQueues())
   })
 
-  test("closeQueue 在其他 warm 仍管理 session 时不停收", async () => {
-    const bus = new WarmBus()
-    const warm = {
-      id: "w",
-      sessions: new Map([["s1", {}]]),
-    }
-    bus.register(warm as never)
-    const queue = await Effect.runPromise(bus.ensureQueue(warm as never, "s1"))
+  test("drain 唤醒空队列并回收", async () => {
+    const { warm, run } = createQueueWarm()
+    const queue = await run(warm.ensureQueue("s1"))
 
-    bus.closeQueue("s1")
-    expect(queue.closing).toBe(false)
+    expect(warm.queues.get("s1")).toBe(queue)
+    await run(warm.drainQueues())
+    expect(warm.queues.get("s1")).toBeUndefined()
+  })
+
+  test("会话关闭后在途 ping 仍会入队并让 drain 结束", async () => {
+    const { warm, run } = createQueueWarm()
+    await run(warm.ensureQueue("s1"))
+    warm.pending = undefined
+    const queue = warm.queues.get("s1")!
+
+    // 会话已关闭（sessions 为空），但 ping 完成事件仍应入队并处理，让 worker 自然退出。
+    queue.ping = await run(
+      Effect.sleep(30).pipe(
+        Effect.andThen(warm.emit({ type: "ping.failed", sessionId: "s1", ping: {}, error: "late" })),
+        Effect.forkDetach,
+      ),
+    )
+
+    const result = await run(warm.drainQueues().pipe(Effect.timeoutOption(500)))
+    expect(Option.isSome(result)).toBe(true)
+    expect(warm.queues.get("s1")).toBeUndefined()
+  })
+
+  test("stop-warm 后在途 ping 仍会落地并让 cleanup 完成", async () => {
+    const fake = await createFake({
+      messages: [assistant(Date.now())],
+      interval: "10ms",
+      duration: "1h",
+      generateDelayMs: 120,
+    })
+    await fake.command("keep-warm")
+    await waitFor(() => fake.generated >= 1)
+    await fake.command("stop-warm")
+
+    const cleaned = await Promise.race([
+      fake.cleanup().then(() => true),
+      Bun.sleep(500).then(() => false),
+    ])
+    expect(cleaned).toBe(true)
+  })
+
+  // 已知问题：命令入口只检查一次 draining，drain 完成后仍到达的 intent 会重新建队列和
+  // 运行时。方案待定，先固定 drain 后 intent 不应复活运行时的预期。
+  test.failing("drain 之后的 intent 不应复活运行时", async () => {
+    const sessions = new Map<string, unknown>()
+    const writes: unknown[] = []
+    const created = DateTime.makeUnsafe(Date.now())
+    const { warm, run } = createQueueWarm({
+      sessions,
+      ctx: {
+        storage: {
+          get: () => Effect.succeed(undefined),
+          set: (_key: string, value: unknown) =>
+            Effect.sync(() => {
+              writes.push(value)
+            }),
+          remove: () => Effect.void,
+        },
+        session: {
+          get: () =>
+            Effect.succeed({
+              id: sessionID,
+              parentID: undefined,
+              time: { archived: undefined },
+              location: { directory: "/project" },
+              model: undefined,
+              title: "",
+            }),
+          context: () =>
+            Effect.succeed([
+              {
+                type: "assistant",
+                tokens: { input: 1, cache: { read: 1, write: 0 } },
+                time: { created },
+              },
+            ]),
+          update: () => Effect.void,
+        },
+        model: { list: () => Effect.succeed({ data: [] }) },
+      },
+    })
+
+    warm.pending = undefined
+    await run(warm.drainQueues())
+
+    // drain 后 intent 要么失败，要么被丢弃；两种结果都不能再写盘或创建运行时。
+    const exit = await Effect.runPromiseExit(
+      Effect.gen(function* () {
+        yield* warm.ensureQueue("s1")
+        const reply = yield* Deferred.make<void, unknown>()
+        yield* warm.emit({ type: "intent.enable", sessionId: "s1", reply })
+        yield* Deferred.await(reply)
+      }).pipe(Effect.provideService(WarmRuntime, warm as never)),
+    )
+
+    expect(Exit.isFailure(exit) || (writes.length === 0 && sessions.size === 0)).toBe(true)
   })
 
   test("restore 在间隔边界后 5s 内补发一次 ping", async () => {

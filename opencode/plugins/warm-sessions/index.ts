@@ -1,11 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { Plugin } from "@opencode/plugin/effect"
-import type { CommandEditor } from "@opencode/plugin/effect/command"
-import { Cause, DateTime, Deferred, Effect, Fiber, Option, Queue, Schema, Scope, Stream } from "effect"
+import { Cause, Context, DateTime, Deferred, Effect, Fiber, Option, Queue, Schema, Scope, Stream } from "effect"
 
 // warm-sessions：按会话保温 prompt cache。
 // 设计前提：同一 data dir 只有一个 server 进程。插件实例 = (进程, location)。
-// 会话对象只在“归本实例管理且 enabled”时存在；队列由 WarmBus 持有，独立于会话对象。
+// 会话对象只在“归本实例管理且 enabled”时存在；队列由实例持有，独立于会话对象。
 // 设计文档：docs/opencode/plugins/warm-sessions.md
 
 const DEFAULTS = {
@@ -64,8 +63,8 @@ type SessionState = {
   stopped: boolean
 }
 
-/** 事件 handler 类型。 */
-type Handler<E> = (event: E) => Effect.Effect<void, unknown>
+/** 事件 handler 类型；WarmRuntime 由插件边界注入，不在函数间透传。 */
+type Handler<E> = (event: E) => Effect.Effect<void, unknown, WarmRuntime>
 
 /** 命令结果通道：handler 结束（成功或失败）时结算命令的 Deferred。 */
 type EventReply = Deferred.Deferred<void, unknown>
@@ -91,7 +90,6 @@ type EventOf<K extends EventType> = Extract<EventPayload, { type: K }> & EventMe
 
 type EventMeta = {
   id: string
-  warmId: string
   sessionId: string
   at: number
 }
@@ -100,7 +98,6 @@ type Event = EventMeta & EventPayload
 
 /** 事件的路由字段：bind 时可整体绑定。 */
 type EventScope = {
-  warmId: string
   sessionId: string
   /** 事实发生时刻；缺省由 emit 补 Date.now() */
   at?: number
@@ -126,28 +123,14 @@ type SessionQueue = {
   worker: Fiber.Fiber<void>
   /** 最近一次 ping；已结束的 fiber 也留着，pollUnsafe 判断是否在跑。 */
   ping: Fiber.Fiber<void>
-  /** 会话已关闭：只消费剩余事件，不再接收新事件。 */
-  closing: boolean
 }
 
-type WarmPlugin = {
-  id: string
-  directory: string
-  /** 实例目录里的登记顺序；只接管更旧的实例。 */
-  seq: number
-  ctx: Plugin.Context
-  config: WarmConfig
-  sessions: Map<string, WarmSession>
-  /** setup 期间的事件，restore 后统一入队；undefined 表示 setup 已完成。 */
-  pending?: Event[]
-  /** 已在 drain：停止接收新命令/事件，等在途工作。 */
-  draining: boolean
-  drainEffect?: Effect.Effect<void>
-  takeoverEffect?: Effect.Effect<void>
-  /** 命令 transform 的 dispose，drain 开始时先执行。 */
-  commandDispose?: Effect.Effect<void>
-  subscription?: Fiber.Fiber<void>
-}
+/** 插件实例依赖：handler、timer、ping 和命令共享同一个 WarmPlugin。 */
+export class WarmRuntime extends Context.Service<WarmRuntime, WarmPlugin>()(
+  "agent-toolkit/warm-sessions/WarmRuntime",
+) {}
+
+type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 
 type SessionInfo = Effect.Success<ReturnType<Plugin.Context["session"]["get"]>>
 type SessionID = Parameters<Plugin.Context["session"]["get"]>[0]["sessionID"]
@@ -166,155 +149,191 @@ const logInfo = (event: string, fields: Record<string, unknown> = {}) =>
 const logDebug = (event: string, fields: Record<string, unknown> = {}) =>
   Effect.logDebug(event, fields).pipe(Effect.annotateLogs({ plugin: PLUGIN }))
 
-// ------------------------------------------------------------------ bus
+// ------------------------------------------------------------------ 队列
 
-/** 模块级总线：实例注册表 + 按 sessionID 的会话队列。 */
-export class WarmBus {
-  readonly warms = new Map<string, WarmPlugin>()
-  /** sessionID -> 队列；队列由 bus 持有，跨 warm 共享。 */
-  readonly queues = new Map<string, SessionQueue>()
+export class WarmPlugin {
+  id: string
+  directory: string
+  /** 实例目录里的登记顺序；只接管更旧的实例。 */
+  seq = 0
+  ctx: Plugin.Context
+  config: WarmConfig
+  sessions = new Map<string, WarmSession>()
+  /** sessionID -> 队列；队列由本实例持有，生命周期独立于 WarmSession。 */
+  queues = new Map<string, SessionQueue>()
+  /** setup 期间的事件，restore 后统一入队；undefined 表示 setup 已完成。 */
+  pending?: Event[] = []
+  /** 已在 drain：停止接收新命令/事件，等在途工作。 */
+  draining = false
   /** 队列 worker 的宿主 scope；worker 在队列结束后自行退出。 */
-  private readonly scope = Effect.runSync(Scope.make())
+  queueScope: Scope.Scope
+  drainEffect?: Effect.Effect<void, never, WarmRuntime>
+  takeoverEffect?: Effect.Effect<void, never, WarmRuntime>
+  /** 命令 transform 的 dispose，drain 开始时先执行。 */
+  commandDispose?: Effect.Effect<void>
+  subscription?: Fiber.Fiber<void>
 
-  register(warm: WarmPlugin): void {
-    this.warms.set(warm.id, warm)
+  constructor(ctx: Plugin.Context, queueScope: Scope.Scope) {
+    this.id = randomUUID()
+    this.directory = ctx.location.directory
+    this.ctx = ctx
+    this.config = readConfig(ctx.options)
+    this.queueScope = queueScope
   }
 
-  unregister(warmId: string): void {
-    this.warms.delete(warmId)
-    for (const queue of [...this.queues.values()]) {
-      if (this.hasRuntime(queue.id)) continue
-      queue.closing = true
-      if (Queue.sizeUnsafe(queue.events) === 0) this.endQueue(queue)
-    }
+  sameLocation(info: SessionInfo): boolean {
+    return (
+      info.location.directory === this.ctx.location.directory &&
+      info.location.workspaceID === this.ctx.location.workspaceID
+    )
   }
 
-  get(warmId: string): WarmPlugin | undefined {
-    return this.warms.get(warmId)
+  stillValid(session: WarmSession): boolean {
+    return this.sessions.get(session.id) === session
   }
 
   /** 幂等创建会话队列；不看 `sessions`，没有 WarmSession 也能接收事件。 */
-  ensureQueue(warm: WarmPlugin, sessionId: string): Effect.Effect<SessionQueue> {
-    const existing = this.queues.get(sessionId)
-    if (existing !== undefined) {
-      existing.closing = false
-      return Effect.succeed(existing)
-    }
+  ensureQueue(sessionId: string): WarmEffect<SessionQueue> {
+    const warm = this
+    return Effect.gen(function* () {
+      const existing = warm.queues.get(sessionId)
+      if (existing !== undefined) return existing
 
-    return Effect.gen({ self: this }, function* () {
       const events = yield* Queue.unbounded<Event, Cause.Done>()
-      const queue: SessionQueue = { id: sessionId, events, worker: undefined as never, ping: DONE, closing: false }
-      queue.worker = yield* this.runWorker(warm, queue).pipe(Effect.forkIn(this.scope))
-      this.queues.set(sessionId, queue)
+      const queue: SessionQueue = { id: sessionId, events, worker: undefined as never, ping: DONE }
+      queue.worker = yield* runQueueWorker(queue).pipe(Effect.forkIn(warm.queueScope))
+      warm.queues.set(sessionId, queue)
       return queue
     })
   }
 
-  /** 会话关闭：没有其他 warm 管理时才停收，只 drain 剩余事件。 */
-  closeQueue(sessionId: string): void {
-    const queue = this.queues.get(sessionId)
-    if (queue === undefined) return
-    if (this.hasRuntime(sessionId)) return
-    queue.closing = true
-  }
-
   /** 生产者唯一入口：补齐 at / id，按需入队。 */
-  emit(draft: EventDraft): Effect.Effect<void> {
-    const at = draft.at ?? Date.now()
-    const event = {
-      ...draft,
-      at,
-      id: `${draft.type}:${draft.warmId}:${draft.sessionId}:${at}`,
-    } as Event
+  emit(draft: EventDraft): WarmEffect<void> {
+    const warm = this
+    return Effect.gen(function* () {
+      const at = draft.at ?? Date.now()
+      const event = {
+        ...draft,
+        at,
+        id: `${draft.type}:${draft.sessionId}:${at}`,
+      } as Event
 
-    const warm = this.warms.get(event.warmId)
-    if (warm === undefined) return Effect.void
+      if (warm.pending !== undefined) {
+        warm.pending.push(event)
+        return
+      }
 
-    if (warm.pending !== undefined) {
-      warm.pending.push(event)
-      return Effect.void
-    }
-
-    return this.enqueue(event)
+      yield* warm.enqueue(event)
+    })
   }
 
   /** setup 结束：把 pending 一次性入队。 */
-  flushPending(warmId: string): Effect.Effect<void> {
-    const warm = this.warms.get(warmId)
-    if (warm === undefined) return Effect.void
+  flushPending(): WarmEffect<void> {
+    const warm = this
+    return Effect.gen(function* () {
+      const pending = warm.pending?.splice(0) ?? []
+      warm.pending = undefined
+      if (warm.draining) return
 
-    const pending = warm.pending?.splice(0) ?? []
-    warm.pending = undefined
-    if (warm.draining) return Effect.void
-
-    return Effect.forEach(pending, (event) => this.enqueue(event), { discard: true })
+      yield* Effect.forEach(pending, (event) => warm.enqueue(event), { discard: true })
+    })
   }
 
   /** 按需绑定路由字段，后续只传 payload；at 缺省时由 emit 补 Date.now()。 */
-  bind(scope: EventScope): (payload: EventPayload) => Effect.Effect<void> {
+  bind(scope: EventScope): (payload: EventPayload) => WarmEffect<void> {
     return (payload) => this.emit({ ...scope, ...payload })
   }
 
-  queueOf(sessionId: string): SessionQueue | undefined {
-    return this.queues.get(sessionId)
-  }
+  /** 唤醒空队列并等待所有 worker 排空；用于 takeover 和 cleanup。 */
+  drainQueues(): WarmEffect<void> {
+    const warm = this
+    return Effect.gen(function* () {
+      warm.draining = true
+      yield* warm.signalQueues()
 
-  private enqueue(event: Event): Effect.Effect<void> {
-    const queue = this.queueOf(event.sessionId)
-    if (queue === undefined || queue.closing) return Effect.void
-
-    return Queue.offer(queue.events, event).pipe(Effect.asVoid)
-  }
-
-  private endQueue(queue: SessionQueue): void {
-    if (this.queues.get(queue.id) === queue) this.queues.delete(queue.id)
-    Queue.endUnsafe(queue.events)
-  }
-
-  /** 每会话串行消费；同一 session 只有一个 worker。 */
-  private runWorker(warm: WarmPlugin, queue: SessionQueue): Effect.Effect<void> {
-    return Effect.gen({ self: this }, function* () {
-      while (true) {
-        // 只有队列正常 end 才返回；fiber 中断继续向上抛。
-        const event = yield* Queue.take(queue.events).pipe(
-          Effect.catchIf(Cause.isDone, () => Effect.succeed(undefined)),
+      while (warm.queues.size > 0) {
+        yield* Effect.forEach(
+          [...warm.queues.values()],
+          (queue) => Fiber.await(queue.worker),
+          { discard: true },
         )
-        if (event === undefined) return
-
-        yield* this.handle(event)
-
-        const idle = Queue.sizeUnsafe(queue.events) === 0 && queue.ping.pollUnsafe() !== undefined
-        if (idle && (warm.draining || !this.hasRuntime(event.sessionId))) {
-          this.endQueue(queue)
-          return
-        }
+        if (warm.queues.size > 0) yield* warm.signalQueues()
       }
     })
   }
 
-  private handle(event: Event): Effect.Effect<void> {
-    const handler = handlers[event.type] as Handler<Event>
-    return handler(event).pipe(
-      Effect.catchCause((cause) =>
-        logInfo("handler_failed", {
-          id: event.id,
-          type: event.type,
-          error: String(Cause.squash(cause)),
-        }),
-      ),
-      Effect.annotateLogs({ sessionID: event.sessionId }),
-    )
+  /** 唤醒所有队列 worker：drain 时即使队列为空也要让 worker 走到退出判断。 */
+  signalQueues(): WarmEffect<void> {
+    const warm = this
+    return Effect.gen(function* () {
+      yield* Effect.forEach(
+        [...warm.queues.values()],
+        (queue) =>
+          Effect.sync(() =>
+            Queue.offerUnsafe(queue.events, {
+              type: "drain",
+              sessionId: queue.id,
+              at: Date.now(),
+              id: `drain:${queue.id}:${Date.now()}`,
+            } as Event),
+          ),
+        { discard: true },
+      )
+    })
   }
 
-  private hasRuntime(sessionId: string): boolean {
-    for (const warm of this.warms.values()) {
-      if (warm.sessions.has(sessionId)) return true
-    }
-    return false
+  enqueue(event: Event): WarmEffect<void> {
+    const warm = this
+    return Effect.gen(function* () {
+      const queue = warm.queues.get(event.sessionId)
+      if (queue === undefined) return
+
+      yield* Queue.offer(queue.events, event)
+    })
+  }
+
+  endQueue(queue: SessionQueue): void {
+    if (this.queues.get(queue.id) === queue) this.queues.delete(queue.id)
+    Queue.endUnsafe(queue.events)
   }
 }
 
-const bus = new WarmBus()
+
+/** 每会话串行消费；同一 session 只有一个 worker。 */
+function runQueueWorker(queue: SessionQueue): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    while (true) {
+      // 只有队列正常 end 才返回；fiber 中断继续向上抛。
+      const event = yield* Queue.take(queue.events).pipe(
+        Effect.catchIf(Cause.isDone, () => Effect.succeed(undefined)),
+      )
+      if (event === undefined) return
+
+      yield* handleEvent(event)
+
+      const idle = Queue.sizeUnsafe(queue.events) === 0 && queue.ping.pollUnsafe() !== undefined
+      if (idle && (warm.draining || !warm.sessions.has(event.sessionId))) {
+        warm.endQueue(queue)
+        return
+      }
+    }
+  })
+}
+
+function handleEvent(event: Event): WarmEffect<void> {
+  const handler = handlers[event.type] as Handler<Event>
+  return Effect.suspend(() => handler(event)).pipe(
+    Effect.catchCause((cause) =>
+      logInfo("handler_failed", {
+        id: event.id,
+        type: event.type,
+        error: String(Cause.squash(cause)),
+      }),
+    ),
+    Effect.annotateLogs({ sessionID: event.sessionId }),
+  )
+}
 
 // ------------------------------------------------------------------ 实例目录
 
@@ -353,8 +372,9 @@ const registryOf = (): InstanceRegistry => {
 }
 
 /** 登记实例，返回登记顺序；旧实例收到 stop 后 drain，再通知 done。 */
-function registerInstance(warm: WarmPlugin): Effect.Effect<number, never, Scope.Scope> {
+function registerInstance(): Effect.Effect<number, never, WarmRuntime | Scope.Scope> {
   return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
     const stop = yield* Deferred.make<void>()
     const done = yield* Deferred.make<void>()
 
@@ -371,7 +391,7 @@ function registerInstance(warm: WarmPlugin): Effect.Effect<number, never, Scope.
     })
 
     yield* Deferred.await(stop).pipe(
-      Effect.andThen(takeOverWarm(warm)),
+      Effect.andThen(warm.takeoverEffect ?? Effect.void),
       Effect.andThen(Deferred.succeed(done, undefined)),
       Effect.forkScoped,
     )
@@ -420,23 +440,10 @@ const isStoredState = (value: unknown): value is StoredState => {
   )
 }
 
-/** 没有请求锚点时，持久化的 ping 锚点可能属于旧前缀，必须丢弃。 */
-const snapshotForEnable = (previous: StoredState | undefined, requestAnchorAt: number | undefined): StoredState => ({
-  enabled: true,
-  ...(requestAnchorAt !== undefined && previous?.pingAnchorAt !== undefined ? { pingAnchorAt: previous.pingAnchorAt } : {}),
-})
-
 const snapshotOf = (state: SessionState): StoredState => ({
   enabled: state.enabled,
   ...(state.pingAnchorAt === undefined ? {} : { pingAnchorAt: state.pingAnchorAt }),
 })
-
-/** 离线记录只值这个锚点：超过假定缓存寿命就没有保留价值。 */
-const offlineIntervalMs = (config: WarmConfig): number =>
-  config.interval === "auto" ? 4 * 60_000 : config.interval
-
-const anchorUsable = (anchorAt: number | undefined, config: WarmConfig, now = Date.now()): boolean =>
-  anchorAt !== undefined && now < anchorAt + offlineIntervalMs(config)
 
 const usageTotal = (usage: TokenUsageInfo): number =>
   usage.input + usage.cache.read + usage.cache.write
@@ -499,19 +506,16 @@ const evaluateWarmth = (
 
 // ------------------------------------------------------------------ 存储
 
-const readStored = (
-  warm: WarmPlugin,
-  sessionID: string,
-): Effect.Effect<StoredState | undefined> =>
-  warm.ctx.storage.get(keyOf(sessionID)).pipe(
-    Effect.map((value) => (isStoredState(value) ? value : undefined)),
-  )
+const readStored = (sessionID: string): WarmEffect<StoredState | undefined> =>
+  Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    return yield* warm.ctx.storage.get(keyOf(sessionID)).pipe(
+      Effect.map((value) => (isStoredState(value) ? value : undefined)),
+    )
+  })
 
-const readStoredSafe = (
-  warm: WarmPlugin,
-  sessionID: string,
-): Effect.Effect<StoredState | undefined> =>
-  readStored(warm, sessionID).pipe(
+const readStoredSafe = (sessionID: string): WarmEffect<StoredState | undefined> =>
+  readStored(sessionID).pipe(
     Effect.catchCause((cause) =>
       logInfo("storage_read_failed", {
         sessionID,
@@ -520,64 +524,40 @@ const readStoredSafe = (
     ),
   )
 
-const writeStored = (
-  warm: WarmPlugin,
-  sessionID: string,
-  stored: StoredState,
-): Effect.Effect<void, unknown> =>
-  warm.ctx.storage.set(keyOf(sessionID), stored as Schema.Json)
-
-/** 只有 session 所在 location 的实例才管理它。 */
-const sameLocation = (warm: WarmPlugin, info: SessionInfo): boolean =>
-  info.location.directory === warm.ctx.location.directory &&
-  info.location.workspaceID === warm.ctx.location.workspaceID
-
-// ------------------------------------------------------------------ 上下文解析
-
-const warmOf = (event: { warmId: string }): WarmPlugin | undefined => bus.get(event.warmId)
-
-const contextOf = (
-  event: { warmId: string; sessionId: string },
-): { warm: WarmPlugin; session: WarmSession } | undefined => {
-  const warm = warmOf(event)
-  if (warm === undefined) return undefined
-  const session = warm.sessions.get(event.sessionId)
-  if (session === undefined) return undefined
-  return { warm, session }
-}
-
-const stillValid = (warm: WarmPlugin, session: WarmSession): boolean =>
-  bus.get(warm.id) === warm && warm.sessions.get(session.id) === session
+const writeStored = (sessionID: string, stored: StoredState): WarmEffect<void, unknown> =>
+  Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    return yield* warm.ctx.storage.set(keyOf(sessionID), stored as Schema.Json)
+  })
 
 // ------------------------------------------------------------------ 会话对象
 
 /** 唯一的会话创建入口：会话出现时保证队列已存在。 */
 function createSession(
-  warm: WarmPlugin,
   sessionID: string,
   stored: StoredState,
   settings: WarmSettings,
-): Effect.Effect<WarmSession> {
-  const session: WarmSession = {
-    id: sessionID,
-    state: { enabled: stored.enabled, requestStreaming: false, stopped: false },
-    settings,
-  }
-  return bus
-    .ensureQueue(warm, sessionID)
-    .pipe(Effect.andThen(Effect.sync(() => warm.sessions.set(sessionID, session))), Effect.as(session))
+): WarmEffect<WarmSession> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const session: WarmSession = {
+      id: sessionID,
+      state: { enabled: stored.enabled, requestStreaming: false, stopped: false },
+      settings,
+    }
+    yield* warm.ensureQueue(sessionID)
+    warm.sessions.set(sessionID, session)
+    return session
+  })
 }
 
-/** 唯一的会话销毁入口。 */
-function closeSession(warm: WarmPlugin, session: WarmSession): Effect.Effect<void> {
-  return clearTimer(session).pipe(
-    Effect.andThen(Effect.sync(() => forgetSession(warm, session))),
-  )
-}
-
-function forgetSession(warm: WarmPlugin, session: WarmSession): void {
-  bus.closeQueue(session.id)
-  if (warm.sessions.get(session.id) === session) warm.sessions.delete(session.id)
+/** 唯一的会话销毁入口：撤销所有权；队列里的内部事件仍由 worker 处理完。 */
+function closeSession(session: WarmSession): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    yield* clearTimer(session)
+    if (warm.sessions.get(session.id) === session) warm.sessions.delete(session.id)
+  })
 }
 
 // ------------------------------------------------------------------ 状态迁移
@@ -650,22 +630,25 @@ const markOf = (state: SessionState): typeof WARM_MARK | typeof STOP_MARK | unde
   !state.enabled ? undefined : state.stopped ? STOP_MARK : WARM_MARK
 
 /** 派生写失败只记日志，不影响后续状态迁移。 */
-function persist(warm: WarmPlugin, session: WarmSession): Effect.Effect<void> {
-  return warm.ctx.storage.set(keyOf(session.id), snapshotOf(session.state) as Schema.Json).pipe(
-    Effect.catchCause((cause) =>
-      logInfo("write_failed", { sessionID: session.id, error: String(Cause.squash(cause)) }),
-    ),
-  )
+function persist(session: WarmSession): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    return yield* warm.ctx.storage.set(keyOf(session.id), snapshotOf(session.state) as Schema.Json).pipe(
+      Effect.catchCause((cause) =>
+        logInfo("write_failed", { sessionID: session.id, error: String(Cause.squash(cause)) }),
+      ),
+    )
+  })
 }
 
 /** 标题只在状态迁移时更新；失败只记日志。 */
 function setTitle(
-  warm: WarmPlugin,
   session: WarmSession,
   before: ReturnType<typeof markOf>,
-): Effect.Effect<void> {
+): WarmEffect<void> {
   return Effect.gen(function* () {
-    if (!stillValid(warm, session)) return
+    const warm = yield* WarmRuntime
+    if (!warm.stillValid(session)) return
 
     const mark = markOf(session.state)
     if (mark === before) return
@@ -697,41 +680,20 @@ function clearTimer(session: WarmSession): Effect.Effect<void> {
   })
 }
 
-/** 新实例请求交接：先让旧实例进入 draining，再走 drain。 */
-function takeOverWarm(warm: WarmPlugin): Effect.Effect<void> {
-  return warm.takeoverEffect ?? Effect.void
-}
-
-function runTakeOver(warm: WarmPlugin): Effect.Effect<void> {
+function runTakeOver(): WarmEffect<void> {
   return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
     warm.draining = true
     yield* Effect.forEach(warm.sessions.values(), clearTimer, { discard: true })
     yield* logInfo("takeover", { sessions: warm.sessions.size })
-    yield* drain(warm)
+    yield* drain()
   })
 }
 
-/** 唤醒所有队列 worker：drain 时即使队列为空也要让 worker 走到退出判断。 */
-function signalQueues(warm: WarmPlugin): Effect.Effect<void> {
-  return Effect.forEach(
-    [...bus.queues.values()],
-    (queue) =>
-      Effect.sync(() =>
-        Queue.offerUnsafe(queue.events, {
-          type: "drain",
-          warmId: warm.id,
-          sessionId: queue.id,
-          at: Date.now(),
-          id: `drain:${warm.id}:${queue.id}:${Date.now()}`,
-        } as Event),
-      ),
-    { discard: true },
-  )
-}
-
 /** 唯一的关闭入口：停命令/订阅/timer，等队列和在途工作自然排空，再注销。 */
-function runDrain(warm: WarmPlugin): Effect.Effect<void> {
+function runDrain(): WarmEffect<void> {
   return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
     warm.draining = true
     const dispose = warm.commandDispose
     warm.commandDispose = undefined
@@ -743,52 +705,42 @@ function runDrain(warm: WarmPlugin): Effect.Effect<void> {
     if (warm.subscription !== undefined) yield* Fiber.interrupt(warm.subscription)
     for (const session of warm.sessions.values()) yield* clearTimer(session)
 
-    yield* signalQueues(warm)
-    while (bus.queues.size > 0) {
-      yield* Effect.forEach(
-        [...bus.queues.values()],
-        (queue) => Fiber.await(queue.worker),
-        { discard: true },
-      )
-      if (bus.queues.size > 0) yield* signalQueues(warm)
-    }
+    yield* warm.drainQueues()
 
-    const sessionIds = [...warm.sessions.keys()]
     warm.sessions.clear()
-    for (const sessionId of sessionIds) bus.closeQueue(sessionId)
-    bus.unregister(warm.id)
-    unregisterInstance(warm.id)
     warm.pending = undefined
+    unregisterInstance(warm.id)
     yield* logInfo("drain_done")
   })
 }
 
-function drain(warm: WarmPlugin): Effect.Effect<void> {
-  return warm.drainEffect ?? Effect.void
-}
-
-function setTimer(warm: WarmPlugin, session: WarmSession, at: number): Effect.Effect<void> {
-  if (warm.draining || !stillValid(warm, session)) return Effect.void
-  const token = {}
-  const fiber = Effect.sleep(Math.max(0, at - Date.now())).pipe(
-    Effect.andThen(
-      bus.emit({ warmId: warm.id, sessionId: session.id, at: Date.now(), type: "timer.fired", timer: token }),
-    ),
-  )
-  return clearTimer(session).pipe(
-    Effect.andThen(fiber.pipe(Effect.forkDetach)),
-    Effect.tap((forked) =>
-      Effect.sync(() => {
-        session.timer = { fiber: forked, token }
-      }),
-    ),
-    Effect.asVoid,
-  )
-}
-
-function ping(warm: WarmPlugin, session: WarmSession): Effect.Effect<void> {
+function drain(): WarmEffect<void> {
   return Effect.gen(function* () {
-    const emit = bus.bind({ warmId: warm.id, sessionId: session.id, at: Date.now() })
+    const warm = yield* WarmRuntime
+    return yield* (warm.drainEffect ?? Effect.void)
+  })
+}
+
+function setTimer(session: WarmSession, at: number): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    if (warm.draining || !warm.stillValid(session)) return
+    const token = {}
+    const fiber = Effect.sleep(Math.max(0, at - Date.now())).pipe(
+      Effect.andThen(
+        warm.emit({ sessionId: session.id, at: Date.now(), type: "timer.fired", timer: token }),
+      ),
+    )
+    yield* clearTimer(session)
+    const forked = yield* fiber.pipe(Effect.forkDetach)
+    session.timer = { fiber: forked, token }
+  })
+}
+
+function ping(session: WarmSession): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const emit = warm.bind({ sessionId: session.id, at: Date.now() })
     const ping = {}
     function* pingRequest() {
       const result = yield* warm.ctx.session.generate({ sessionID: sid(session.id), prompt: warm.config.prompt })
@@ -799,7 +751,7 @@ function ping(warm: WarmPlugin, session: WarmSession): Effect.Effect<void> {
       Effect.withSpan("ping"),
       Effect.forkDetach,
     )
-    const queue = bus.queueOf(session.id)
+    const queue = warm.queues.get(session.id)
     if (queue !== undefined) queue.ping = fiber
     session.ping = ping
   })
@@ -824,16 +776,20 @@ function stop(session: WarmSession, reason: StopReason, at: number, fields?: Rec
 }
 
 /** 从某个时间锚点续上下一发。 */
-function armNext(warm: WarmPlugin, session: WarmSession, at: number): Effect.Effect<void> {
-  if (!stillValid(warm, session)) return Effect.void
-  const next = at + session.settings.intervalMs
-  return setTimer(warm, session, next).pipe(Effect.andThen(logDebug("schedule", { at: next })))
+function armNext(session: WarmSession, at: number): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    if (!warm.stillValid(session)) return
+    const next = at + session.settings.intervalMs
+    yield* setTimer(session, next)
+    yield* logDebug("schedule", { at: next })
+  })
 }
 
 /** 用现有锚点尝试继续保温；锚点可能已经过期。 */
-function resume(warm: WarmPlugin, session: WarmSession, now: number, grace = 0): Effect.Effect<void> {
+function resume(session: WarmSession, now: number, grace = 0): WarmEffect<void> {
   const result = evaluateWarmth(session.state, now, session.settings, grace)
-  return result.kind === "stop" ? stop(session, result.reason, now) : armNext(warm, session, result.at)
+  return result.kind === "stop" ? stop(session, result.reason, now) : armNext(session, result.at)
 }
 
 function deactivate(session: WarmSession, reason: "off" | "archived", at: number): Effect.Effect<void> {
@@ -850,9 +806,9 @@ type IntentPayload = { type: "intent.enable" } | { type: "intent.disable" }
 
 /** 命令侧：把 reply 塞进事件，返回可等待的结果。 */
 function emitIntent(
-  emit: (payload: EventPayload) => Effect.Effect<void>,
+  emit: (payload: EventPayload) => WarmEffect<void>,
   payload: IntentPayload,
-): Effect.Effect<void, unknown> {
+): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
     const reply = yield* Deferred.make<void, unknown>()
     yield* emit({ ...payload, reply })
@@ -860,124 +816,143 @@ function emitIntent(
   })
 }
 
-function onIntentEnable(event: EventOf<"intent.enable">): Effect.Effect<void> {
+function onIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void> {
   return Deferred.complete(event.reply, runIntentEnable(event).pipe(Effect.withSpan("enable"))).pipe(
     Effect.asVoid,
   )
 }
 
-function runIntentEnable(event: EventOf<"intent.enable">): Effect.Effect<void, unknown> {
+function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
-    const warm = warmOf(event)
-    if (warm === undefined) return yield* Effect.fail(new Error("实例已关闭"))
+    const warm = yield* WarmRuntime
 
     const sessionID = event.sessionId
     const startedAt = event.at
 
-    const info = yield* warm.ctx.session.get({ sessionID: sid(sessionID) })
-
-    if (info.parentID) return
-    if (info.time.archived != null) {
-      return yield* Effect.fail(new Error("会话已归档，请先取消归档再开启保温"))
-    }
     const existing = warm.sessions.get(sessionID)
     if (existing !== undefined && existing.state.enabled) return
-    const previous = yield* readStoredSafe(warm, sessionID)
-    const requestAnchorAt = yield* readRequestAtSafe(warm, sessionID)
-    const stored = snapshotForEnable(previous, requestAnchorAt)
-    yield* writeStored(warm, sessionID, stored)
-    const settings = yield* resolveWindow(warm, info.model)
-    const existingSession = warm.sessions.get(sessionID)
-    const session = existingSession ?? (yield* createSession(warm, sessionID, stored, settings))
-    session.settings = settings
-    session.model = info.model
-    applyFacts(session, { enabled: true, pingAnchorAt: stored.pingAnchorAt, requestAnchorAt })
-    yield* resume(warm, session, startedAt)
-    yield* setTitle(warm, session, undefined)
+
+    const previous = yield* readStoredSafe(sessionID)
+    const plan = yield* planRestore(sessionID, previous, "enable")
+    if (plan.kind === "skip") return
+
+    const settings = yield* resolveWindow(plan.info.model)
+    const state: SessionState = {
+      enabled: true,
+      pingAnchorAt: previous?.pingAnchorAt,
+      requestAnchorAt: plan.requestAt,
+      lastRequestAt: plan.requestAt,
+      requestStreaming: false,
+      stopped: false,
+    }
+    const verdict = evaluateWarmth(state, startedAt, settings, 0)
+    if (verdict.kind === "stop") {
+      yield* logInfo("enable_refused", {
+        reason: verdict.reason,
+        requestAnchorAt: plan.requestAt,
+        pingAnchorAt: previous?.pingAnchorAt,
+        intervalMs: settings.intervalMs,
+        intervalSource: settings.intervalSource,
+        ...(settings.ttlMs === undefined ? {} : { ttlMs: settings.ttlMs }),
+      })
+      yield* settleDisabled(sessionID, previous?.pingAnchorAt)
+      return yield* Effect.fail(new Error("缓存证据已过期，请先在该会话发一条消息，再开启保温"))
+    }
+
+    const stored: StoredState = {
+      enabled: true,
+      ...(previous?.pingAnchorAt === undefined ? {} : { pingAnchorAt: previous.pingAnchorAt }),
+    }
+    yield* writeStored(sessionID, stored)
+    yield* activateSession(sessionID, stored, plan, startedAt, 0)
   })
 }
 
-function onIntentDisable(event: EventOf<"intent.disable">): Effect.Effect<void> {
+function onIntentDisable(event: EventOf<"intent.disable">): WarmEffect<void> {
   return Deferred.complete(event.reply, runIntentDisable(event)).pipe(Effect.asVoid)
 }
 
-function runIntentDisable(event: EventOf<"intent.disable">): Effect.Effect<void, unknown> {
+function runIntentDisable(event: EventOf<"intent.disable">): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
-    const warm = warmOf(event)
-    if (warm === undefined) return yield* Effect.fail(new Error("实例已关闭"))
+    const warm = yield* WarmRuntime
     const sessionID = event.sessionId
-    const stored = yield* readStored(warm, sessionID)
-    // 用户意图同步写透：即使插件立刻卸载，也不会再被保温。写失败则命令失败，运行时保持原状。
-    if (stored !== undefined) yield* settleDisabled(warm, sessionID, stored.pingAnchorAt)
+    const stored = yield* readStored(sessionID)
     const session = warm.sessions.get(sessionID)
+    const anchorAt = session?.state.pingAnchorAt ?? stored?.pingAnchorAt
+    // 用户意图同步写透：即使插件立刻卸载，也不会再被保温。写失败则命令失败，运行时保持原状。
+    yield* settleDisabled(sessionID, anchorAt)
     if (session === undefined) return
     const before = markOf(session.state)
     yield* deactivate(session, "off", event.at)
-    yield* setTitle(warm, session, before)
-    yield* closeSession(warm, session)
+    yield* setTitle(session, before)
+    yield* closeSession(session)
   })
 }
 
-function onStepStarted(event: EventOf<"step.started">): Effect.Effect<void> {
-  const ctx = contextOf(event)
-  if (ctx === undefined) return Effect.void
-  beginRequest(ctx.session, event.at)
-  return clearTimer(ctx.session)
-}
-
-function onStepStreamed(event: EventOf<"step.streamed">): Effect.Effect<void> {
-  const ctx = contextOf(event)
-  if (ctx === undefined) return Effect.void
-  const { warm, session } = ctx
-  const { state } = session
-  const before = markOf(state)
-  const at = state.lastRequestAt
-  endRequest(session)
-  // 响应体结束即视为请求完成：锚点、排期和标题都在这里确定，不等 Ended。
-  if (at === undefined) return setTitle(warm, session, before)
-  state.requestAnchorAt = at
-  state.stopped = false
-  return armNext(warm, session, at).pipe(Effect.andThen(setTitle(warm, session, before)))
-}
-
-function onDrain(): Effect.Effect<void> {
-  return Effect.void
-}
-
-function onStepEnded(): Effect.Effect<void> {
-  // Streamed 已确定锚点和排期；Ended 只提供 usage，不参与保温状态。
-  return Effect.void
-}
-
-function onStepFailed(event: EventOf<"step.failed">): Effect.Effect<void> {
-  const ctx = contextOf(event)
-  if (ctx === undefined) return Effect.void
-  const { warm, session } = ctx
-  const { state } = session
-  // 见过 Streamed：请求已完成，失败发生在 tool 相位，不改变保温状态。
-  if (!state.requestStreaming) return Effect.void
-
-  const before = markOf(state)
-  abandonRequest(session)
-  return resume(warm, session, event.at).pipe(Effect.andThen(setTitle(warm, session, before)))
-}
-
-function onCompactionStarted(event: EventOf<"compaction.started">): Effect.Effect<void> {
-  const ctx = contextOf(event)
-  if (ctx === undefined) return Effect.void
-  const { warm, session } = ctx
-  const before = markOf(session.state)
-  return stop(session, "compacted", event.at).pipe(
-    Effect.andThen(Effect.sync(() => dropEvidence(session))),
-    Effect.andThen(setTitle(warm, session, before)),
-  )
-}
-
-function onTimerFired(event: EventOf<"timer.fired">): Effect.Effect<void, unknown> {
+function onStepStarted(event: EventOf<"step.started">): WarmEffect<void> {
   return Effect.gen(function* () {
-    const ctx = contextOf(event)
-    if (ctx === undefined) return
-    const { warm, session } = ctx
+    const warm = yield* WarmRuntime
+    const session = warm.sessions.get(event.sessionId)
+    if (session === undefined) return
+    beginRequest(session, event.at)
+    yield* clearTimer(session)
+  })
+}
+
+function onStepStreamed(event: EventOf<"step.streamed">): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const session = warm.sessions.get(event.sessionId)
+    if (session === undefined) return
+    const { state } = session
+    const before = markOf(state)
+    const at = state.lastRequestAt
+    endRequest(session)
+    // 响应体结束即视为请求完成：锚点、排期和标题都在这里确定，不等 Ended。
+    if (at === undefined) {
+      yield* setTitle(session, before)
+      return
+    }
+    state.requestAnchorAt = at
+    state.stopped = false
+    yield* armNext(session, at)
+    yield* setTitle(session, before)
+  })
+}
+
+function onStepFailed(event: EventOf<"step.failed">): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const session = warm.sessions.get(event.sessionId)
+    if (session === undefined) return
+    const { state } = session
+    // 见过 Streamed：请求已完成，失败发生在 tool 相位，不改变保温状态。
+    if (!state.requestStreaming) return
+
+    const before = markOf(state)
+    abandonRequest(session)
+    yield* resume(session, event.at)
+    yield* setTitle(session, before)
+  })
+}
+
+function onCompactionStarted(event: EventOf<"compaction.started">): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const session = warm.sessions.get(event.sessionId)
+    if (session === undefined) return
+    const before = markOf(session.state)
+    yield* stop(session, "compacted", event.at)
+    dropEvidence(session)
+    yield* setTitle(session, before)
+  })
+}
+
+function onTimerFired(event: EventOf<"timer.fired">): WarmEffect<void, unknown> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const session = warm.sessions.get(event.sessionId)
+    if (session === undefined) return
     const { state } = session
 
     if (session.timer?.token !== event.timer) {
@@ -989,33 +964,33 @@ function onTimerFired(event: EventOf<"timer.fired">): Effect.Effect<void, unknow
       return
     }
 
-    const queue = bus.queueOf(session.id)
+    const queue = warm.queues.get(session.id)
     if (queue !== undefined && queue.ping.pollUnsafe() === undefined) {
       yield* logInfo("ping_skipped", { reason: "in_flight", ...modelFields(session) })
       return
     }
 
     const info = yield* warm.ctx.session.get({ sessionID: sid(session.id) })
-    if (!sameLocation(warm, info)) {
+    if (!warm.sameLocation(info)) {
       yield* logInfo("ping_skipped", {
         reason: "location_changed",
         session: info.location.directory,
         ...modelFields(session),
       })
-      yield* closeSession(warm, session)
+      yield* closeSession(session)
       return
     }
-    session.settings = yield* resolveWindow(warm, info.model)
+    session.settings = yield* resolveWindow(info.model)
     session.model = info.model
     const before = markOf(state)
     const result = evaluateWarmth(state, event.at, session.settings, TIMER_GRACE_MS)
     if (result.kind === "stop") {
       yield* stop(session, result.reason, event.at)
-      yield* setTitle(warm, session, before)
+      yield* setTitle(session, before)
       return
     }
 
-    yield* ping(warm, session)
+    yield* ping(session)
     yield* logInfo("ping", {
       ...modelFields(session),
       intervalMs: session.settings.intervalMs,
@@ -1031,22 +1006,25 @@ function onTimerFired(event: EventOf<"timer.fired">): Effect.Effect<void, unknow
 }
 
 /** ping 的锚点在真实请求 dispatch 之后才算有效；否则只补排一次。 */
-function stalePing(warm: WarmPlugin, session: WarmSession, event: { at: number }): Effect.Effect<boolean> {
-  const { state } = session
-  if (state.lastRequestAt === undefined || event.at >= state.lastRequestAt) return Effect.succeed(false)
-  session.ping = undefined
-  return armNext(warm, session, Math.max(event.at, state.lastRequestAt)).pipe(Effect.as(true))
+function stalePing(session: WarmSession, event: { at: number }): WarmEffect<boolean> {
+  return Effect.gen(function* () {
+    const { state } = session
+    if (state.lastRequestAt === undefined || event.at >= state.lastRequestAt) return false
+    session.ping = undefined
+    yield* armNext(session, Math.max(event.at, state.lastRequestAt))
+    return true
+  })
 }
 
-function onPingSucceeded(event: EventOf<"ping.succeeded">): Effect.Effect<void> {
+function onPingSucceeded(event: EventOf<"ping.succeeded">): WarmEffect<void> {
   return Effect.gen(function* () {
-    const ctx = contextOf(event)
-    if (ctx === undefined) return
-    const { warm, session } = ctx
+    const warm = yield* WarmRuntime
+    const session = warm.sessions.get(event.sessionId)
+    if (session === undefined) return
     const { state } = session
     if (session.ping !== event.ping) return
     const fields = pingLogFields(event.usage, warm.config.minHitRate)
-    if (yield* stalePing(warm, session, event)) {
+    if (yield* stalePing(session, event)) {
       yield* logInfo("ping_stale", { ...modelFields(session), ...fields, durationMs: Date.now() - event.at })
       return
     }
@@ -1063,30 +1041,30 @@ function onPingSucceeded(event: EventOf<"ping.succeeded">): Effect.Effect<void> 
     })
     if (result.kind === "stop") {
       yield* stop(session, result.reason, event.at, result.log)
-      yield* setTitle(warm, session, before)
+      yield* setTitle(session, before)
       return
     }
     commitPing(session, event.at)
-    yield* persist(warm, session)
-    yield* armNext(warm, session, Math.max(event.at, state.lastRequestAt ?? event.at))
-    yield* setTitle(warm, session, before)
+    yield* persist(session)
+    yield* armNext(session, Math.max(event.at, state.lastRequestAt ?? event.at))
+    yield* setTitle(session, before)
   })
 }
 
-function onPingFailed(event: EventOf<"ping.failed">): Effect.Effect<void> {
+function onPingFailed(event: EventOf<"ping.failed">): WarmEffect<void> {
   return Effect.gen(function* () {
-    const ctx = contextOf(event)
-    if (ctx === undefined) return
-    const { warm, session } = ctx
+    const warm = yield* WarmRuntime
+    const session = warm.sessions.get(event.sessionId)
+    if (session === undefined) return
     if (session.ping !== event.ping) return
-    if (yield* stalePing(warm, session, event)) {
+    if (yield* stalePing(session, event)) {
       yield* logInfo("ping_stale", { ...modelFields(session), durationMs: Date.now() - event.at, error: event.error })
       return
     }
     yield* logInfo("ping_failed", { ...modelFields(session), error: event.error, durationMs: Date.now() - event.at })
     const before = markOf(session.state)
     yield* stop(session, "ping_failed", event.at, { error: event.error })
-    yield* setTitle(warm, session, before)
+    yield* setTitle(session, before)
   })
 }
 
@@ -1098,8 +1076,9 @@ const handlers: HandlerTable = {
   "session.moved": onMoved,
   "step.started": onStepStarted,
   "step.streamed": onStepStreamed,
-  "drain": onDrain,
-  "step.ended": onStepEnded,
+  "drain": () => Effect.void,
+  // Streamed 已确定锚点和排期；Ended 只提供 usage，不参与保温状态。
+  "step.ended": () => Effect.void,
   "step.failed": onStepFailed,
   "compaction.started": onCompactionStarted,
   "timer.fired": onTimerFired,
@@ -1110,11 +1089,9 @@ const handlers: HandlerTable = {
 // ------------------------------------------------------------------ 适配器
 
 /** 读 context，返回最近一条带有效 tokens 的 assistant 的 dispatch 时间。 */
-function readRequestAt(
-  warm: WarmPlugin,
-  sessionID: string,
-): Effect.Effect<number | undefined, unknown> {
+function readRequestAt(sessionID: string): WarmEffect<number | undefined, unknown> {
   return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
     const messages = yield* warm.ctx.session.context({ sessionID: sid(sessionID) })
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const message = messages[index]
@@ -1131,8 +1108,8 @@ function readRequestAt(
 }
 
 /** 读锚点失败只记日志；调用方按“没有锚点”处理。 */
-function readRequestAtSafe(warm: WarmPlugin, sessionID: string): Effect.Effect<number | undefined> {
-  return readRequestAt(warm, sessionID).pipe(
+function readRequestAtSafe(sessionID: string): WarmEffect<number | undefined> {
+  return readRequestAt(sessionID).pipe(
     Effect.catchCause((cause) =>
       logInfo("context_read_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(Effect.as(undefined)),
     ),
@@ -1145,26 +1122,43 @@ const isSessionMissing = (error: unknown): boolean => {
   return record._tag === "Session.NotFoundError" || record.name === "SessionNotFoundError"
 }
 
-type PrepareResult = { kind: "ready"; requestAt?: number; model?: SessionInfo["model"] } | { kind: "skip" }
+type RestoreMode = "restore" | "enable"
 
-/** 读会话事实，决定跳过、写归档终态，还是可以恢复。 */
-function prepareRestore(
-  warm: WarmPlugin,
+type RestorePlan =
+  | { kind: "ready"; info: SessionInfo; requestAt?: number }
+  | { kind: "skip" }
+
+type ReadyRestorePlan = Extract<RestorePlan, { kind: "ready" }>
+
+/** enable 与 restore 共用的读取/资格判断；两种入口的失败策略集中在 mode 分支。 */
+function planRestore(sessionID: string, stored: StoredState | undefined, mode: "restore"): WarmEffect<RestorePlan>
+function planRestore(sessionID: string, stored: StoredState | undefined, mode: "enable"): WarmEffect<RestorePlan, unknown>
+function planRestore(
   sessionID: string,
-  stored: StoredState,
-): Effect.Effect<PrepareResult> {
+  stored: StoredState | undefined,
+  mode: RestoreMode,
+): WarmEffect<RestorePlan, unknown> {
   return Effect.gen(function* () {
-    const info = yield* warm.ctx.session.get({ sessionID: sid(sessionID) }).pipe(
-      Effect.catchCause((cause) => Effect.gen(restoreGetFailureFlow.bind(null, warm, sessionID, cause))),
-    )
-    if (info === undefined) return { kind: "skip" } as const
-    if (info.parentID) return { kind: "skip" } as const
-    if (!sameLocation(warm, info)) {
+    const warm = yield* WarmRuntime
+    const get = warm.ctx.session.get({ sessionID: sid(sessionID) })
+    const info =
+      mode === "restore"
+        ? yield* get.pipe(
+            Effect.catchCause((cause) => Effect.gen(restoreGetFailureFlow.bind(null, sessionID, cause))),
+          )
+        : yield* get
+    if (info === undefined || info.parentID) return { kind: "skip" } as const
+
+    if (mode === "restore" && !warm.sameLocation(info)) {
       yield* logInfo("restore_skipped", { sessionID, reason: "location", session: info.location.directory })
       return { kind: "skip" } as const
     }
+
     if (info.time.archived != null) {
-      yield* settleDisabled(warm, sessionID, stored.pingAnchorAt).pipe(
+      if (mode === "enable") {
+        return yield* Effect.fail(new Error("会话已归档，请先取消归档再开启保温"))
+      }
+      yield* settleDisabled(sessionID, stored?.pingAnchorAt).pipe(
         Effect.catchCause((cause) =>
           logInfo("restore_archive_settle_failed", { sessionID, error: String(Cause.squash(cause)) }),
         ),
@@ -1172,18 +1166,22 @@ function prepareRestore(
       return { kind: "skip" } as const
     }
 
-    const anchor = yield* readRequestAt(warm, sessionID).pipe(
-      Effect.catchCause((cause) =>
-        logInfo("restore_context_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(Effect.as(null)),
-      ),
-    )
-    if (anchor === null) return { kind: "skip" } as const
+    const requestAt =
+      mode === "enable"
+        ? yield* readRequestAtSafe(sessionID)
+        : yield* readRequestAt(sessionID).pipe(
+            Effect.catchCause((cause) =>
+              logInfo("restore_context_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(Effect.as(null)),
+            ),
+          )
+    if (requestAt === null) return { kind: "skip" } as const
 
-    return { kind: "ready", requestAt: anchor, model: info.model } as const
+    return { kind: "ready", info, requestAt } as const
   })
 }
 
-function* restoreGetFailureFlow(warm: WarmPlugin, sessionID: string, cause: Cause.Cause<unknown>) {
+function* restoreGetFailureFlow(sessionID: string, cause: Cause.Cause<unknown>) {
+  const warm = yield* WarmRuntime
   const error = Cause.squash(cause)
   if (isSessionMissing(error)) {
     yield* warm.ctx.storage.remove(keyOf(sessionID)).pipe(Effect.catchCause(() => Effect.void))
@@ -1193,47 +1191,58 @@ function* restoreGetFailureFlow(warm: WarmPlugin, sessionID: string, cause: Caus
   return undefined
 }
 
-/** 读事实 → 创建会话 → 应用状态；失败就不创建。 */
-function restoreSession(
-  warm: WarmPlugin,
+/** 创建或复用会话，应用计划中的事实并恢复排期。 */
+function activateSession(
   sessionID: string,
   stored: StoredState,
-): Effect.Effect<WarmSession | undefined> {
-  const existing = warm.sessions.get(sessionID)
-  if (existing !== undefined) return Effect.succeed(existing)
+  plan: ReadyRestorePlan,
+  now: number,
+  grace: number,
+): WarmEffect<WarmSession> {
   return Effect.gen(function* () {
-    const prepared = yield* prepareRestore(warm, sessionID, stored)
-    if (prepared.kind === "skip" || warm.draining) return undefined
-    const session = yield* createSession(warm, sessionID, stored, yield* resolveWindow(warm, prepared.model))
-    session.model = prepared.model
+    const warm = yield* WarmRuntime
+    const settings = yield* resolveWindow(plan.info.model)
+    const session = warm.sessions.get(sessionID) ?? (yield* createSession(sessionID, stored, settings))
+    session.settings = settings
+    session.model = plan.info.model
     applyFacts(session, {
       enabled: stored.enabled,
       pingAnchorAt: stored.pingAnchorAt,
-      requestAnchorAt: prepared.requestAt,
+      requestAnchorAt: plan.requestAt,
     })
     if (session.state.enabled) {
-      yield* resume(warm, session, Date.now(), TIMER_GRACE_MS)
-      yield* setTitle(warm, session, undefined)
+      yield* resume(session, now, grace)
+      yield* setTitle(session, undefined)
     }
     return session
   })
 }
 
-/** off / 归档的统一落盘：锚点还有效就留 tombstone，否则直接删记录。失败向上抛，由调用方决定策略。 */
-function settleDisabled(
-  warm: WarmPlugin,
-  sessionID: string,
-  anchorAt: number | undefined,
-): Effect.Effect<void, unknown> {
-  if (!anchorUsable(anchorAt, warm.config)) {
-    return warm.ctx.storage.remove(keyOf(sessionID))
-  }
+/** 读事实 → 创建会话 → 应用状态；失败就不创建。 */
+function restoreSession(sessionID: string, stored: StoredState): WarmEffect<WarmSession | undefined> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const existing = warm.sessions.get(sessionID)
+    if (existing !== undefined) return existing
 
-  return writeStored(warm, sessionID, { enabled: false, pingAnchorAt: anchorAt })
+    const plan = yield* planRestore(sessionID, stored, "restore")
+    if (plan.kind === "skip" || warm.draining) return undefined
+
+    return yield* activateSession(sessionID, stored, plan, Date.now(), TIMER_GRACE_MS)
+  })
 }
 
-function restore(warm: WarmPlugin): Effect.Effect<void> {
+/** off / 归档的统一落盘：保留 ping 锚点；不按时间判断是否值得保留。失败向上抛，由调用方决定策略。 */
+function settleDisabled(sessionID: string, anchorAt: number | undefined): WarmEffect<void, unknown> {
+  return writeStored(sessionID, {
+    enabled: false,
+    ...(anchorAt === undefined ? {} : { pingAnchorAt: anchorAt }),
+  })
+}
+
+function restore(): WarmEffect<void> {
   return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
     let after: string | undefined
     do {
       const page = yield* warm.ctx.storage.scan({
@@ -1249,13 +1258,8 @@ function restore(warm: WarmPlugin): Effect.Effect<void> {
           yield* warm.ctx.storage.remove(entry.key).pipe(Effect.catchCause(() => Effect.void))
           continue
         }
-        if (!stored.enabled) {
-          if (!anchorUsable(stored.pingAnchorAt, warm.config)) {
-            yield* warm.ctx.storage.remove(entry.key).pipe(Effect.catchCause(() => Effect.void))
-          }
-          continue
-        }
-        yield* restoreSession(warm, sessionID, stored)
+        if (!stored.enabled) continue
+        yield* restoreSession(sessionID, stored)
       }
       after = page.next
     } while (after !== undefined)
@@ -1263,16 +1267,15 @@ function restore(warm: WarmPlugin): Effect.Effect<void> {
 }
 
 /** 归档：落盘终态，关闭运行时。 */
-function onArchived(event: EventOf<"session.archived">): Effect.Effect<void> {
-  const warm = warmOf(event)
-  if (warm === undefined) return Effect.void
-  const sessionID = event.sessionId
-  const session = warm.sessions.get(sessionID)
-  const at = event.at
+function onArchived(event: EventOf<"session.archived">): WarmEffect<void> {
   return Effect.gen(function* () {
-    const stored = session === undefined ? yield* readStoredSafe(warm, sessionID) : undefined
+    const warm = yield* WarmRuntime
+    const sessionID = event.sessionId
+    const session = warm.sessions.get(sessionID)
+    const at = event.at
+    const stored = session === undefined ? yield* readStoredSafe(sessionID) : undefined
     const anchorAt = session?.state.pingAnchorAt ?? stored?.pingAnchorAt
-    yield* settleDisabled(warm, sessionID, anchorAt).pipe(
+    yield* settleDisabled(sessionID, anchorAt).pipe(
       Effect.catchCause((cause) =>
         logInfo("archive_settle_failed", { sessionID, error: String(Cause.squash(cause)) }),
       ),
@@ -1280,55 +1283,42 @@ function onArchived(event: EventOf<"session.archived">): Effect.Effect<void> {
     if (session === undefined) return
     const before = markOf(session.state)
     yield* deactivate(session, "archived", at)
-    yield* setTitle(warm, session, before)
-    yield* closeSession(warm, session)
+    yield* setTitle(session, before)
+    yield* closeSession(session)
   })
 }
 
 /** 删除：移除记录并关闭运行时。 */
-function onDeleted(event: EventOf<"session.deleted">): Effect.Effect<void> {
-  const warm = warmOf(event)
-  if (warm === undefined) return Effect.void
-  const session = warm.sessions.get(event.sessionId)
-  return warm.ctx.storage.remove(keyOf(event.sessionId)).pipe(
-    Effect.catchCause((cause) =>
-      logInfo("delete_failed", { sessionID: event.sessionId, error: String(Cause.squash(cause)) }),
-    ),
-    Effect.andThen(session === undefined ? Effect.void : closeSession(warm, session)),
-  )
+function onDeleted(event: EventOf<"session.deleted">): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const session = warm.sessions.get(event.sessionId)
+    yield* warm.ctx.storage.remove(keyOf(event.sessionId)).pipe(
+      Effect.catchCause((cause) =>
+        logInfo("delete_failed", { sessionID: event.sessionId, error: String(Cause.squash(cause)) }),
+      ),
+    )
+    if (session !== undefined) yield* closeSession(session)
+  })
 }
 
-/** move：先移出旧实例，再移入目标 location 的实例。 */
-function onMoved(event: EventOf<"session.moved">): Effect.Effect<void> {
+/** move：本实例不再拥有该 location 时关闭；目标实例各自恢复。 */
+function onMoved(event: EventOf<"session.moved">): WarmEffect<void> {
   return Effect.gen(function* () {
-    const warm = warmOf(event)
-    if (warm === undefined) return
-
+    const warm = yield* WarmRuntime
     const info = yield* warm.ctx.session.get({ sessionID: sid(event.sessionId) }).pipe(
       Effect.catchCause(() => Effect.succeed(undefined)),
     )
-    if (info === undefined) {
-      for (const owner of bus.warms.values()) {
-        const session = owner.sessions.get(event.sessionId)
-        if (session !== undefined) yield* closeSession(owner, session)
-      }
+    const session = warm.sessions.get(event.sessionId)
+    if (info === undefined || !warm.sameLocation(info)) {
+      if (session !== undefined) yield* closeSession(session)
       return
     }
 
-    const target = [...bus.warms.values()].find((candidate) => sameLocation(candidate, info))
-
-    for (const owner of bus.warms.values()) {
-      if (owner === target) continue
-      const session = owner.sessions.get(event.sessionId)
-      if (session !== undefined) yield* closeSession(owner, session)
-    }
-
-    if (target === undefined) return
-
-    const stored = yield* readStoredSafe(target, event.sessionId)
+    const stored = yield* readStoredSafe(event.sessionId)
     if (stored?.enabled !== true) return
 
-    yield* restoreSession(target, event.sessionId, stored)
+    yield* restoreSession(event.sessionId, stored)
   })
 }
 
@@ -1358,18 +1348,22 @@ function parseDuration(value: unknown, fallback?: number): number | undefined {
   return amount * ms
 }
 
-function lookupModel(warm: WarmPlugin, ref: SessionInfo["model"]): Effect.Effect<ModelInfo | undefined> {
-  if (ref === undefined) return Effect.succeed(undefined)
-  return warm.ctx.model.list().pipe(
-    Effect.map(({ data }) => data.find((model) => model.providerID === ref.providerID && model.id === ref.id)),
-    Effect.orElseSucceed(() => undefined),
-  )
+function lookupModel(ref: SessionInfo["model"]): WarmEffect<ModelInfo | undefined> {
+  return Effect.gen(function* () {
+    if (ref === undefined) return undefined
+    const warm = yield* WarmRuntime
+    return yield* warm.ctx.model.list().pipe(
+      Effect.map(({ data }) => data.find((model) => model.providerID === ref.providerID && model.id === ref.id)),
+      Effect.orElseSucceed(() => undefined),
+    )
+  })
 }
 
 /** 全局配置 + model 的 settings.warmSessions 覆盖；"auto" 取 cache.ttl 的 90%，没有 TTL 时 4 分钟。 */
-function resolveWindow(warm: WarmPlugin, ref: SessionInfo["model"]): Effect.Effect<WarmSettings> {
+function resolveWindow(ref: SessionInfo["model"]): WarmEffect<WarmSettings> {
   return Effect.gen(function* () {
-    const info = yield* lookupModel(warm, ref)
+    const warm = yield* WarmRuntime
+    const info = yield* lookupModel(ref)
     const settings = info?.settings as { cache?: { ttl?: string }; warmSessions?: unknown } | undefined
     const local = Option.getOrUndefined(decodeWarmSessions(settings?.warmSessions))
     const ttlMs = parseDuration(settings?.cache?.ttl)
@@ -1434,82 +1428,75 @@ type BusEvent = {
 }
 
 /** 把 OpenCode 事件转换成内部事件；生命周期事件先确保队列存在。 */
-function dispatchBusEvent(warm: WarmPlugin, event: BusEvent): Effect.Effect<void> {
-  const at = event.type === "session.step.started" ? (event.data.started ?? event.created) : event.created
-  const emit = bus.bind({ warmId: warm.id, sessionId: event.data.sessionID, at })
-  const payload =
-    event.type === "session.step.ended"
-      ? { type: "step.ended" as const, usage: event.data.tokens as TokenUsageInfo }
-      : event.type === "session.step.failed"
-        ? { type: "step.failed" as const, ...(event.data.tokens === undefined ? {} : { usage: event.data.tokens }) }
-        : SIMPLE_EVENTS[event.type]
-  const ensure = LIFECYCLE_EVENTS.has(event.type) ? bus.ensureQueue(warm, event.data.sessionID) : Effect.void
-  return ensure.pipe(Effect.andThen(payload === undefined ? Effect.void : emit(payload)))
-}
+function dispatchBusEvent(event: BusEvent): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const at = event.type === "session.step.started" ? (event.data.started ?? event.created) : event.created
+    const scope = { sessionId: event.data.sessionID, at }
+    const payload =
+      event.type === "session.step.ended"
+        ? { type: "step.ended" as const, usage: event.data.tokens as TokenUsageInfo }
+        : event.type === "session.step.failed"
+          ? { type: "step.failed" as const, ...(event.data.tokens === undefined ? {} : { usage: event.data.tokens }) }
+          : SIMPLE_EVENTS[event.type]
+    if (payload === undefined) return
 
-const onBusEvent = (warm: WarmPlugin) => (event: BusEvent) => dispatchBusEvent(warm, event)
+    const lifecycle = LIFECYCLE_EVENTS.has(event.type)
+    if (!lifecycle && warm.pending === undefined && !warm.sessions.has(event.data.sessionID)) return
+
+    if (lifecycle) yield* warm.ensureQueue(event.data.sessionID)
+    yield* warm.emit({ ...scope, ...payload })
+  })
+}
 
 /** 校验实例后发 intent，并等 handler 结算。 */
-function runIntent(warm: WarmPlugin, sessionID: string, payload: IntentPayload): Effect.Effect<void, unknown> {
-  if (warm.draining || bus.get(warm.id) !== warm) {
-    return Effect.fail(new Error("实例已关闭"))
-  }
-  const emit = bus.bind({ warmId: warm.id, sessionId: sessionID })
-  return bus.ensureQueue(warm, sessionID).pipe(Effect.andThen(emitIntent(emit, payload)))
-}
-
-function runKeepWarm(warm: WarmPlugin, sessionID: string): Effect.Effect<void, unknown> {
-  return runIntent(warm, sessionID, { type: "intent.enable" })
-}
-
-function runStopWarm(warm: WarmPlugin, sessionID: string): Effect.Effect<void, unknown> {
-  return runIntent(warm, sessionID, { type: "intent.disable" })
-}
-
-function addCommands(warm: WarmPlugin, editor: CommandEditor): void {
-  editor.add({
-    name: "keep-warm",
-    description: "为当前会话保温 prompt cache",
-    execute: (input) => runKeepWarm(warm, input.sessionID),
-  })
-  editor.add({
-    name: "stop-warm",
-    description: "停止当前会话的保温",
-    execute: (input) => runStopWarm(warm, input.sessionID),
+function runIntent(sessionID: string, payload: IntentPayload): WarmEffect<void, unknown> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    if (warm.draining) return yield* Effect.fail(new Error("实例已关闭"))
+    const emit = warm.bind({ sessionId: sessionID })
+    yield* warm.ensureQueue(sessionID)
+    yield* emitIntent(emit, payload)
   })
 }
 
 export const setup = (ctx: Plugin.Context): Effect.Effect<void, never, Scope.Scope> =>
   Effect.gen(function* () {
-    const warm: WarmPlugin = {
-      id: randomUUID(),
-      directory: ctx.location.directory,
-      seq: 0,
-      ctx,
-      config: readConfig(ctx.options),
-      sessions: new Map(),
-      pending: [],
-      draining: false,
-    }
-    bus.register(warm)
+    const warm = new WarmPlugin(ctx, yield* Scope.make())
 
-    warm.drainEffect = yield* Effect.cached(runDrain(warm))
-    warm.takeoverEffect = yield* Effect.cached(runTakeOver(warm))
-    yield* Effect.addFinalizer(() => drain(warm))
-
-    yield* Effect.gen(activateFlow.bind(null, warm)).pipe(
+    yield* Effect.gen(function* () {
+      warm.drainEffect = yield* Effect.cached(runDrain())
+      warm.takeoverEffect = yield* Effect.cached(runTakeOver())
+      yield* Effect.addFinalizer(() => drain())
+      yield* activateFlow()
+    }).pipe(
       Effect.catchCause((cause) =>
-        drain(warm).pipe(Effect.andThen(Effect.die(Cause.squash(cause)))),
+        drain().pipe(Effect.andThen(Effect.die(Cause.squash(cause)))),
       ),
+      Effect.provideService(WarmRuntime, warm),
     )
   })
 
-function* activateFlow(warm: WarmPlugin) {
-  // 命令先注册：handoff 期间列表不断档；调用由 Plugin.awaitActivation 兜底。
-  const command = yield* warm.ctx.command.transform((editor) => addCommands(warm, editor))
+function* activateFlow() {
+  const warm = yield* WarmRuntime
+
+  const executeIntent = (sessionID: string, payload: IntentPayload) =>
+    runIntent(sessionID, payload).pipe(Effect.provideService(WarmRuntime, warm))
+  const command = yield* warm.ctx.command.transform((editor) => {
+    editor.add({
+      name: "keep-warm",
+      description: "为当前会话保温 prompt cache",
+      execute: (input) => executeIntent(input.sessionID, { type: "intent.enable" }),
+    })
+    editor.add({
+      name: "stop-warm",
+      description: "停止当前会话的保温",
+      execute: (input) => executeIntent(input.sessionID, { type: "intent.disable" }),
+    })
+  })
   warm.commandDispose = command.dispose
 
-  // setup 期间事件进入 warm.pending；生命周期事件先确保有队列。
+  // setup 期间事件进入 pending；生命周期事件先确保有队列。
   const subscription = warm.ctx.event
     .subscribe({
       types: [
@@ -1518,7 +1505,7 @@ function* activateFlow(warm: WarmPlugin) {
       ],
     })
     .pipe(
-      Stream.runForEach((event) => onBusEvent(warm)(event as never)),
+      Stream.runForEach((event) => dispatchBusEvent(event as never)),
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.void
@@ -1527,13 +1514,13 @@ function* activateFlow(warm: WarmPlugin) {
     )
   warm.subscription = yield* Effect.forkScoped(subscription)
 
-  warm.seq = yield* registerInstance(warm)
+  warm.seq = yield* registerInstance()
 
   yield* takeOverInstances(olderInstances(warm.directory, warm.ctx.location.workspaceID, warm.seq))
 
-  yield* restore(warm)
+  yield* restore()
 
-  yield* bus.flushPending(warm.id)
+  yield* warm.flushPending()
 }
 
 export default Plugin.define({
