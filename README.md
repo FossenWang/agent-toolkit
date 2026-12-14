@@ -19,6 +19,7 @@
 | --- | --- |
 | `agents-draft` | 把本会话已加载的指令文件放进草稿箱，审阅后一次性写回 |
 | `align-scope` | 动手前对齐范围；默认对齐，明确说开始才动手 |
+| `no-fluff` | 少废话：只说会改变判断或动作的内容，答非所问也算废话 |
 | `npx-skills` | 用 `npx skills` 安装 skill，并解析其依赖 |
 | `git-commit` | 按 Conventional Commits 从 diff 生成提交信息 |
 | `rebase-merge` | 功能分支 rebase 到主线后快进合入 |
