@@ -116,7 +116,7 @@ type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 - 日志用 `Effect.logInfo(event, fields)` / `Effect.logDebug(event, fields)`：事件名是 message，细节放在字段里，便于在 `opencode.log` 中按字段 grep；不再把数组当 message；
 - 所有日志带 `plugin: "warm-sessions"` annotation，handler 内再加 `sessionID`；
 - 逐事件日志用 `logDebug`，`Info` 保留 enable / off / stop / 交接 / 错误；ping 用 Info。
-- `ping`：开始时记 `providerID` / `modelID` / `intervalMs` / `durationMs` / `ttlMs` / `intervalSource` / `requestAnchorAt` / `pingAnchorAt` / `lastRequestAt` / `sinceLastRequestMs`。
+- `ping`：开始时记 `providerID` / `modelID` / `intervalMs` / `durationMs` / `intervalSource` / `requestAnchorAt` / `pingAnchorAt` / `lastRequestAt` / `sinceLastRequestMs`。
 - `ping_result` / `ping_failed`：带同样的 model 字段，以及 `input` / `output` / `reasoning` / `cacheRead` / `cacheWrite` / `total` / `hitRate` / `minHitRate` / `verdict` / `durationMs`；成功时带 `nextAt`。锚点已旧时记 `ping_stale`。
 - `ping_skipped`：`reason` 为 `timer_stale` / `streaming` / `in_flight` / `location_changed`。
 - `stop`：带 `reason`、`requestAnchorAt`、`pingAnchorAt` 和 model 字段。

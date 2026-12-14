@@ -33,7 +33,8 @@ export type FakeOptions = {
   initial?: Record<string, unknown>
   getDelayMs?: number
   generateDelayMs?: number
-  model?: { providerID: string; id: string; ttl?: string; warmSessions?: unknown }
+  model?: { providerID: string; id: string }
+  models?: Record<string, unknown>
   storage?: FakeStorage
 }
 
@@ -159,6 +160,7 @@ export const createFake = async (options: FakeOptions = {}) => {
     options: {
       ...(options.interval === undefined ? {} : { interval: options.interval }),
       ...(options.duration === undefined ? {} : { duration: options.duration }),
+      ...(options.models === undefined ? {} : { models: options.models }),
     },
     location: { directory: options.location ?? "/project" },
     storage,
@@ -175,23 +177,7 @@ export const createFake = async (options: FakeOptions = {}) => {
     },
     session,
     model: {
-      list: () =>
-        Effect.succeed({
-          location: { directory: "/project" },
-          data:
-            options.model === undefined
-              ? []
-              : [
-                  {
-                    id: options.model.id,
-                    providerID: options.model.providerID,
-                    settings: {
-                      cache: { ttl: options.model.ttl },
-                      warmSessions: options.model.warmSessions,
-                    },
-                  },
-                ],
-        }),
+      list: () => Effect.succeed({ location: { directory: "/project" }, data: [] }),
     },
     event: {
       subscribe: (_input?: { types?: ReadonlyArray<string> }) => Stream.fromQueue(events),

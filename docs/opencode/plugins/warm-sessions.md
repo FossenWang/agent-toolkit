@@ -40,9 +40,9 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 保温对象是**当前前缀缓存**，不是请求。请求只是缓存写入的载体。
 
 - **缓存锚点（anchor）**：一次缓存写入的时间证据。运行期以响应体结束（`Step.Streamed`）作为真实请求完成的证据；恢复时从 `session.context` 的 tokens 推断。prompt usage 不参与请求锚点的判断，只用于 ping 命中率。
-- **缓存寿命**：等于配置的 ping 间隔；`interval: "auto"` 取 model `cache.ttl` 的 90%，没有 TTL 时 4 分钟。时间基准取 `max(最近真实请求 dispatch, 最近 ping.at)`。
+- **缓存寿命**：等于配置的 ping 间隔（默认 8 分钟）。时间基准取 `max(最近真实请求 dispatch, 最近 ping.at)`。
 - **缓存存活**：`now < 时间基准 + 缓存寿命`。
-- **保温窗口（`duration`）**：默认 30 分钟，可被 model 的 `settings.warmSessions.duration` 覆盖；从最近一次真实请求的 dispatch 算，ping 不延长。时间到即停，即使缓存还活着。
+- **保温窗口（`duration`）**：默认 180 分钟，可被模型级配置覆盖；从最近一次真实请求的 dispatch 算，ping 不延长。时间到即停，即使缓存还活着。
 - **状态**：Off / Scheduled / Stopped。Stopped 是运行时结果，不持久化 stop reason；重启时重新评估。
 
 ### 时间示例
@@ -232,37 +232,47 @@ miss = hit < minHitRate
 
 ## 配置
 
-全局默认值放在插件 options：
-
-| 字段 | 默认 | 说明 |
-| --- | --- | --- |
-| `prompt` | 官方 keep-alive prompt | ping 使用的提示词 |
-| `interval` | `"auto"` | ping 间隔；`auto` 取 `cache.ttl` 的 90%，没有 TTL 时 4 分钟 |
-| `duration` | `30m` | 保温窗口，从最近一次真实请求算 |
-| `minHitRate` | `0.8` | ping 自身缓存命中率阈值；暂定，待实测校准 |
-
-每个 model 可以在 `settings.warmSessions` 覆盖 `interval` / `duration`：
+全局默认值和模型级配置都放在插件 options 里：
 
 ```jsonc
 {
-  "providers": {
-    "opencode-go": {
-      "models": {
-        "deepseek-v4.1-flash": {
-          "settings": {
-            "cache": { "ttl": "1h" },
-            "warmSessions": { "interval": "auto", "duration": "12 hours" }
+  "$schema": "https://opencode.ai/config.json",
+  "warming": false,
+  "plugins": [
+    {
+      "package": "/home/opencode/.config/opencode/plugins/warm-sessions",
+      "options": {
+        "interval": "8 minutes",
+        "duration": "180 minutes",
+        "minHitRate": 0.8,
+        "models": {
+          "opencode-go/deepseek-v4.1-flash": {
+            "interval": "25 minutes",
+            "duration": "12 hours"
+          },
+          "opencode-go/hy4-flash": {
+            "interval": "25 minutes",
+            "duration": "12 hours"
           }
         }
       }
     }
-  }
+  ]
 }
 ```
 
-- 读取时机：enable、restore、timer 触发时，用 `session.get().model` 找 model 设置；
-- 没有 `settings.warmSessions` 的模型继续用全局默认；
-- `interval: "auto"` 使用同一 model 的 `cache.ttl` 的 90%，没有 TTL 时 4 分钟；
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `prompt` | 官方 keep-alive prompt | ping 使用的提示词，仅全局配置 |
+| `interval` | `8m` | ping 间隔 |
+| `duration` | `180m` | 保温窗口，从最近一次真实请求算 |
+| `minHitRate` | `0.8` | ping 自身缓存命中率阈值；暂定，待实测校准 |
+| `models` | `{}` | `providerID/modelID` -> `{ interval?, duration? }`，覆盖全局窗口 |
+
+- 读取时机：enable、restore、timer 触发时，用 `session.get().model` 直接查插件配置，不访问模型列表；
+- 模型级未写的字段回退到全局配置，再回退到默认值；
+- `prompt` / `minHitRate` 只支持全局配置；
+- 配置值非法、出现未知字段或 key 不是 `providerID/modelID` 时插件加载失败并给出明确错误，不静默退回默认值；
 - 不复用 `cache.warming`：官方插件会对它生效，即使全局 `warming: false`，会和本插件重复 ping。
 
 ## 验收标准

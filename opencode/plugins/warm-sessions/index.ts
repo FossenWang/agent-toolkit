@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { Plugin } from "@opencode/plugin/effect"
-import { Cause, Context, DateTime, Deferred, Effect, Fiber, Option, Queue, Schema, Scope, Stream } from "effect"
+import { Cause, Context, DateTime, Deferred, Effect, Fiber, Queue, Schema, Scope, Stream } from "effect"
 
 // warm-sessions：按会话保温 prompt cache。
 // 设计前提：同一 data dir 只有一个 server 进程。插件实例 = (进程, location)。
@@ -9,8 +9,8 @@ import { Cause, Context, DateTime, Deferred, Effect, Fiber, Option, Queue, Schem
 
 const DEFAULTS = {
   prompt: "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK",
-  interval: "auto" as "auto" | number,
-  durationMs: 30 * 60_000,
+  interval: 8 * 60_000,
+  durationMs: 180 * 60_000,
   /** 部分 miss 比例阈值；暂定值，待真实样本校准。 */
   minHitRate: 0.8,
 } as const
@@ -25,7 +25,16 @@ const TIMER_GRACE_MS = 5_000
 
 // ------------------------------------------------------------------ 类型
 
-type WarmConfig = { prompt: string; interval: "auto" | number; durationMs: number; minHitRate: number }
+type WarmModelConfig = { intervalMs?: number; durationMs?: number }
+
+type WarmConfig = {
+  prompt: string
+  interval: number
+  durationMs: number
+  minHitRate: number
+  /** `providerID/modelID` -> 覆盖全局窗口。 */
+  models: Record<string, WarmModelConfig>
+}
 
 type StoredState = {
   enabled: boolean
@@ -41,11 +50,9 @@ type PingResult = { kind: "warm" } | { kind: "stop"; reason: "no_request" | "cac
 
 type WarmWindow = { durationMs: number; intervalMs: number }
 
-type IntervalSource = "model" | "model-auto" | "auto-ttl" | "auto-fallback" | "global"
+type IntervalSource = "model" | "global"
 
-type WarmSettings = WarmWindow & { intervalSource: IntervalSource; ttlMs?: number }
-
-type ModelInfo = Effect.Success<ReturnType<Plugin.Context["model"]["list"]>>["data"][number]
+type WarmSettings = WarmWindow & { intervalSource: IntervalSource }
 
 type WarmthResult = { kind: "warm"; at: number } | { kind: "stop"; reason: "no_request" | "idle" | "expired" }
 
@@ -190,6 +197,15 @@ export class WarmPlugin {
 
   stillValid(session: WarmSession): boolean {
     return this.sessions.get(session.id) === session
+  }
+
+  /** 全局配置 + model 覆盖；只查插件 options，不依赖模型列表。 */
+  resolveWindow(model: SessionInfo["model"]): WarmSettings {
+    const local = model === undefined ? undefined : this.config.models[`${model.providerID}/${model.id}`]
+    const intervalMs = local?.intervalMs ?? this.config.interval
+    const durationMs = local?.durationMs ?? this.config.durationMs
+    const intervalSource: IntervalSource = local?.intervalMs === undefined ? "global" : "model"
+    return { intervalMs, durationMs, intervalSource }
   }
 
   /** 幂等创建会话队列；不看 `sessions`，没有 WarmSession 也能接收事件。 */
@@ -836,7 +852,7 @@ function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unkn
     const plan = yield* planRestore(sessionID, previous, "enable")
     if (plan.kind === "skip") return
 
-    const settings = yield* resolveWindow(plan.info.model)
+    const settings = warm.resolveWindow(plan.info.model)
     const state: SessionState = {
       enabled: true,
       pingAnchorAt: previous?.pingAnchorAt,
@@ -853,7 +869,6 @@ function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unkn
         pingAnchorAt: previous?.pingAnchorAt,
         intervalMs: settings.intervalMs,
         intervalSource: settings.intervalSource,
-        ...(settings.ttlMs === undefined ? {} : { ttlMs: settings.ttlMs }),
       })
       yield* settleDisabled(sessionID, previous?.pingAnchorAt)
       return yield* Effect.fail(new Error("缓存证据已过期，请先在该会话发一条消息，再开启保温"))
@@ -980,7 +995,7 @@ function onTimerFired(event: EventOf<"timer.fired">): WarmEffect<void, unknown> 
       yield* closeSession(session)
       return
     }
-    session.settings = yield* resolveWindow(info.model)
+    session.settings = warm.resolveWindow(info.model)
     session.model = info.model
     const before = markOf(state)
     const result = evaluateWarmth(state, event.at, session.settings, TIMER_GRACE_MS)
@@ -996,7 +1011,6 @@ function onTimerFired(event: EventOf<"timer.fired">): WarmEffect<void, unknown> 
       intervalMs: session.settings.intervalMs,
       durationMs: session.settings.durationMs,
       intervalSource: session.settings.intervalSource,
-      ...(session.settings.ttlMs === undefined ? {} : { ttlMs: session.settings.ttlMs }),
       requestAnchorAt: state.requestAnchorAt,
       pingAnchorAt: state.pingAnchorAt,
       lastRequestAt: state.lastRequestAt,
@@ -1201,7 +1215,7 @@ function activateSession(
 ): WarmEffect<WarmSession> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
-    const settings = yield* resolveWindow(plan.info.model)
+    const settings = warm.resolveWindow(plan.info.model)
     const session = warm.sessions.get(sessionID) ?? (yield* createSession(sessionID, stored, settings))
     session.settings = settings
     session.model = plan.info.model
@@ -1322,13 +1336,6 @@ function onMoved(event: EventOf<"session.moved">): WarmEffect<void> {
   })
 }
 
-const WARM_SESSIONS = Schema.Struct({
-  interval: Schema.optional(Schema.Union([Schema.Literal("auto"), Schema.String])),
-  duration: Schema.optional(Schema.String),
-})
-
-const decodeWarmSessions = Schema.decodeUnknownOption(WARM_SESSIONS)
-
 function parseDuration(value: unknown, fallback?: number): number | undefined {
   if (typeof value === "number" && Number.isFinite(value) && value > 0) return value
   if (typeof value !== "string") return fallback
@@ -1348,63 +1355,51 @@ function parseDuration(value: unknown, fallback?: number): number | undefined {
   return amount * ms
 }
 
-function lookupModel(ref: SessionInfo["model"]): WarmEffect<ModelInfo | undefined> {
-  return Effect.gen(function* () {
-    if (ref === undefined) return undefined
-    const warm = yield* WarmRuntime
-    return yield* warm.ctx.model.list().pipe(
-      Effect.map(({ data }) => data.find((model) => model.providerID === ref.providerID && model.id === ref.id)),
-      Effect.orElseSucceed(() => undefined),
-    )
-  })
-}
+const DurationOption = Schema.Union([
+  Schema.Number.check(Schema.isFinite(), Schema.isGreaterThan(0)),
+  Schema.String.check(
+    Schema.isPattern(/^(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|seconds?|m|minutes?|h|hours?|d|days?)$/i),
+  ),
+])
 
-/** 全局配置 + model 的 settings.warmSessions 覆盖；"auto" 取 cache.ttl 的 90%，没有 TTL 时 4 分钟。 */
-function resolveWindow(ref: SessionInfo["model"]): WarmEffect<WarmSettings> {
-  return Effect.gen(function* () {
-    const warm = yield* WarmRuntime
-    const info = yield* lookupModel(ref)
-    const settings = info?.settings as { cache?: { ttl?: string }; warmSessions?: unknown } | undefined
-    const local = Option.getOrUndefined(decodeWarmSessions(settings?.warmSessions))
-    const ttlMs = parseDuration(settings?.cache?.ttl)
-    const source: IntervalSource =
-      local?.interval === undefined
-        ? warm.config.interval === "auto"
-          ? ttlMs === undefined
-            ? "auto-fallback"
-            : "auto-ttl"
-          : "global"
-        : local.interval === "auto"
-          ? "model-auto"
-          : "model"
-    const rawInterval = local?.interval ?? warm.config.interval
-    const interval = rawInterval === "auto" ? "auto" : parseDuration(rawInterval, 4 * 60_000)!
-    const durationMs = local?.duration === undefined ? warm.config.durationMs : parseDuration(local.duration, warm.config.durationMs)!
-    const intervalMs = interval === "auto" ? (ttlMs === undefined ? 4 * 60_000 : ttlMs * 0.9) : interval
-    return { intervalMs, durationMs, intervalSource: source, ...(ttlMs === undefined ? {} : { ttlMs }) }
-  })
-}
+const ModelOptions = Schema.Struct({
+  interval: Schema.optional(DurationOption),
+  duration: Schema.optional(DurationOption),
+})
+
+const Options = Schema.Struct({
+  prompt: Schema.optional(Schema.String.check(Schema.isNonEmpty())),
+  interval: Schema.optional(DurationOption),
+  duration: Schema.optional(DurationOption),
+  minHitRate: Schema.optional(Schema.Number.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(1))),
+  models: Schema.optional(
+    Schema.Record(Schema.String.check(Schema.isPattern(/^[^/]+\/.+$/)), ModelOptions),
+  ),
+})
+
+const decodeOptions = Schema.decodeUnknownSync(Options)
 
 function readConfig(options: Readonly<Record<string, unknown>> | undefined): WarmConfig {
-  const decode = (schema: Schema.Constraint, value: unknown): unknown =>
-    Option.getOrUndefined(Schema.decodeUnknownOption(schema as never)(value))
+  const raw = decodeOptions(options ?? {}, { onExcessProperty: "error" })
+  const toMs = (value: string | number | undefined): number | undefined =>
+    value === undefined ? undefined : typeof value === "number" ? value : parseDuration(value)!
 
-  const interval = (value: unknown): "auto" | number => {
-    if (value === undefined) return DEFAULTS.interval
-    if (value === "auto") return "auto"
-    return parseDuration(value, 4 * 60_000)!
+  const models: Record<string, WarmModelConfig> = {}
+  for (const [key, value] of Object.entries(raw.models ?? {})) {
+    const intervalMs = toMs(value.interval)
+    const durationMs = toMs(value.duration)
+    models[key] = {
+      ...(intervalMs === undefined ? {} : { intervalMs }),
+      ...(durationMs === undefined ? {} : { durationMs }),
+    }
   }
 
-  const rate = (value: unknown, fallback: number): number =>
-    typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 1 ? value : fallback
-
-  const prompt = decode(Schema.String, options?.prompt)
-
   return {
-    prompt: typeof prompt === "string" ? prompt : DEFAULTS.prompt,
-    interval: interval(decode(Schema.Union([Schema.String, Schema.Number]), options?.interval)),
-    durationMs: parseDuration(decode(Schema.Union([Schema.String, Schema.Number]), options?.duration), DEFAULTS.durationMs)!,
-    minHitRate: rate(decode(Schema.Number, options?.minHitRate), DEFAULTS.minHitRate),
+    prompt: raw.prompt ?? DEFAULTS.prompt,
+    interval: toMs(raw.interval) ?? DEFAULTS.interval,
+    durationMs: toMs(raw.duration) ?? DEFAULTS.durationMs,
+    minHitRate: raw.minHitRate ?? DEFAULTS.minHitRate,
+    models,
   }
 }
 

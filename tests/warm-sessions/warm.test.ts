@@ -119,25 +119,27 @@ describe("warm-sessions", () => {
     })
   })
 
-  test("model 的 settings.warmSessions 覆盖全局 interval", async () => {
+  test("options.models 覆盖全局 interval", async () => {
     const created = Date.now()
     await withFake(
       {
         messages: [assistant(created)],
         interval: "1h",
         duration: "12h",
-        model: {
-          providerID: "p",
-          id: "m",
-          ttl: "10m",
-          warmSessions: { interval: "20ms", duration: "1h" },
-        },
+        model: { providerID: "p", id: "m" },
+        models: { "p/m": { interval: "20ms", duration: "1h" } },
       },
       async (fake) => {
         await fake.command()
         await waitFor(() => fake.generated >= 1)
       },
     )
+  })
+
+  test("非法插件配置加载失败", async () => {
+    await expect(
+      createFake({ messages: [assistant(Date.now())], interval: "auto" }),
+    ).rejects.toThrow(/interval/)
   })
 
   test("开启时已经过期则命令失败，不 ping", async () => {
@@ -310,11 +312,8 @@ describe("warm-sessions", () => {
       {
         messages: [assistant(now - 40 * 60_000)],
         storage: shared,
-        model: {
-          providerID: "provider",
-          id: "model",
-          warmSessions: { interval: "25m", duration: "2h" },
-        },
+        model: { providerID: "provider", id: "model" },
+        models: { "provider/model": { interval: "25m", duration: "2h" } },
       },
       async (fake) => {
         await waitFor(() => fake.updates.some((update) => update.title === "☀️"))
@@ -339,11 +338,8 @@ describe("warm-sessions", () => {
       {
         messages: [assistant(now - 40 * 60_000)],
         storage: shared,
-        model: {
-          providerID: "provider",
-          id: "model",
-          warmSessions: { interval: "25m", duration: "2h" },
-        },
+        model: { providerID: "provider", id: "model" },
+        models: { "provider/model": { interval: "25m", duration: "2h" } },
       },
       async (fake) => {
         await expect(fake.command("keep-warm")).rejects.toThrow("缓存证据已过期")
