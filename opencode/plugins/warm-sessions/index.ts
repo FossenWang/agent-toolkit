@@ -9,7 +9,7 @@ import { Cause, Context, DateTime, Deferred, Effect, Fiber, Queue, Schema, Scope
 
 const DEFAULTS = {
   prompt: "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK",
-  interval: 8 * 60_000,
+  intervalMs: 8 * 60_000,
   durationMs: 180 * 60_000,
   /** 部分 miss 比例阈值；暂定值，待真实样本校准。 */
   minHitRate: 0.8,
@@ -26,30 +26,25 @@ const TIMER_GRACE_MS = 5_000
 
 // ------------------------------------------------------------------ 类型
 
-type WarmModelConfig = { intervalMs?: number; durationMs?: number }
+type WarmWindow = { durationMs: number; intervalMs: number }
 
-type WarmConfig = {
+type WarmModelConfig = Partial<WarmWindow>
+
+type WarmConfig = WarmWindow & {
   prompt: string
-  interval: number
-  durationMs: number
   minHitRate: number
   /** `providerID/modelID` -> 覆盖全局窗口。 */
   models: Record<string, WarmModelConfig>
 }
 
-type StoredState = {
-  enabled: boolean
-  /** 最后一次成功 ping 的时间锚点。 */
-  pingAnchorAt?: number
-}
+/** 会话状态的持久化子集。 */
+type StoredState = Pick<SessionState, "enabled" | "pingAnchorAt">
 
 type StopReason = "no_request" | "expired" | "idle" | "compacted" | "cache_miss" | "ping_failed"
 
 type PingMissLog = { read: number; total: number; hit: number; minHitRate: number }
 
 type PingResult = { kind: "warm" } | { kind: "stop"; reason: "no_request" | "cache_miss"; log?: PingMissLog }
-
-type WarmWindow = { durationMs: number; intervalMs: number }
 
 type IntervalSource = "model" | "global"
 
@@ -61,7 +56,7 @@ type SessionState = {
   enabled: boolean
   /** 最后一次成功 ping 的时间锚点；持久化。 */
   pingAnchorAt?: number
-  /** 最近一次有 usage 证据的真实请求时间锚点；从 context / 事件重建，不持久化。 */
+  /** 最近一次确认的请求锚点（Step.Streamed / 成功或带 usage 的 assistant）；乐观锚点失败时回退到这里。仅内存，不持久化。 */
   requestAnchorAt?: number
   /** 最近一次真实模型请求的 dispatch 时刻；Step.Started 写入。 */
   lastRequestAt?: number
@@ -206,7 +201,7 @@ export class WarmPlugin {
   /** 全局配置 + model 覆盖；只查插件 options，不依赖模型列表。 */
   resolveWindow(model: SessionInfo["model"]): WarmSettings {
     const local = model === undefined ? undefined : this.config.models[`${model.providerID}/${model.id}`]
-    const intervalMs = local?.intervalMs ?? this.config.interval
+    const intervalMs = local?.intervalMs ?? this.config.intervalMs
     const durationMs = local?.durationMs ?? this.config.durationMs
     const intervalSource: IntervalSource = local?.intervalMs === undefined ? "global" : "model"
     return { intervalMs, durationMs, intervalSource }
@@ -512,7 +507,7 @@ const evaluateWarmth = (
   grace: number,
 ): WarmthResult => {
   const requestAt = state.lastRequestAt ?? state.requestAnchorAt
-  if (state.requestAnchorAt === undefined || requestAt === undefined) {
+  if (requestAt === undefined) {
     return { kind: "stop", reason: "no_request" }
   }
   if (now >= requestAt + window.durationMs) return { kind: "stop", reason: "idle" }
@@ -582,35 +577,30 @@ function closeSession(session: WarmSession): WarmEffect<void> {
 
 // ------------------------------------------------------------------ 状态迁移
 
-type StateFacts = { enabled: boolean; pingAnchorAt?: number; requestAnchorAt?: number }
+type RequestAnchors = Pick<SessionState, "requestAnchorAt" | "lastRequestAt" | "requestStreaming">
 
-function setRequestStreaming(session: WarmSession, active: boolean): void {
-  session.state.requestStreaming = active
+function applyAnchors(state: SessionState, anchors: RequestAnchors): void {
+  state.requestAnchorAt = anchors.requestAnchorAt
+  state.lastRequestAt = anchors.lastRequestAt
+  state.requestStreaming = anchors.requestStreaming
 }
 
-function applyFacts(session: WarmSession, facts: StateFacts): void {
-  const { state } = session
-  state.enabled = facts.enabled
-  state.pingAnchorAt = facts.pingAnchorAt
-  state.requestAnchorAt = facts.requestAnchorAt
-  state.lastRequestAt = facts.requestAnchorAt
+function beginRequest(state: SessionState, at: number): void {
+  state.lastRequestAt = at
   state.stopped = false
-  setRequestStreaming(session, false)
-}
-
-function beginRequest(session: WarmSession, at: number): void {
-  session.state.lastRequestAt = at
-  setRequestStreaming(session, true)
+  state.requestStreaming = true
 }
 
 /** 请求体结束：tool 相位不单独建模，只是 requestStreaming = false。 */
-function endRequest(session: WarmSession): void {
-  setRequestStreaming(session, false)
+function endRequest(state: SessionState): void {
+  state.requestStreaming = false
 }
 
-function abandonRequest(session: WarmSession): void {
-  session.state.stopped = false
-  setRequestStreaming(session, false)
+function abandonRequest(state: SessionState): void {
+  // 丢弃本次 Step.Started 的乐观锚点，回退到最近一次确认的锚点。
+  state.lastRequestAt = state.requestAnchorAt
+  state.stopped = false
+  state.requestStreaming = false
 }
 
 function commitPing(session: WarmSession, at: number): void {
@@ -622,7 +612,7 @@ function commitPing(session: WarmSession, at: number): void {
 function markStopped(session: WarmSession): void {
   session.state.stopped = true
   session.ping = undefined
-  setRequestStreaming(session, false)
+  session.state.requestStreaming = false
 }
 
 function dropEvidence(session: WarmSession): void {
@@ -631,7 +621,7 @@ function dropEvidence(session: WarmSession): void {
   state.requestAnchorAt = undefined
   state.pingAnchorAt = undefined
   state.lastRequestAt = undefined
-  setRequestStreaming(session, false)
+  state.requestStreaming = false
 }
 
 function markDisabled(session: WarmSession): void {
@@ -640,7 +630,7 @@ function markDisabled(session: WarmSession): void {
   state.enabled = false
   state.lastRequestAt = undefined
   state.stopped = false
-  setRequestStreaming(session, false)
+  state.requestStreaming = false
 }
 
 // ------------------------------------------------------------------ I/O
@@ -874,23 +864,28 @@ function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unkn
     }
 
     const previous = yield* readStoredSafe(sessionID)
-    const plan = yield* planRestore(sessionID, previous, "enable")
-    if (plan.kind === "skip") return
+    const info = yield* warm.ctx.session.get({ sessionID: sid(sessionID) })
+    if (info.parentID) return
+    if (info.time.archived != null) {
+      return yield* Effect.fail(new Error("会话已归档，请先取消归档再开启保温"))
+    }
+    const anchors = yield* readRequestAnchorsSafe(sessionID)
 
-    const settings = warm.resolveWindow(plan.info.model)
+    const settings = warm.resolveWindow(info.model)
     const state: SessionState = {
       enabled: true,
       pingAnchorAt: previous?.pingAnchorAt,
-      requestAnchorAt: plan.requestAt,
-      lastRequestAt: plan.requestAt,
+      requestAnchorAt: undefined,
+      lastRequestAt: undefined,
       requestStreaming: false,
       stopped: false,
     }
+    applyAnchors(state, anchors)
     const verdict = evaluateWarmth(state, startedAt, settings, 0)
     if (verdict.kind === "stop") {
       yield* logInfo("enable_refused", {
         reason: verdict.reason,
-        requestAnchorAt: plan.requestAt,
+        requestAnchorAt: state.lastRequestAt ?? state.requestAnchorAt,
         pingAnchorAt: previous?.pingAnchorAt,
         intervalMs: settings.intervalMs,
         intervalSource: settings.intervalSource,
@@ -904,7 +899,7 @@ function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unkn
       ...(previous?.pingAnchorAt === undefined ? {} : { pingAnchorAt: previous.pingAnchorAt }),
     }
     yield* writeStored(sessionID, stored)
-    yield* activateSession(sessionID, stored, plan, startedAt, 0)
+    yield* activateSession(sessionID, stored, info, anchors, startedAt, 0)
   })
 }
 
@@ -933,8 +928,9 @@ function onStepStarted(event: EventOf<"step.started">): WarmEffect<void> {
     const warm = yield* WarmRuntime
     const session = warm.sessions.get(event.sessionId)
     if (session === undefined) return
-    beginRequest(session, event.at)
+    beginRequest(session.state, event.at)
     yield* clearTimer(session)
+    yield* syncTitle(session)
   })
 }
 
@@ -945,7 +941,7 @@ function onStepStreamed(event: EventOf<"step.streamed">): WarmEffect<void> {
     if (session === undefined) return
     const { state } = session
     const at = state.lastRequestAt
-    endRequest(session)
+    endRequest(state)
     // 响应体结束即视为请求完成：锚点、排期和标题都在这里确定，不等 Ended。
     if (at === undefined) {
       yield* syncTitle(session)
@@ -967,7 +963,7 @@ function onStepFailed(event: EventOf<"step.failed">): WarmEffect<void> {
     // 见过 Streamed：请求已完成，失败发生在 tool 相位，不改变保温状态。
     if (!state.requestStreaming) return
 
-    abandonRequest(session)
+    abandonRequest(state)
     yield* resume(session, event.at)
     yield* syncTitle(session)
   })
@@ -1130,30 +1126,60 @@ const handlers: HandlerTable = {
 
 // ------------------------------------------------------------------ 适配器
 
-/** 读 context，返回最近一条带有效 tokens 的 assistant 的 dispatch 时间。 */
-function readRequestAt(sessionID: string): WarmEffect<number | undefined, unknown> {
+/** 读 context，返回最近有效锚点和最近确认锚点。
+ * - latest：倒序找到的第一条有效请求，可能是 Step.Started 的乐观锚点；
+ * - confirmedAt：最近一条确认有缓存的请求时间，用于乐观锚点失败后回退。
+ * 失败且无 usage 的历史请求跳过；成功请求（即使无 usage）和有 usage 的请求都算确认锚点。 */
+function readRequestAnchors(sessionID: string): WarmEffect<RequestAnchors, unknown> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
     const messages = yield* warm.ctx.session.context({ sessionID: sid(sessionID) })
+    let lastRequestAt: number | undefined
+    let requestStreaming: boolean | undefined
+    let confirmedAt: number | undefined
+
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const message = messages[index]
-      if (message?.type !== "assistant" || message.tokens == null) continue
+      if (message?.type !== "assistant") continue
 
-      const total = message.tokens.input + message.tokens.cache.read + message.tokens.cache.write
-      if (total <= 0) continue
+      const at = DateTime.toEpochMillis(message.time.created)
+      const hasUsage = message.tokens != null && usageTotal(message.tokens) > 0
+      const failed = message.error !== undefined || message.finish === "error"
+      if (!hasUsage && failed) continue
 
-      return DateTime.toEpochMillis(message.time.created)
+      const streaming =
+        !hasUsage && message.time.completed === undefined && message.time.streamed === undefined
+
+      if (lastRequestAt === undefined) {
+        lastRequestAt = at
+        requestStreaming = streaming
+        if (!streaming) {
+          confirmedAt = at
+          break
+        }
+        continue
+      }
+
+      // lastRequestAt 是乐观锚点时，继续找更早的确认锚点作为回退。
+      if (!streaming) {
+        confirmedAt = at
+        break
+      }
     }
 
-    return undefined
+    return {
+      ...(confirmedAt === undefined ? {} : { requestAnchorAt: confirmedAt }),
+      ...(lastRequestAt === undefined ? {} : { lastRequestAt }),
+      requestStreaming: requestStreaming ?? false,
+    }
   })
 }
 
 /** 读锚点失败只记日志；调用方按“没有锚点”处理。 */
-function readRequestAtSafe(sessionID: string): WarmEffect<number | undefined> {
-  return readRequestAt(sessionID).pipe(
+function readRequestAnchorsSafe(sessionID: string): WarmEffect<RequestAnchors> {
+  return readRequestAnchors(sessionID).pipe(
     Effect.catchCause((cause) =>
-      logInfo("context_read_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(Effect.as(undefined)),
+      logInfo("context_read_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(Effect.as({ requestStreaming: false })),
     ),
   )
 }
@@ -1162,64 +1188,6 @@ const isSessionMissing = (error: unknown): boolean => {
   if (typeof error !== "object" || error === null) return false
   const record = error as Record<string, unknown>
   return record._tag === "Session.NotFoundError" || record.name === "SessionNotFoundError"
-}
-
-type RestoreMode = "restore" | "enable"
-
-type RestorePlan =
-  | { kind: "ready"; info: SessionInfo; requestAt?: number }
-  | { kind: "skip" }
-
-type ReadyRestorePlan = Extract<RestorePlan, { kind: "ready" }>
-
-/** enable 与 restore 共用的读取/资格判断；两种入口的失败策略集中在 mode 分支。 */
-function planRestore(sessionID: string, stored: StoredState | undefined, mode: "restore"): WarmEffect<RestorePlan>
-function planRestore(sessionID: string, stored: StoredState | undefined, mode: "enable"): WarmEffect<RestorePlan, unknown>
-function planRestore(
-  sessionID: string,
-  stored: StoredState | undefined,
-  mode: RestoreMode,
-): WarmEffect<RestorePlan, unknown> {
-  return Effect.gen(function* () {
-    const warm = yield* WarmRuntime
-    const get = warm.ctx.session.get({ sessionID: sid(sessionID) })
-    const info =
-      mode === "restore"
-        ? yield* get.pipe(
-            Effect.catchCause((cause) => Effect.gen(restoreGetFailureFlow.bind(null, sessionID, cause))),
-          )
-        : yield* get
-    if (info === undefined || info.parentID) return { kind: "skip" } as const
-
-    if (mode === "restore" && !warm.sameLocation(info)) {
-      yield* logInfo("restore_skipped", { sessionID, reason: "location", session: info.location.directory })
-      return { kind: "skip" } as const
-    }
-
-    if (info.time.archived != null) {
-      if (mode === "enable") {
-        return yield* Effect.fail(new Error("会话已归档，请先取消归档再开启保温"))
-      }
-      yield* settleDisabled(sessionID, stored?.pingAnchorAt).pipe(
-        Effect.catchCause((cause) =>
-          logInfo("restore_archive_settle_failed", { sessionID, error: String(Cause.squash(cause)) }),
-        ),
-      )
-      return { kind: "skip" } as const
-    }
-
-    const requestAt =
-      mode === "enable"
-        ? yield* readRequestAtSafe(sessionID)
-        : yield* readRequestAt(sessionID).pipe(
-            Effect.catchCause((cause) =>
-              logInfo("restore_context_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(Effect.as(null)),
-            ),
-          )
-    if (requestAt === null) return { kind: "skip" } as const
-
-    return { kind: "ready", info, requestAt } as const
-  })
 }
 
 function* restoreGetFailureFlow(sessionID: string, cause: Cause.Cause<unknown>) {
@@ -1233,25 +1201,25 @@ function* restoreGetFailureFlow(sessionID: string, cause: Cause.Cause<unknown>) 
   return undefined
 }
 
-/** 创建或复用会话，应用计划中的事实并恢复排期。 */
+/** 创建或复用会话，应用存储事实与 context 锚点并恢复排期。 */
 function activateSession(
   sessionID: string,
   stored: StoredState,
-  plan: ReadyRestorePlan,
+  info: SessionInfo,
+  anchors: RequestAnchors,
   now: number,
   grace: number,
 ): WarmEffect<WarmSession> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
-    const settings = warm.resolveWindow(plan.info.model)
+    const settings = warm.resolveWindow(info.model)
     const session = warm.sessions.get(sessionID) ?? (yield* createSession(sessionID, stored, settings))
     session.settings = settings
-    session.model = plan.info.model
-    applyFacts(session, {
-      enabled: stored.enabled,
-      pingAnchorAt: stored.pingAnchorAt,
-      requestAnchorAt: plan.requestAt,
-    })
+    session.model = info.model
+    session.state.enabled = stored.enabled
+    session.state.pingAnchorAt = stored.pingAnchorAt
+    session.state.stopped = false
+    applyAnchors(session.state, anchors)
     if (session.state.enabled) {
       yield* resume(session, now, grace)
       yield* syncTitle(session)
@@ -1267,10 +1235,31 @@ function restoreSession(sessionID: string, stored: StoredState): WarmEffect<Warm
     const existing = warm.sessions.get(sessionID)
     if (existing !== undefined) return existing
 
-    const plan = yield* planRestore(sessionID, stored, "restore")
-    if (plan.kind === "skip" || warm.draining) return undefined
+    const info = yield* warm.ctx.session.get({ sessionID: sid(sessionID) }).pipe(
+      Effect.catchCause((cause) => Effect.gen(restoreGetFailureFlow.bind(null, sessionID, cause))),
+    )
+    if (info === undefined || info.parentID) return undefined
+    if (!warm.sameLocation(info)) {
+      yield* logInfo("restore_skipped", { sessionID, reason: "location", session: info.location.directory })
+      return undefined
+    }
+    if (info.time.archived != null) {
+      yield* settleDisabled(sessionID, stored.pingAnchorAt).pipe(
+        Effect.catchCause((cause) =>
+          logInfo("restore_archive_settle_failed", { sessionID, error: String(Cause.squash(cause)) }),
+        ),
+      )
+      return undefined
+    }
 
-    return yield* activateSession(sessionID, stored, plan, Date.now(), TIMER_GRACE_MS)
+    const anchors = yield* readRequestAnchors(sessionID).pipe(
+      Effect.catchCause((cause) =>
+        logInfo("restore_context_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(Effect.as(null)),
+      ),
+    )
+    if (anchors === null || warm.draining) return undefined
+
+    return yield* activateSession(sessionID, stored, info, anchors, Date.now(), TIMER_GRACE_MS)
   })
 }
 
@@ -1423,7 +1412,7 @@ function readConfig(options: Readonly<Record<string, unknown>> | undefined): War
 
   return {
     prompt: raw.prompt ?? DEFAULTS.prompt,
-    interval: toMs(raw.interval) ?? DEFAULTS.interval,
+    intervalMs: toMs(raw.interval) ?? DEFAULTS.intervalMs,
     durationMs: toMs(raw.duration) ?? DEFAULTS.durationMs,
     minHitRate: raw.minHitRate ?? DEFAULTS.minHitRate,
     models,

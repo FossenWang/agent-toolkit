@@ -156,7 +156,7 @@ type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 
 事实读取失败就不创建；没有占位、没有 hydrate、没有重试。
 
-enable 与 restore 共用 `planRestore` 读取会话事实并判断资格，再共用 `activateSession` 创建/复用会话、应用锚点、排期和更新标题；两种入口的差异只在存储写入与失败策略。
+enable 与 restore 各自读取会话事实并判断资格，再共用 `activateSession` 创建/复用会话、应用锚点、排期和更新标题。
 
 ### 每会话串行
 
@@ -312,9 +312,9 @@ session:<sessionID> -> {
 | --- | --- | --- |
 | `enabled` | 用户意图 | 是 |
 | `pingAnchorAt` | 最后一次成功 ping 的时间锚点 | 是 |
-| `requestAnchorAt` | 最近一次响应体结束（`Streamed`）的真实请求 dispatch 时间；恢复时从 context tokens 重建 | 否，从 context 重建 / 事件更新 |
-| `lastRequestAt` | 最近一次真实模型请求的 dispatch 时刻 | 否 |
-| `requestStreaming` | 响应体是否正在流式返回（`Step.Started` → `Step.Streamed`）；tool 相位不单独建模 | 否 |
+| `requestAnchorAt` | 最近一次确认的真实请求 dispatch 时间（`Streamed` / 已 streamed 的进行中请求 / 恢复确认锚点）；失败时作为回退锚点 | 否，从 context 重建 / 事件更新 |
+| `lastRequestAt` | 最近一次真实模型请求的 dispatch 时刻（`Step.Started` 写入）；进行中作为有效乐观锚点，失败时回退到 `requestAnchorAt` | 否 |
+| `requestStreaming` | 响应体是否正在流式返回（`Step.Started` → `Step.Streamed`）；enable 从 context 未完成 assistant 推断；tool 相位不单独建模 | 否 |
 | `stopped` | 是否已停止保温（停止原因只进日志） | 否，仅用于推导标题标记 |
 | `appliedMark` | 上次成功写入的标题标记 | 否，仅内存 |
 

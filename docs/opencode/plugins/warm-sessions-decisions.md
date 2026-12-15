@@ -10,8 +10,8 @@
 
 ### 保温语义
 
-- **保温对象是缓存，不是成功请求**：运行期以 `Step.Streamed` 作为请求完成和缓存写入的证据，不要求 usage；首 token 前失败不算。恢复时以 `session.context` 的 tokens 作为锚点来源。
-- **失败按是否见过 `Streamed` 分流**：见过就是请求已完成后的 tool 相位失败，不改变保温状态；没见过就按现有锚点重新评估，不建立新锚点。首 token 前的失败仍沿用自身 dispatch 做基线，与官方 warming 在请求开始时重启 loop 的语义一致。
+- **保温对象是缓存，不是成功请求**：`Step.Started.started`（dispatch）即视为有效锚点，不要求 usage；失败请求可能补发 `Step.Started + Step.Failed`，配对事件很快到达，`Step.Failed` 会立即清除这次乐观锚点。`Step.Streamed` 作为请求体结束的确认。恢复时从 `session.context` 倒序找最近有效请求和最近确认锚点：有 usage 或成功完成（成功请求无 usage 也有效）的是确认锚点，失败且无 usage 的跳过；乐观锚点失败后回退到确认锚点。
+- **失败按是否见过 `Streamed` 分流**：见过就是请求已完成后的 tool 相位失败，不改变保温状态；没见过就清除本次 `Step.Started` 的乐观锚点，回退到最近确认的 `requestAnchorAt` 重新评估，没有确认锚点则按 `no_request` 停止。
 - **只处理顶层会话，默认关闭，`/keep-warm` 显式开启**：避免子会话和批量成本，用户显式付费。
 - **锚点只保存时间戳**：排期只需要时间；`session.context` 是事实来源，不持久化 usage 明细。
 - **ping 命中率用 ping 自身 usage**：避免用上一发 anchor 做分母造成 stale；`minHitRate=0.8` 仍是暂定值，待真实样本校准。
@@ -21,9 +21,9 @@
 
 ### 事件与队列
 
-- **移除 session hooks，请求生命周期用 `Step.*`**：context hook 的 message 转换是 O(history)，step 事件已经足够；`Step.Started.started` 作为 dispatch 时间。
+- **移除 session hooks，请求生命周期用 `Step.*`**：context hook 的 message 转换是 O(history)，step 事件已经足够；`Step.Started.started` 作为 dispatch 时间和有效锚点，失败时由 `Step.Failed` 清除。
 - **`Step.Streamed` 作为请求体结束，tool 相位不单独建模**：长工具 / question 期间要允许 ping；状态只保留 `requestStreaming`。
-- **pre-token 窗口接受为已知边界**：`dispatch → Step.Started` 之间不额外建模。dispatch 不是缓存证据（运行期以 `Streamed` 为准），请求可能失败；此时 timer 到期仍照常 ping，作为保住旧前缀缓存的保险，避免请求失败时旧链到期、后续全冷。若以后要严格抑制并发 ping，需要先有可靠的 dispatch 信号，并接受“请求失败就丢旧链”的风险。
+- **pre-token 窗口接受为已知边界**：`dispatch → Step.Started` 之间不额外建模；`Step.Started` 到达后立即成为有效锚点，若请求失败由随后到达的 `Step.Failed` 立即清除。timer 到期仍照常 ping，作为保住旧前缀缓存的保险，避免请求失败时旧链到期、后续全冷。
 - **去掉全局入口层 `incoming` / `route` / `busy` / hold**：全局 hold 会卡住旧实例和其他 location，导致 off 丢失和跨实例干扰。
 - **每个插件实例直接持有队列状态，`WarmSession` 不引用队列**：队列按 session 串行化本实例的事件；`session.moved` 时源实例和目标实例各自处理，不转移队列，也不需要全局 `warms` 注册表。
 - **`WarmRuntime` 用 `Context.Service` 注入实例依赖**：业务函数通过 R 类型声明 `WarmRuntime`，在 `setup` 边界一次 provide；命令 executor 由 OpenCode 在 setup Effect 之外调用，`activateFlow` 内创建 `executeIntent` 闭包，命令执行时用 `Effect.provideService` 补 `WarmRuntime`。避免用 `provideContext` 替换整个 Context。

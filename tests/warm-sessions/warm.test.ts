@@ -20,6 +20,31 @@ const assistant = (created: number, tokens: typeof usage | null = usage) => ({
 
 type Anchor = number
 
+const openAssistant = (
+  created: number,
+  options: {
+    streamed?: number
+    completed?: number
+    tokens?: typeof usage | null
+    finish?: string
+    error?: unknown
+  } = {},
+) => ({
+  id: `msg_${created}`,
+  type: "assistant",
+  time: {
+    created: DateTime.makeUnsafe(created),
+    ...(options.streamed === undefined ? {} : { streamed: DateTime.makeUnsafe(options.streamed) }),
+    ...(options.completed === undefined ? {} : { completed: DateTime.makeUnsafe(options.completed) }),
+  },
+  tokens: options.tokens ?? null,
+  ...(options.finish === undefined ? {} : { finish: options.finish }),
+  ...(options.error === undefined ? {} : { error: options.error }),
+  content: [],
+  agent: "build",
+  model: { id: "model", providerID: "provider" },
+})
+
 const anchorOf = (at: number): Anchor => at
 
 const stored = async (fake: Awaited<ReturnType<typeof createFake>>) => {
@@ -393,7 +418,7 @@ describe("warm-sessions", () => {
     })
   })
 
-  test("首 token 前失败不刷新锚点", async () => {
+  test("首 token 前的失败会清除 Step.Started 的乐观锚点", async () => {
     await withFake(
       {
         messages: [],
@@ -405,11 +430,131 @@ describe("warm-sessions", () => {
         await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
 
         await stepStarted(fake)
+        await waitFor(() => fake.title === "☀️ Test")
+
         await stepFailed(fake)
+        await waitFor(() => fake.title === "💤 Test")
 
         await Bun.sleep(100)
         expect(fake.generated).toBe(0)
-        expect(fake.updates.some((update) => update.title === "☀️ Test")).toBe(false)
+      },
+    )
+  })
+
+  test("请求进行中可开启保温，Step.Streamed 后继续排期并 ping", async () => {
+    const created = Date.now()
+    await withFake(
+      { messages: [openAssistant(created)], interval: "30ms", duration: "1h" },
+      async (fake) => {
+        await fake.command()
+        await waitFor(async () => (await stored(fake))?.enabled === true)
+        await waitFor(() => fake.title === "☀️ Test")
+
+        await stepStreamed(fake)
+        await waitFor(() => fake.generated >= 1)
+      },
+    )
+  })
+
+  test("请求进行中开启后 pre-token 失败会清除锚点并停止", async () => {
+    const created = Date.now()
+    await withFake(
+      { messages: [openAssistant(created)], interval: "1h", duration: "2h" },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "☀️ Test")
+
+        await stepFailed(fake)
+        await waitFor(() => fake.title === "💤 Test")
+        await Bun.sleep(80)
+        expect(fake.generated).toBe(0)
+      },
+    )
+  })
+
+  test("已 Streamed 的进行中请求视为确认锚点，tool 失败不停止", async () => {
+    const created = Date.now()
+    await withFake(
+      { messages: [openAssistant(created, { streamed: created + 10 })], interval: "30ms", duration: "1h" },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "☀️ Test")
+
+        await stepFailed(fake)
+        await waitFor(() => fake.generated >= 1)
+        expect(fake.title).toBe("☀️ Test")
+      },
+    )
+  })
+
+  test("context 中已完成但无 tokens 的失败请求跳过，继续找更早锚点", async () => {
+    const created = Date.now()
+    const old = created - 1000
+    await withFake(
+      {
+        messages: [
+          assistant(old),
+          openAssistant(created, { completed: created + 10, finish: "error", error: { type: "provider" } }),
+        ],
+        interval: "1h",
+        duration: "2h",
+      },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "☀️ Test")
+      },
+    )
+  })
+
+  test("进行中请求失败后回退到更早的确认锚点", async () => {
+    const now = Date.now()
+    const old = now - 50
+    await withFake(
+      {
+        messages: [assistant(old), openAssistant(now)],
+        interval: "200ms",
+        duration: "2h",
+      },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "☀️ Test")
+
+        await stepFailed(fake)
+        await waitFor(() => fake.generated >= 1)
+        expect(fake.title).toBe("☀️ Test")
+      },
+    )
+  })
+
+  test("context 中已完成成功的请求即使无 tokens 也是有效锚点", async () => {
+    const created = Date.now()
+    await withFake(
+      { messages: [openAssistant(created, { completed: created + 10, finish: "stop" })], interval: "1h", duration: "2h" },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "☀️ Test")
+      },
+    )
+  })
+
+  test("context 中失败的请求如果有 usage 仍作为有效锚点", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [
+          openAssistant(created, {
+            completed: created + 10,
+            finish: "error",
+            error: { type: "provider" },
+            tokens: usage,
+          }),
+        ],
+        interval: "1h",
+        duration: "2h",
+      },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "☀️ Test")
       },
     )
   })

@@ -39,7 +39,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 
 保温对象是**当前前缀缓存**，不是请求。请求只是缓存写入的载体。
 
-- **缓存锚点（anchor）**：一次缓存写入的时间证据。运行期以响应体结束（`Step.Streamed`）作为真实请求完成的证据；恢复时从 `session.context` 的 tokens 推断。prompt usage 不参与请求锚点的判断，只用于 ping 命中率。
+- **缓存锚点（anchor）**：一次缓存写入的时间证据。`Step.Started.started`（dispatch）即视为有效锚点；失败请求的补发 `Step.Started + Step.Failed` 会由 `Step.Failed` 立即清除该乐观锚点。`Step.Streamed` 确认请求体结束。恢复时从 `session.context` 的 assistant 倒序找两个锚点：最近有效请求（可能是 `Step.Started` 乐观锚点）和更早/同级最近确认锚点；失败且无 usage 的跳过，有 usage 或成功完成（即使无 usage）的算确认锚点。乐观锚点失败后回退到确认锚点。prompt usage 不参与请求锚点的判断，只用于 ping 命中率。
 - **缓存寿命**：等于配置的 ping 间隔（默认 8 分钟）。时间基准取 `max(最近真实请求 dispatch, 最近 ping.at)`。
 - **缓存存活**：`now < 时间基准 + 缓存寿命`。
 - **保温窗口（`duration`）**：默认 180 分钟，可被模型级配置覆盖；从最近一次真实请求的 dispatch 算，ping 不延长。时间到即停，即使缓存还活着。
@@ -119,15 +119,15 @@ timer fiber 到期后只做一次 `warm.emit({ type: "timer.fired", ... })`，�
 
 运行期按 step 事件迁移，不再使用 `context` hook：
 
-- `Step.Started`：记录 `lastRequestAt = started`（dispatch 时刻），`requestStreaming = true`，取消当前 timer。它可能在首个输出时发，也可能在失败结算/stream 结束时补发；因此 pre-token 失败不会取消 timer。
-- `Step.Streamed`：响应体结束，请求完成。`requestStreaming = false`，`requestAnchorAt = lastRequestAt`，清 `stopped`，按 `lastRequestAt + interval` 排下一发，并把标题切到 ☀️。tool 相位不单独建模，长工具期间到期即可 ping。**这是保温状态真正启动/恢复的时点。**
+- `Step.Started`：`started` 是 dispatch 时刻，立即成为有效锚点（`lastRequestAt = started`，`requestStreaming = true`，`stopped = false`），取消当前 timer 并同步标题。它可能在首个输出时发，也可能在失败结算时和 `Step.Failed` 成对补发；后者会很快清除这个乐观锚点。
+- `Step.Streamed`：响应体结束，请求完成。`requestStreaming = false`，`requestAnchorAt = lastRequestAt`，按 `lastRequestAt + interval` 排下一发，并把标题切到 ☀️。tool 相位不单独建模，长工具期间到期即可 ping。
 - `Step.Ended`：只提供 usage；不参与锚点、排期或标题。
 - `Step.Failed`：
   - 见过 `Streamed`：请求已经完成，失败发生在 tool 相位，不改变保温状态；
-  - 没见过 `Streamed`：首 token 前失败，没有新的缓存证据；清请求状态后按现有时间锚点重新评估，标题只在最终状态变化时更新。
+  - 没见过 `Streamed`：首 token 前失败，清除本次 `Step.Started` 的乐观锚点，回退到最近确认的 `requestAnchorAt` 重新评估；没有确认锚点就进入 Stopped(`no_request`)。
 - 重试复用同一个 assistant message ID；每次 `Step.Started` 都覆盖 `lastRequestAt`，最终以最后一次 `Streamed` 为准。
 
-请求是否算缓存证据只看 `Step.Streamed`，不要求 usage；首 token 前失败没有证据。
+请求是否继续保温以 `Step.Started` 的乐观锚点为准，`Step.Streamed` 负责确认；失败请求的 `Step.Failed` 会立即清除无效锚点。
 
 ### compaction
 
@@ -186,7 +186,7 @@ ping 前只看时间，因为此时还没有新的 usage；任一条件不满足
 
 模型响应体仍在流式返回（`requestStreaming`）时 timer 到期直接丢弃；`Step.Streamed` 会重新排，首 token 前的 `Step.Failed` 会重新评估。tool 相位不拦截 ping。
 
-注意 `Step.Started` 要等首个输出才发布：dispatch 后、首 token 之前 timer 到期不会丢弃，按旧锚点照常 ping。dispatch 不是缓存证据（运行期以 `Step.Streamed` 为完成证据），这次 ping 是请求最终失败时保住旧前缀的保险；请求完成（`Streamed`）后由它自己的 dispatch 锚点续排，并与 ping 锚点取更晚者。
+注意 `Step.Started` 要等首个输出才发布：dispatch 后、首 token 之前 timer 到期不会丢弃，按旧锚点照常 ping。`Step.Started` 到达后立即成为有效锚点；请求最终失败时由 `Step.Failed` 清除这次乐观锚点并回退旧锚点，这次 ping 是保住旧前缀缓存的保险；请求完成后由它自己的 dispatch 锚点续排，并与 ping 锚点取更晚者。
 
 ping 成功时不走时间判断：旧锚点按定义已经到间隔边界，再拿它判断会误杀刚刚被证明存活的缓存。成功只更新 ping 锚点并直接排下一次。
 
@@ -291,15 +291,15 @@ miss = hit < minHitRate
 - compaction 后停止，等下一条真实请求。
 - 重启后从会话事实重新评估；tombstone 能在缓存仍存活时恢复。
 - `/stop-warm` 保留 tombstone；归档等于 Off；删除会清理。
-- 请求完成由 `Step.Streamed` 标记：立刻确立锚点、清 `stopped`、排下一发并切标题；`Step.Ended` 只提供 usage。
+- `Step.Started` 立即确立乐观锚点、清 `stopped` 并切标题；`Step.Streamed` 确认锚点并排下一发；`Step.Ended` 只提供 usage。
 - `requestStreaming` 时 timer 到期直接丢弃，由 step 结束事件重新排；tool 相位不特殊处理。
-- `Step.Streamed` 后请求即视为完成，不依赖 usage；首 token 前失败不建立新锚点。
+- `Step.Streamed` 后请求视为确认完成，不依赖 usage；首 token 前失败由 `Step.Failed` 清除本次 `Step.Started` 的乐观锚点。
 - ping 命中率使用 ping 自身 usage；结果是否有效按 `event.at` 与 `lastRequestAt` 的先后判断，不再依赖上一发 anchor。
 - 只处理顶层会话。
 - 同一实例内同一会话的事件按 FIFO 串行处理；操作事件内的 I/O 属于该操作；ping 的 `generate` 不占队列，由 warm 的在途工作集合跟踪，drain 时等它落地；不同会话、不同实例互不阻塞。
 - 命令等待 intent handler 完成：校验失败回传给命令，成功时 timer 已排好；会话关闭后，已在队列里的 intent 事件仍会执行并结算 `reply`。
 - 命令关闭和归档都走 `deactivate` + `closeSession`；旧 ping 结果带状态版本，重排后不会污染新状态。
-- `step.started` 不刷新锚点；`step.streamed` 确定锚点与排期；首 token 前的 `step.failed` 只重新评估，不建立新锚点。
+- `step.started` 立即成为有效锚点并清 `stopped`；`step.failed` 清除本次 started 的乐观锚点并回退到确认锚点；`step.streamed` 确认锚点。
 - 新实例 setup 时接管同 directory 的旧实例；旧实例 drain 完队列和在途 ping 后才被关闭；交接期间的旧实例写由新实例 reconcile。
 - 交接期间到期的 ping 由新实例在 restore 后补发，不漏保温；普通 restart 也使用 5s grace。
 - 命令在订阅之前注册，handoff 期间保持可见；调用由 `Plugin.awaitActivation` 保证在 restore 之后执行。

@@ -98,7 +98,7 @@ off 后标题：warm-real-deepseek（标记移除）
 ### 2026-12-13 结构与依赖注入重构
 
 - 队列状态改为插件实例独占，删除事件 `warmId` 和全局 `warms` 注册表。
-- `WarmRuntime` 通过 `Context.Service` 注入，enable / restore 共用 `planRestore`。
+- `WarmRuntime` 通过 `Context.Service` 注入，enable / restore 各自读取资格与锚点，共用 `activateSession`。
 - 自动化验证：`bun test tests/warm-sessions`、`bun run typecheck`、`bun run typecheck:tsc`。
 - 本轮未重跑真机；reload / move 的真实 provider 行为仍按下方未验证项跟踪。
 
