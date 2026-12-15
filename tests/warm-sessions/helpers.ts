@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { Cause, Effect, Exit, Logger, Queue, References, Scope, Stream } from "effect"
+import { Cause, DateTime, Effect, Exit, Logger, Queue, References, Scope, Stream } from "effect"
 import { setup } from "../../opencode/plugins/warm-sessions/index.ts"
 
 export type Ctx = Parameters<typeof setup>[0]
@@ -16,7 +16,7 @@ export type Usage = {
 export type FakeOptions = {
   messages?: any[]
   usage?: Usage
-  title?: string
+  title?: string | null
   interval?: string
   duration?: string
   getThrows?: boolean
@@ -108,7 +108,9 @@ export const createFake = async (options: FakeOptions = {}) => {
   const updates: { sessionID: string; title?: string }[] = []
   let generated = 0
   let gets = 0
-  let title = options.title
+  let sessionGetError = options.getError
+  let titleUpdateError: unknown
+  let title = options.title === undefined ? "Test" : (options.title ?? undefined)
 
   let sessionLocation = options.sessionLocation ?? options.location ?? "/project"
 
@@ -116,8 +118,8 @@ export const createFake = async (options: FakeOptions = {}) => {
     id: "ses_test",
     parentID: options.parentID,
     time: {
-      created: 0,
-      updated: 0,
+      created: DateTime.makeUnsafe(0),
+      updated: DateTime.makeUnsafe(0),
       ...(options.busy === undefined ? {} : { busy: options.busy }),
       ...(options.archived === undefined ? {} : { archived: options.archived }),
     },
@@ -134,7 +136,7 @@ export const createFake = async (options: FakeOptions = {}) => {
         gets += 1
         if (options.getDelayMs) yield* Effect.sleep(options.getDelayMs)
         if (options.getThrows) return yield* Effect.fail(new Error("Session not found"))
-        if (options.getError !== undefined) return yield* Effect.fail(options.getError)
+        if (sessionGetError !== undefined) return yield* Effect.fail(sessionGetError)
         return { ...info, title }
       }),
     context: (_input: { sessionID: string }) => Effect.sync(() => options.messages ?? []),
@@ -149,11 +151,13 @@ export const createFake = async (options: FakeOptions = {}) => {
           cost: 0,
         }
       }),
-    update: (input: { sessionID: string; title?: string }) =>
-      Effect.sync(() => {
+    update: (input: { sessionID: string; title?: string }) => {
+      if (titleUpdateError !== undefined) return Effect.fail(titleUpdateError)
+      return Effect.sync(() => {
         updates.push(input)
         if (input.title !== undefined) title = input.title
-      }),
+      })
+    },
   }
 
   const fake = {
@@ -257,6 +261,18 @@ export const createFake = async (options: FakeOptions = {}) => {
     setSessionLocation: (directory: string) => {
       sessionLocation = directory
       info.location.directory = directory
+    },
+    setTitle: (next: string | undefined) => {
+      title = next
+    },
+    setGetError: (error: unknown) => {
+      sessionGetError = error
+    },
+    setTitleUpdateError: (error: unknown) => {
+      titleUpdateError = error
+    },
+    get title() {
+      return title
     },
     get getCount() {
       return gets

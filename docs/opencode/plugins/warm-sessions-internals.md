@@ -38,7 +38,7 @@
 | `EventDraft` | `EventScope & payload`，`warm.emit` 的入参 |
 | `Event` | `{ id, sessionId, at } & payload` |
 | `SessionQueue` | 按 `sessionID` 的 FIFO：`events`（Effect `Queue<Event, Cause.Done>`）+ `worker` fiber + `ping`（最近一次 ping 的 fiber）；由实例的 `queues` 持有 |
-| `WarmSession` | `state` + timer（fiber + 身份 token）+ ping 身份 token；会话存在与否只看 `sessions` 里是否还有同一个对象 |
+| `WarmSession` | `state` + timer（fiber + 身份 token）+ ping 身份 token + `appliedMark`（上次成功写入的标题标记，仅内存）；会话存在与否只看 `sessions` 里是否还有同一个对象 |
 | `warm.bind(scope)` | 绑定路由字段（`sessionId` / 可选 `at`），返回 `(payload) => WarmEffect<void>`；`at` 缺省由 `warm.emit` 补 `Date.now()` |
 | `emitIntent` | 命令侧：给 `intent.*` payload 塞入 `reply` Deferred，返回可等待的 Effect |
 | `Handler<E>` | 事件 handler 类型：`(event: E) => Effect<void, unknown, WarmRuntime>` |
@@ -60,6 +60,7 @@ type Event = {
 ```text
 intent.enable / intent.disable                     // 操作：payload 带 reply Deferred
 session.archived / session.deleted / session.moved // 生命周期：操作
+title.changed      // session.renamed 适配器 -> 强制标题同步（仅已管理会话）
 step.started                                       // Step.Started：dispatch / assistant step 开始
 step.streamed                                      // Step.Streamed：响应体结束，tool 仍在跑
 step.ended                                         // Step.Ended：step 结束，带 usage
@@ -74,6 +75,7 @@ ping.succeeded / ping.failed
 - 队列显式创建：`createSession`、命令发 intent 前、生命周期事件适配器调用 `warm.ensureQueue`。
 - 外部事实由适配器准入：本实例已接管该会话，或处于 setup 缓冲期，才写入队列；没有 runtime 的会话不再接收新的外部事实。
 - 生命周期事件也进入会话队列，由 handler 统一处理，不再直接调用适配器函数；它们先 `warm.ensureQueue`，没有 runtime 也能执行。
+- `session.renamed` 只对 `warm.sessions` 已存在的会话投递 `title.changed`，不创建队列。
 - `warm.emit` 负责补齐 `at` 和 `id`，id 只用于日志和排障，不做去重。
 - setup 期间 `warm.emit` 写入实例的 `pending`；`warm.flushPending` 之后才进入队列。
 - 会话关闭后，已经入队的内部事件（timer / ping / intent）和已排队事实继续处理；只有之后到达的外部事实在适配器入口被拒绝。
@@ -112,7 +114,7 @@ type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 
 ### 日志
 
-- 事件名保持不变：`ping`、`stop`、`schedule`、`enable`、`disable`、`takeover`、`drain_done`、`storage_read_failed`、`title_failed`、`handler_failed` 等；
+- 事件名保持不变：`ping`、`stop`、`schedule`、`enable`、`disable`、`takeover`、`drain_done`、`storage_read_failed`、`title_read_failed`、`title_write_failed`、`handler_failed` 等；
 - 日志用 `Effect.logInfo(event, fields)` / `Effect.logDebug(event, fields)`：事件名是 message，细节放在字段里，便于在 `opencode.log` 中按字段 grep；不再把数组当 message；
 - 所有日志带 `plugin: "warm-sessions"` annotation，handler 内再加 `sessionID`；
 - 逐事件日志用 `logDebug`，`Info` 保留 enable / off / stop / 交接 / 错误；ping 用 Info。
@@ -314,5 +316,6 @@ session:<sessionID> -> {
 | `lastRequestAt` | 最近一次真实模型请求的 dispatch 时刻 | 否 |
 | `requestStreaming` | 响应体是否正在流式返回（`Step.Started` → `Step.Streamed`）；tool 相位不单独建模 | 否 |
 | `stopped` | 是否已停止保温（停止原因只进日志） | 否，仅用于推导标题标记 |
+| `appliedMark` | 上次成功写入的标题标记 | 否，仅内存 |
 
 timer / ping 的过期判断不使用状态字段，直接比较事件携带的 fiber 与会话上的 `timer` / `ping`。

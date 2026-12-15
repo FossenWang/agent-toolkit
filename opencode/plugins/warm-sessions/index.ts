@@ -19,6 +19,7 @@ const SESSION_PREFIX = "session:"
 const WARM_MARK = "☀️"
 const STOP_MARK = "💤"
 const MARKS = /^(?:☀️|💤)\s*/
+type TitleMark = typeof WARM_MARK | typeof STOP_MARK
 const SCAN_LIMIT = 100
 /** timer 晚触发一点不算缓存已死；只有明显超过寿命才停。 */
 const TIMER_GRACE_MS = 5_000
@@ -81,6 +82,7 @@ type EventPayload =
   | { type: "intent.disable"; reply: EventReply }
   | { type: "session.archived" }
   | { type: "session.deleted" }
+  | { type: "title.changed" }
   | { type: "session.moved" }
   | { type: "step.started" }
   | { type: "step.streamed" }
@@ -118,6 +120,8 @@ type WarmSession = {
   state: SessionState
   settings: WarmSettings
   model?: SessionInfo["model"]
+  /** 上次成功写入的标题标记；仅内存，不持久化。 */
+  appliedMark?: TitleMark
   ping?: object
   timer?: { fiber: Fiber.Fiber<void>; token: object }
 }
@@ -195,7 +199,7 @@ export class WarmPlugin {
     )
   }
 
-  stillValid(session: WarmSession): boolean {
+  ownsSession(session: WarmSession): boolean {
     return this.sessions.get(session.id) === session
   }
 
@@ -642,8 +646,21 @@ function markDisabled(session: WarmSession): void {
 // ------------------------------------------------------------------ I/O
 
 /** 标题标记只由现有状态推导，不保存额外状态。 */
-const markOf = (state: SessionState): typeof WARM_MARK | typeof STOP_MARK | undefined =>
+const markOf = (state: SessionState): TitleMark | undefined =>
   !state.enabled ? undefined : state.stopped ? STOP_MARK : WARM_MARK
+
+const markIn = (title: string): TitleMark | undefined => {
+  const found = title.match(MARKS)?.[0].trim()
+  return found === WARM_MARK || found === STOP_MARK ? found : undefined
+}
+
+/** 与上游 session-title-fallback 同规则：未命名或精确的 timestamp fallback 阶段不主动写标题。 */
+function isUntitled(info: { title?: string; parentID?: string; time: { created: unknown } }): boolean {
+  if (info.title === undefined) return true
+  const created = DateTime.toEpochMillis(info.time.created as never)
+  const fallback = `${info.parentID ? "Child" : "New"} session - ${new Date(created).toISOString()}`
+  return info.title === fallback
+}
 
 /** 派生写失败只记日志，不影响后续状态迁移。 */
 function persist(session: WarmSession): WarmEffect<void> {
@@ -657,33 +674,38 @@ function persist(session: WarmSession): WarmEffect<void> {
   })
 }
 
-/** 标题只在状态迁移时更新；失败只记日志。 */
-function setTitle(
-  session: WarmSession,
-  before: ReturnType<typeof markOf>,
-): WarmEffect<void> {
+/** 标题同步：期望值 vs 实际值，标记未变且非 force 时零 I/O；失败只记日志。 */
+function syncTitle(session: WarmSession, force = false): WarmEffect<void> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
-    if (!warm.stillValid(session)) return
+    if (!warm.ownsSession(session)) return
 
     const mark = markOf(session.state)
-    if (mark === before) return
+    if (!force && mark === session.appliedMark) return
 
     const current = yield* warm.ctx.session.get({ sessionID: sid(session.id) }).pipe(
       Effect.catchCause((cause) =>
-        logInfo("title_failed", { sessionID: session.id, error: String(Cause.squash(cause)) }).pipe(Effect.as(undefined)),
+        logInfo("title_read_failed", {
+          sessionID: session.id,
+          error: String(Cause.squash(cause)),
+        }).pipe(Effect.as(undefined)),
       ),
     )
     if (current === undefined) return
+    if (isUntitled(current)) return
 
     const title = current.title ?? ""
-    const base = title.replace(MARKS, "").trim()
-    const next = mark ? `${mark}${base ? ` ${base}` : ""}` : base
-    if (next === title) return
+    if (markIn(title) === mark) {
+      session.appliedMark = mark
+      return
+    }
 
-    yield* warm.ctx.session.update({ sessionID: sid(session.id), title: next }).pipe(
+    const base = title.replace(MARKS, "").trim()
+    const desired = mark ? `${mark}${base ? ` ${base}` : ""}` : base
+    yield* warm.ctx.session.update({ sessionID: sid(session.id), title: desired }).pipe(
+      Effect.tap(() => Effect.sync(() => (session.appliedMark = mark))),
       Effect.catchCause((cause) =>
-        logInfo("title_failed", { sessionID: session.id, error: String(Cause.squash(cause)) }),
+        logInfo("title_write_failed", { sessionID: session.id, error: String(Cause.squash(cause)) }),
       ),
     )
   })
@@ -740,7 +762,7 @@ function drain(): WarmEffect<void> {
 function setTimer(session: WarmSession, at: number): WarmEffect<void> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
-    if (warm.draining || !warm.stillValid(session)) return
+    if (warm.draining || !warm.ownsSession(session)) return
     const token = {}
     const fiber = Effect.sleep(Math.max(0, at - Date.now())).pipe(
       Effect.andThen(
@@ -795,7 +817,7 @@ function stop(session: WarmSession, reason: StopReason, at: number, fields?: Rec
 function armNext(session: WarmSession, at: number): WarmEffect<void> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
-    if (!warm.stillValid(session)) return
+    if (!warm.ownsSession(session)) return
     const next = at + session.settings.intervalMs
     yield* setTimer(session, next)
     yield* logDebug("schedule", { at: next })
@@ -846,7 +868,10 @@ function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unkn
     const startedAt = event.at
 
     const existing = warm.sessions.get(sessionID)
-    if (existing !== undefined && existing.state.enabled) return
+    if (existing !== undefined && existing.state.enabled) {
+      yield* syncTitle(existing, true)
+      return
+    }
 
     const previous = yield* readStoredSafe(sessionID)
     const plan = yield* planRestore(sessionID, previous, "enable")
@@ -897,9 +922,8 @@ function runIntentDisable(event: EventOf<"intent.disable">): WarmEffect<void, un
     // 用户意图同步写透：即使插件立刻卸载，也不会再被保温。写失败则命令失败，运行时保持原状。
     yield* settleDisabled(sessionID, anchorAt)
     if (session === undefined) return
-    const before = markOf(session.state)
     yield* deactivate(session, "off", event.at)
-    yield* setTitle(session, before)
+    yield* syncTitle(session)
     yield* closeSession(session)
   })
 }
@@ -920,18 +944,17 @@ function onStepStreamed(event: EventOf<"step.streamed">): WarmEffect<void> {
     const session = warm.sessions.get(event.sessionId)
     if (session === undefined) return
     const { state } = session
-    const before = markOf(state)
     const at = state.lastRequestAt
     endRequest(session)
     // 响应体结束即视为请求完成：锚点、排期和标题都在这里确定，不等 Ended。
     if (at === undefined) {
-      yield* setTitle(session, before)
+      yield* syncTitle(session)
       return
     }
     state.requestAnchorAt = at
     state.stopped = false
     yield* armNext(session, at)
-    yield* setTitle(session, before)
+    yield* syncTitle(session)
   })
 }
 
@@ -944,10 +967,9 @@ function onStepFailed(event: EventOf<"step.failed">): WarmEffect<void> {
     // 见过 Streamed：请求已完成，失败发生在 tool 相位，不改变保温状态。
     if (!state.requestStreaming) return
 
-    const before = markOf(state)
     abandonRequest(session)
     yield* resume(session, event.at)
-    yield* setTitle(session, before)
+    yield* syncTitle(session)
   })
 }
 
@@ -956,10 +978,9 @@ function onCompactionStarted(event: EventOf<"compaction.started">): WarmEffect<v
     const warm = yield* WarmRuntime
     const session = warm.sessions.get(event.sessionId)
     if (session === undefined) return
-    const before = markOf(session.state)
     yield* stop(session, "compacted", event.at)
     dropEvidence(session)
-    yield* setTitle(session, before)
+    yield* syncTitle(session)
   })
 }
 
@@ -997,11 +1018,10 @@ function onTimerFired(event: EventOf<"timer.fired">): WarmEffect<void, unknown> 
     }
     session.settings = warm.resolveWindow(info.model)
     session.model = info.model
-    const before = markOf(state)
     const result = evaluateWarmth(state, event.at, session.settings, TIMER_GRACE_MS)
     if (result.kind === "stop") {
       yield* stop(session, result.reason, event.at)
-      yield* setTitle(session, before)
+      yield* syncTitle(session)
       return
     }
 
@@ -1042,7 +1062,6 @@ function onPingSucceeded(event: EventOf<"ping.succeeded">): WarmEffect<void> {
       yield* logInfo("ping_stale", { ...modelFields(session), ...fields, durationMs: Date.now() - event.at })
       return
     }
-    const before = markOf(state)
     const result = evaluatePing(event.usage, warm.config.minHitRate)
     yield* logInfo("ping_result", {
       ...modelFields(session),
@@ -1055,13 +1074,13 @@ function onPingSucceeded(event: EventOf<"ping.succeeded">): WarmEffect<void> {
     })
     if (result.kind === "stop") {
       yield* stop(session, result.reason, event.at, result.log)
-      yield* setTitle(session, before)
+      yield* syncTitle(session)
       return
     }
     commitPing(session, event.at)
     yield* persist(session)
     yield* armNext(session, Math.max(event.at, state.lastRequestAt ?? event.at))
-    yield* setTitle(session, before)
+    yield* syncTitle(session)
   })
 }
 
@@ -1076,9 +1095,17 @@ function onPingFailed(event: EventOf<"ping.failed">): WarmEffect<void> {
       return
     }
     yield* logInfo("ping_failed", { ...modelFields(session), error: event.error, durationMs: Date.now() - event.at })
-    const before = markOf(session.state)
     yield* stop(session, "ping_failed", event.at, { error: event.error })
-    yield* setTitle(session, before)
+    yield* syncTitle(session)
+  })
+}
+
+function onTitleChanged(event: EventOf<"title.changed">): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const session = warm.sessions.get(event.sessionId)
+    if (session === undefined) return
+    yield* syncTitle(session, true)
   })
 }
 
@@ -1088,6 +1115,7 @@ const handlers: HandlerTable = {
   "session.archived": onArchived,
   "session.deleted": onDeleted,
   "session.moved": onMoved,
+  "title.changed": onTitleChanged,
   "step.started": onStepStarted,
   "step.streamed": onStepStreamed,
   "drain": () => Effect.void,
@@ -1226,7 +1254,7 @@ function activateSession(
     })
     if (session.state.enabled) {
       yield* resume(session, now, grace)
-      yield* setTitle(session, undefined)
+      yield* syncTitle(session)
     }
     return session
   })
@@ -1295,9 +1323,8 @@ function onArchived(event: EventOf<"session.archived">): WarmEffect<void> {
       ),
     )
     if (session === undefined) return
-    const before = markOf(session.state)
     yield* deactivate(session, "archived", at)
-    yield* setTitle(session, before)
+    yield* syncTitle(session)
     yield* closeSession(session)
   })
 }
@@ -1428,6 +1455,11 @@ function dispatchBusEvent(event: BusEvent): WarmEffect<void> {
     const warm = yield* WarmRuntime
     const at = event.type === "session.step.started" ? (event.data.started ?? event.created) : event.created
     const scope = { sessionId: event.data.sessionID, at }
+    if (event.type === "session.renamed") {
+      if (!warm.sessions.has(event.data.sessionID)) return
+      yield* warm.emit({ ...scope, type: "title.changed" })
+      return
+    }
     const payload =
       event.type === "session.step.ended"
         ? { type: "step.ended" as const, usage: event.data.tokens as TokenUsageInfo }
@@ -1497,6 +1529,7 @@ function* activateFlow() {
       types: [
         "session.step.started", "session.step.streamed", "session.step.ended", "session.step.failed",
         "session.compaction.started", "session.archived", "session.deleted", "session.moved",
+        "session.renamed",
       ],
     })
     .pipe(

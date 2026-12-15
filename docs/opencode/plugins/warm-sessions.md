@@ -65,6 +65,15 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 | Stopped | 已开启，但缓存无法证明存活 | 无 | 💤 |
 | Off | 未开启，或已关闭/归档 | 无 | 无标记 |
 
+### 标题标记同步
+
+- 作用域：只处理本实例 `warm.sessions` 里存在的已开启会话；标题不变量为 `mark + base`，只剥离开头自己的 `☀️` / `💤`。
+- 同步逻辑按“期望值 vs 实际值”比较，`WarmSession.appliedMark` 记录上次成功写入的标记；非强制触发且标记未变时零 I/O。
+- 触发点：状态迁移（activate / restore / step.streamed / step.failed / stop / compaction / off / 归档）非强制同步；`/keep-warm` 对已开启会话和 `session.renamed` 强制同步。
+- `session.renamed` 只对本实例已管理的会话投递 `title.changed`，不 `ensureQueue`、不复活冷会话。
+- 未命名或精确 timestamp fallback 标题（`New session - <created ISO>` / `Child session - ...`）阶段不主动写标题；自动命名完成后由 rename 事件补标记，避免打断标题生成。
+- 标题读 / 写失败记 `title_read_failed` / `title_write_failed`，不改保温状态、不更新 `appliedMark`，随下一次触发重试。
+
 ## 实现细节
 
 架构、队列、事件、交接和持久化的实现细节见 [warm-sessions-internals.md](warm-sessions-internals.md)。

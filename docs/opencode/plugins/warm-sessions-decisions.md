@@ -27,7 +27,7 @@
 - **去掉全局入口层 `incoming` / `route` / `busy` / hold**：全局 hold 会卡住旧实例和其他 location，导致 off 丢失和跨实例干扰。
 - **每个插件实例直接持有队列状态，`WarmSession` 不引用队列**：队列按 session 串行化本实例的事件；`session.moved` 时源实例和目标实例各自处理，不转移队列，也不需要全局 `warms` 注册表。
 - **`WarmRuntime` 用 `Context.Service` 注入实例依赖**：业务函数通过 R 类型声明 `WarmRuntime`，在 `setup` 边界一次 provide；命令 executor 由 OpenCode 在 setup Effect 之外调用，`activateFlow` 内创建 `executeIntent` 闭包，命令执行时用 `Effect.provideService` 补 `WarmRuntime`。避免用 `provideContext` 替换整个 Context。
-- **纯查询用实例方法，不包 Effect**：`queueOf` / `sameLocation` / `stillValid` / `contextOf` 只读实例状态，直接做成 `WarmPlugin` 方法；不要为了省一个 `warm` 参数把它们变成 `WarmEffect`，Effect 值比函数参数重。
+- **纯查询用实例方法，不包 Effect**：`queueOf` / `sameLocation` / `ownsSession` / `contextOf` 只读实例状态，直接做成 `WarmPlugin` 方法；不要为了省一个 `warm` 参数把它们变成 `WarmEffect`，Effect 值比函数参数重。
 - **`warm.ensureQueue` 显式调用，`warm.emit` 不建队列**：队列创建是策略，不藏在入口；外部事实由适配器准入后再 `warm.emit`，内部事件与生命周期事件直接通过 `warm.emit` 投递。调用点是 `createSession`、命令发 intent 前、`archived/deleted/moved` 适配器。
 - **实例的 `pending` 承担 setup 缓冲**：setup 期间没有 runtime，事件先入 pending，restore 后 `warm.flushPending`；不需要全局 hold，setup 不等事件。
 - **不引入队列 `closing` 状态**：关闭会话只撤销所有权，不再从队列侧丢弃内部事件；外部事实在适配器准入处停止。同一实例内同一 session 仍只保留一条 FIFO；off→enable 不会拆成两个消费者。
@@ -63,7 +63,7 @@
 - **enable 写盘期间 cleanup 按成功结算**：写盘完成后不再创建 runtime；命令入口在 `draining` 时直接失败。
 - **外部事实在适配器入口拒绝未接管会话**：不靠队列 `closing` 丢事件，队列函数不判断 `sessions` 所有权；`warm.emit` 仍不检查 drain 状态，drain 完成后没有可写队列，晚到事件自然丢弃。会话是否还活着只看 `sessions` 里是否还是同一个对象。
 - **命令在 drain 开始时 dispose transform**：cleanup 窗口内不再有新命令；已开始执行的命令由 drain 等待并结算。
-- **标题只在可见状态迁移时更新**：mark 由 `enabled` + `stopped` 推导；只在 enable / restore、stop、请求结束后的重新排期、off / 归档时写，排期和请求生命周期不重复写标题。
+- **标题按期望值同步**：mark 由 `enabled` + `stopped` 推导；状态迁移外，`session.renamed` 也触发一次比较式同步，标记未变时靠 `appliedMark` 零 I/O。未命名 / fallback 阶段不写，等 rename 事件补标记。
 - **关闭不按时间删锚点**：`/stop-warm` / 归档只写 `{enabled:false, pingAnchorAt}`；是否还能复用由 enable 时的当前窗口判定，不在关闭时丢证据。
 - **enable 先判定再写 enabled:true**：无请求锚点或已过期时命令失败，保留 tombstone，避免盘上 enabled:true、运行时却已 stop。
 - **持久化只存 `enabled` + `pingAnchorAt`**：锚点已经足够；不存 usage 明细、停止原因或版本字段。派生写失败只记日志。
