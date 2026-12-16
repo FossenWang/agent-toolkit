@@ -9,7 +9,7 @@
 
 [![CI](https://github.com/FossenWang/agent-toolkit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FossenWang/agent-toolkit/actions/workflows/ci.yml)
 
-个人在用的 agent 工具合集：skill 与 OpenCode 插件。只收通用、可复用的部分，不绑定特定机器、内网或模型账号。
+个人在用的 agent 工具合集：skill 与 OpenCode 相关。只收通用、可复用的部分，不绑定特定机器、内网或模型账号。
 
 ## skill
 
@@ -44,6 +44,16 @@ npx skills add ./skills -s '*' -a codex -g
 ```
 
 `-g` 必带，装到 `~/.agents/skills`；`-s '*'` 表示全部 skill。细节见 [npx-skills-cli.md](docs/skills/npx-skills-cli.md)。
+
+## OpenCode agent
+
+源码在 `opencode/agents/`，说明文档在 [docs/opencode/agents](docs/opencode/agents/README.md)。
+
+| agent | 用途 |
+| --- | --- |
+| `prudence` | 谨言慎行：先核实再下结论，事实与推断分开，最小改动并验证；可作主 agent 或子 agent |
+
+`opencode/agents/` 是源码目录，OpenCode 不会自动加载；复制到 `~/.config/opencode/agents/` 或项目的 `.opencode/agents/` 后生效，详见 [prudence.md](docs/opencode/agents/prudence.md)。
 
 ## OpenCode 插件
 

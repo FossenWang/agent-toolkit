@@ -4,7 +4,7 @@
 - AI 不直接修改本文件；需要更新时，用 `agents-draft` skill 走草稿、审阅、写回。
 
 ## 项目简介
-- agent-toolkit：公开合集，收通用的 agent 工具，包括 skill 与 OpenCode 插件。
+- agent-toolkit：公开合集，收通用的 agent 工具，包括 skill 与 OpenCode 相关。
 - 只收可复用的部分，不依赖特定机器、内网或模型账号。
 
 ## 操作边界
@@ -26,7 +26,8 @@
 
 ## 仓库索引
 - `skills/`：skill 源码，用子目录分组；改 skill 前先读 `docs/skills/skill-format.md`；索引与维护约定见 `docs/skills/README.md`。
-- `opencode/plugins/`：OpenCode 插件源码，一个插件一个目录；文档与维护约定见 `docs/opencode/plugins/README.md`。
+- `opencode/agents/`：OpenCode agent 源码；文档与维护约定见 `docs/opencode/agents/README.md`。
+- `opencode/plugins/`：OpenCode 插件源码；文档与维护约定见 `docs/opencode/plugins/README.md`。
 - `tests/`：bats 与插件测试，约定见 `docs/tests.md`。
 - `docs/git-workflow.md` 记录分支模型、Actions 合并流程与发版规则，处理 git 相关事务时必须遵守该文档的约定。
 - `local/`：不入库的本地目录。
