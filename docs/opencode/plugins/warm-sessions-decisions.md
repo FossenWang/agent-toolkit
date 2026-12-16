@@ -28,7 +28,7 @@
 - **每个插件实例直接持有队列状态，`WarmSession` 不引用队列**：队列按 session 串行化本实例的事件；`session.moved` 时源实例和目标实例各自处理，不转移队列，也不需要全局 `warms` 注册表。
 - **`WarmRuntime` 用 `Context.Service` 注入实例依赖**：业务函数通过 R 类型声明 `WarmRuntime`，在 `setup` 边界一次 provide；命令 executor 由 OpenCode 在 setup Effect 之外调用，`activateFlow` 内创建 `executeIntent` 闭包，命令执行时用 `Effect.provideService` 补 `WarmRuntime`。避免用 `provideContext` 替换整个 Context。
 - **纯查询用实例方法，不包 Effect**：`queueOf` / `sameLocation` / `ownsSession` / `contextOf` 只读实例状态，直接做成 `WarmPlugin` 方法；不要为了省一个 `warm` 参数把它们变成 `WarmEffect`，Effect 值比函数参数重。
-- **`warm.ensureQueue` 显式调用，`warm.emit` 不建队列**：队列创建是策略，不藏在入口；外部事实由适配器准入后再 `warm.emit`，内部事件与生命周期事件直接通过 `warm.emit` 投递。调用点是 `createSession`、命令发 intent 前、`archived/deleted/moved` 适配器。
+- **`warm.ensureQueue` 显式调用，`warm.emit` 不建队列**：队列创建是策略，不藏在入口；外部事实由适配器准入后再 `warm.emit`，内部事件与生命周期事件直接通过 `warm.emit` 投递。调用点是 `createSession`、命令发 intent 前、`archived/deleted/moved` 适配器。`draining` 后拒绝新建队列，只允许复用尚未回收的队列。
 - **实例的 `pending` 承担 setup 缓冲**：setup 期间没有 runtime，事件先入 pending，restore 后 `warm.flushPending`；不需要全局 hold，setup 不等事件。
 - **不引入队列 `closing` 状态**：关闭会话只撤销所有权，不再从队列侧丢弃内部事件；外部事实在适配器准入处停止。同一实例内同一 session 仍只保留一条 FIFO；off→enable 不会拆成两个消费者。
 - **关闭后已入队事件要处理完**：timer / ping / intent 和在关闭前已经入队的事实继续按 FIFO 执行；worker 等队列空、在途 ping 结束且没有 runtime 后才删除队列。

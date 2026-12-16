@@ -207,12 +207,13 @@ export class WarmPlugin {
     return { intervalMs, durationMs, intervalSource }
   }
 
-  /** 幂等创建会话队列；不看 `sessions`，没有 WarmSession 也能接收事件。 */
-  ensureQueue(sessionId: string): WarmEffect<SessionQueue> {
+  /** 幂等创建会话队列；不看 `sessions`，没有 WarmSession 也能接收事件。drain 后拒绝新建。 */
+  ensureQueue(sessionId: string): WarmEffect<SessionQueue, Error> {
     const warm = this
     return Effect.gen(function* () {
       const existing = warm.queues.get(sessionId)
       if (existing !== undefined) return existing
+      if (warm.draining) return yield* Effect.fail(new Error("实例已关闭"))
 
       const events = yield* Queue.unbounded<Event, Cause.Done>()
       const queue: SessionQueue = { id: sessionId, events, worker: undefined as never, ping: DONE }
@@ -552,7 +553,7 @@ function createSession(
   sessionID: string,
   stored: StoredState,
   settings: WarmSettings,
-): WarmEffect<WarmSession> {
+): WarmEffect<WarmSession, Error> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
     const session: WarmSession = {
@@ -1209,7 +1210,7 @@ function activateSession(
   anchors: RequestAnchors,
   now: number,
   grace: number,
-): WarmEffect<WarmSession> {
+): WarmEffect<WarmSession, Error> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
     const settings = warm.resolveWindow(info.model)
@@ -1259,7 +1260,11 @@ function restoreSession(sessionID: string, stored: StoredState): WarmEffect<Warm
     )
     if (anchors === null || warm.draining) return undefined
 
-    return yield* activateSession(sessionID, stored, info, anchors, Date.now(), TIMER_GRACE_MS)
+    return yield* activateSession(sessionID, stored, info, anchors, Date.now(), TIMER_GRACE_MS).pipe(
+      Effect.catchCause((cause) =>
+        logInfo("restore_activate_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(Effect.as(undefined)),
+      ),
+    )
   })
 }
 
@@ -1460,7 +1465,18 @@ function dispatchBusEvent(event: BusEvent): WarmEffect<void> {
     const lifecycle = LIFECYCLE_EVENTS.has(event.type)
     if (!lifecycle && warm.pending === undefined && !warm.sessions.has(event.data.sessionID)) return
 
-    if (lifecycle) yield* warm.ensureQueue(event.data.sessionID)
+    if (lifecycle) {
+      if (warm.draining) return
+      const queue = yield* warm.ensureQueue(event.data.sessionID).pipe(
+        Effect.catchCause((cause) =>
+          logInfo("ensure_queue_failed", {
+            sessionID: event.data.sessionID,
+            error: String(Cause.squash(cause)),
+          }).pipe(Effect.as(undefined)),
+        ),
+      )
+      if (queue === undefined) return
+    }
     yield* warm.emit({ ...scope, ...payload })
   })
 }

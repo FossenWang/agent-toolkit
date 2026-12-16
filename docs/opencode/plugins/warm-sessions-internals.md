@@ -17,7 +17,7 @@
 - `WarmRuntime` 是 `Context.Service`，插件实例在 setup 边界注入；handler、worker、timer、ping 和订阅 fiber 从 context 获取同一个实例，不再逐层传 `warm` 参数。
 - setup 期间事件进入实例的 `pending`，restore 后 `warm.flushPending` 一次性入队。
 - 每个插件实例直接持有 `queues`；队列按 `sessionId` 维护，同一实例内同一 session 只有一个 worker。`WarmSession` 不引用队列，不同实例的队列不共享。
-- 队列创建是显式的：`createSession`、命令发 intent 前、生命周期事件适配器调用 `warm.ensureQueue`；`warm.ensureQueue` 不看 `sessions`，没有 WarmSession 也能建队列、收事件。
+- 队列创建是显式的：`createSession`、命令发 intent 前、生命周期事件适配器调用 `warm.ensureQueue`；`warm.ensureQueue` 不看 `sessions`，没有 WarmSession 也能建队列、收事件。实例 `draining` 后已存在的队列仍可复用，但不允许再新建队列。
 - 外部事实在适配器 `dispatchBusEvent` 里准入：只放行本实例已接管的会话，或 setup 缓冲期；生命周期事件直接 `warm.ensureQueue` + `warm.emit`，没有 runtime 也能处理。队列函数只负责投递和串行化，不判断会话是否该收事实。
 - 命令用 `emitIntent` 把 `reply: Deferred` 塞进 `intent.enable` / `intent.disable` payload，再等待 handler 结算。
 - 请求开始/结束不来自 hook：`step.started` 由 `session.step.started` 生成（`at` 用 payload 的 dispatch 时间），`step.streamed` 由 `session.step.streamed` 生成；`step.ended` / `step.failed` 来自 `session.step.ended` / `session.step.failed`。

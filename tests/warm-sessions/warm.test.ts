@@ -1230,9 +1230,7 @@ describe("warm-sessions", () => {
     expect(cleaned).toBe(true)
   })
 
-  // 已知问题：命令入口只检查一次 draining，drain 完成后仍到达的 intent 会重新建队列和
-  // 运行时。方案待定，先固定 drain 后 intent 不应复活运行时的预期。
-  test.failing("drain 之后的 intent 不应复活运行时", async () => {
+  test("drain 之后 ensureQueue 拒绝新建队列，intent 不复活运行时", async () => {
     const sessions = new Map<string, unknown>()
     const writes: unknown[] = []
     const created = DateTime.makeUnsafe(Date.now())
