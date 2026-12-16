@@ -256,12 +256,12 @@ miss = hit < minHitRate
         "minHitRate": 0.8,
         "models": {
           "opencode-go/deepseek-v4.1-flash": {
-            "interval": "25 minutes",
+            "interval": "22 minutes",
             "duration": "12 hours"
           },
           "opencode-go/hy4-flash": {
-            "interval": "25 minutes",
-            "duration": "12 hours"
+            "interval": "22 minutes",
+            "duration": "6 hours"
           }
         }
       }
@@ -283,6 +283,29 @@ miss = hit < minHitRate
 - `prompt` / `minHitRate` 只支持全局配置；
 - 配置值非法、出现未知字段或 key 不是 `providerID/modelID` 时插件加载失败并给出明确错误，不静默退回默认值；
 - 不复用 `cache.warming`：官方插件会对它生效，即使全局 `warming: false`，会和本插件重复 ping。
+
+### 保温时长与成本
+
+判断 `duration` 是否合理，用单次 ping 和冷请求的 prompt 成本对比：
+
+- 设 `r = cacheReadPrice / inputPrice`（模型目录里的缓存读取价 ÷ 输入价）。
+- 一次命中缓存的 ping，prompt 成本约是一次同规模冷请求的 `r`；忽略少量新 input 和 output token。
+- 回本次数 `N ≈ 1 / r`：累计约 `N` 次命中 ping 的成本 ≈ 1 次冷请求。
+- 固定 `interval` 下，经济上限 `T_max ≈ N × interval = interval / r`。
+- 一个 `duration` 内最多大约 `floor(duration / interval)` 次 ping；`duration` 不应逼近 `T_max`，因为用户不一定在窗口内回来，提前停止留出余量更稳妥。
+
+以 `opencode-go` 当前价格为例（价格会随模型目录变化）：
+
+| 模型 | input | cache read | `r` | `N` | 22m interval 的 `T_max` | 推荐 `duration` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `deepseek-v4.1-flash` | 0.15 | 0.003 | 2.00% | 50 | 18h20m | `12 hours`（约 32 次 ping，0.64 次冷请求成本） |
+| `hy4-flash` | 0.07 | 0.003 | 4.29% | 约 23.3 | 约 8h33m | `6 hours`（约 16 次 ping，0.69 次冷请求成本） |
+
+注意：
+
+- 若 `duration / interval > N`，最坏情况下（一直没有真实请求）累计 ping 成本会超过一次冷请求。
+- ping 提前 `cache_miss`、`ping_failed` 或超过 `duration` 停止后，实际支出低于上限。
+- `interval` 也参与 `T_max`：缩短 interval 虽然单次 ping 更便宜，但同样时长内 ping 次数更多，经济窗口反而更短。
 
 ## 验收标准
 
