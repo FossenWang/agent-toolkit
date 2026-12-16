@@ -120,7 +120,7 @@ type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 - 所有日志带 `plugin: "warm-sessions"` annotation，handler 内再加 `sessionID`；
 - 逐事件日志用 `logDebug`，`Info` 保留 enable / off / stop / 交接 / 错误；ping 用 Info。
 - `ping`：开始时记 `providerID` / `modelID` / `intervalMs` / `durationMs` / `intervalSource` / `requestAnchorAt` / `pingAnchorAt` / `lastRequestAt` / `sinceLastRequestMs`。
-- `ping_result` / `ping_failed`：带同样的 model 字段，以及 `input` / `output` / `reasoning` / `cacheRead` / `cacheWrite` / `total` / `hitRate` / `minHitRate` / `verdict` / `durationMs`；成功时带 `nextAt`。锚点已旧时记 `ping_stale`。
+- `ping_result` / `ping_failed`：带同样的 model 字段，以及 `input` / `output` / `reasoning` / `cacheRead` / `cacheWrite` / `total` / `hitRate` / `minHitRate` / `verdict` / `durationMs`；成功时带 `nextAt`。锚点已旧时记 `ping_stale`。`durationMs` 在 ping 完成/失败时计算并随事件携带，不包含 handler 队列等待时间。
 - `ping_skipped`：`reason` 为 `timer_stale` / `streaming` / `in_flight` / `location_changed`。
 - `stop`：带 `reason`、`requestAnchorAt`、`pingAnchorAt` 和 model 字段。
 - 真实请求的命中率不另记日志：直接读会话消息里的 assistant tokens。

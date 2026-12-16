@@ -99,8 +99,8 @@ type EventPayload =
   | { type: "compaction.started" }
   | { type: "drain" }
   | { type: "timer.fired"; timer: object }
-  | { type: "ping.succeeded"; ping: object; usage: TokenUsageInfo }
-  | { type: "ping.failed"; ping: object; error?: string }
+  | { type: "ping.succeeded"; ping: object; usage: TokenUsageInfo; durationMs: number }
+  | { type: "ping.failed"; ping: object; error?: string; durationMs: number }
 
 type EventType = EventPayload["type"]
 type EventOf<K extends EventType> = Extract<EventPayload, { type: K }> & EventMeta
@@ -299,14 +299,15 @@ export class WarmPlugin {
       yield* Effect.forEach(
         [...warm.queues.values()],
         (queue) =>
-          Effect.sync(() =>
+          Effect.sync(() => {
+            const at = Date.now()
             Queue.offerUnsafe(queue.events, {
               type: "drain",
               sessionId: queue.id,
-              at: Date.now(),
-              id: `drain:${queue.id}:${Date.now()}`,
-            } as Event),
-          ),
+              at,
+              id: `drain:${queue.id}:${at}`,
+            } as Event)
+          }),
         { discard: true },
       )
     })
@@ -582,14 +583,14 @@ const writeStored = (sessionID: string, stored: StoredState): WarmEffect<void, u
 /** 唯一的会话创建入口：会话出现时保证队列已存在。 */
 function createSession(
   sessionID: string,
-  stored: StoredState,
+  state: SessionState,
   settings: WarmSettings,
 ): WarmEffect<WarmSession, Error> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
     const session: WarmSession = {
       id: sessionID,
-      state: { enabled: stored.enabled, requestStreaming: false, stopped: false },
+      state,
       settings,
     }
     yield* warm.ensureQueue(sessionID)
@@ -612,10 +613,15 @@ function closeSession(session: WarmSession): WarmEffect<void> {
 type RequestAnchors = Pick<SessionState, "requestAnchorAt" | "lastRequestAt" | "requestStreaming">
 type RequestAnchorFacts = RequestAnchors & { modelChangedAt?: number }
 
-function applyAnchors(state: SessionState, anchors: RequestAnchors): void {
-  state.requestAnchorAt = anchors.requestAnchorAt
-  state.lastRequestAt = anchors.lastRequestAt
-  state.requestStreaming = anchors.requestStreaming
+function stateOf(stored: StoredState, anchors: RequestAnchors): SessionState {
+  return {
+    enabled: stored.enabled,
+    pingAnchorAt: stored.pingAnchorAt,
+    requestAnchorAt: anchors.requestAnchorAt,
+    lastRequestAt: anchors.lastRequestAt,
+    requestStreaming: anchors.requestStreaming,
+    stopped: false,
+  }
 }
 
 function beginRequest(state: SessionState, at: number): void {
@@ -789,7 +795,9 @@ function setTimer(session: WarmSession, at: number): WarmEffect<void> {
     const token = {}
     const fiber = Effect.sleep(Math.max(0, at - Date.now())).pipe(
       Effect.andThen(
-        warm.emit({ sessionId: session.id, at: Date.now(), type: "timer.fired", timer: token }),
+        Effect.suspend(() =>
+          warm.emit({ sessionId: session.id, at: Date.now(), type: "timer.fired", timer: token }),
+        ),
       ),
     )
     yield* clearTimer(session)
@@ -801,14 +809,27 @@ function setTimer(session: WarmSession, at: number): WarmEffect<void> {
 function ping(session: WarmSession): WarmEffect<void> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
-    const emit = warm.bind({ sessionId: session.id, at: Date.now() })
+    const startedAt = Date.now()
+    const emit = warm.bind({ sessionId: session.id, at: startedAt })
     const ping = {}
     function* pingRequest() {
       const result = yield* warm.ctx.session.generate({ sessionID: sid(session.id), prompt: warm.config.prompt })
-      yield* emit({ type: "ping.succeeded", ping, usage: result.tokens })
+      yield* emit({
+        type: "ping.succeeded",
+        ping,
+        usage: result.tokens,
+        durationMs: Date.now() - startedAt,
+      })
     }
     const fiber = yield* Effect.gen(pingRequest).pipe(
-      Effect.catchCause((cause) => emit({ type: "ping.failed", ping, error: String(Cause.squash(cause)) })),
+      Effect.catchCause((cause) =>
+        emit({
+          type: "ping.failed",
+          ping,
+          error: String(Cause.squash(cause)),
+          durationMs: Date.now() - startedAt,
+        }),
+      ),
       Effect.withSpan("ping"),
       Effect.forkDetach,
     )
@@ -912,16 +933,11 @@ function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unkn
     }
     const anchors = yield* readRequestAnchorsSafe(sessionID, info.model)
     const pingAnchorAt = sanitizePingAnchor(previous?.pingAnchorAt, anchors.modelChangedAt)
-
-    const state: SessionState = {
+    const stored: StoredState = {
       enabled: true,
-      pingAnchorAt,
-      requestAnchorAt: undefined,
-      lastRequestAt: undefined,
-      requestStreaming: false,
-      stopped: false,
+      ...(pingAnchorAt === undefined ? {} : { pingAnchorAt }),
     }
-    applyAnchors(state, anchors)
+    const state = stateOf(stored, anchors)
     const verdict = evaluateWarmth(state, startedAt, settings, 0)
     if (verdict.kind === "stop") {
       yield* logInfo("enable_refused", {
@@ -935,10 +951,6 @@ function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unkn
       return yield* Effect.fail(new Error("缓存证据已过期，请先在该会话发一条消息，再开启保温"))
     }
 
-    const stored: StoredState = {
-      enabled: true,
-      ...(pingAnchorAt === undefined ? {} : { pingAnchorAt }),
-    }
     yield* writeStored(sessionID, stored)
     yield* activateSession(sessionID, stored, info, anchors, startedAt, 0)
   })
@@ -1124,7 +1136,7 @@ function onPingSucceeded(event: EventOf<"ping.succeeded">): WarmEffect<void> {
     if (session.ping !== event.ping) return
     const fields = pingLogFields(event.usage, warm.config.minHitRate)
     if (yield* stalePing(session, event)) {
-      yield* logInfo("ping_stale", { ...modelFields(session), ...fields, durationMs: Date.now() - event.at })
+      yield* logInfo("ping_stale", { ...modelFields(session), ...fields, durationMs: event.durationMs })
       return
     }
     const result = evaluatePing(event.usage, warm.config.minHitRate)
@@ -1132,7 +1144,7 @@ function onPingSucceeded(event: EventOf<"ping.succeeded">): WarmEffect<void> {
       ...modelFields(session),
       ...fields,
       verdict: result.kind === "stop" ? result.reason : "warm",
-      durationMs: Date.now() - event.at,
+      durationMs: event.durationMs,
       ...(result.kind === "stop"
         ? {}
         : { nextAt: Math.max(event.at, state.lastRequestAt ?? event.at) + session.settings.intervalMs }),
@@ -1156,10 +1168,18 @@ function onPingFailed(event: EventOf<"ping.failed">): WarmEffect<void> {
     if (session === undefined) return
     if (session.ping !== event.ping) return
     if (yield* stalePing(session, event)) {
-      yield* logInfo("ping_stale", { ...modelFields(session), durationMs: Date.now() - event.at, error: event.error })
+      yield* logInfo("ping_stale", {
+        ...modelFields(session),
+        durationMs: event.durationMs,
+        error: event.error,
+      })
       return
     }
-    yield* logInfo("ping_failed", { ...modelFields(session), error: event.error, durationMs: Date.now() - event.at })
+    yield* logInfo("ping_failed", {
+      ...modelFields(session),
+      error: event.error,
+      durationMs: event.durationMs,
+    })
     yield* stop(session, "ping_failed", event.at, { error: event.error })
     yield* syncTitle(session)
   })
@@ -1321,13 +1341,11 @@ function activateSession(
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
     const settings = warm.resolveWindow(info.model)
-    const session = warm.sessions.get(sessionID) ?? (yield* createSession(sessionID, stored, settings))
+    const state = stateOf(stored, anchors)
+    const session = warm.sessions.get(sessionID) ?? (yield* createSession(sessionID, state, settings))
     session.settings = settings
     session.model = info.model
-    session.state.enabled = stored.enabled
-    session.state.pingAnchorAt = stored.pingAnchorAt
-    session.state.stopped = false
-    applyAnchors(session.state, anchors)
+    session.state = state
     if (session.state.enabled) {
       yield* resume(session, now, grace)
       yield* syncTitle(session)

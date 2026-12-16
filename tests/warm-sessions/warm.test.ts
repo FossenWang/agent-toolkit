@@ -774,6 +774,20 @@ describe("warm-sessions", () => {
     )
   })
 
+  test("duration 边界按 timer 触发时刻判断，到点后不再 ping", async () => {
+    const created = Date.now()
+    await withFake(
+      { messages: [assistant(created)], interval: "40ms", duration: "70ms" },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.generated >= 1)
+        await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
+        await Bun.sleep(100)
+        expect(fake.generated).toBe(1)
+      },
+    )
+  })
+
   test("compaction 立即停止并取消 timer", async () => {
     const created = Date.now()
     await withFake({ messages: [assistant(created)], interval: "500ms", duration: "1h" }, async (fake) => {
@@ -1417,7 +1431,7 @@ describe("warm-sessions", () => {
     // 会话已关闭（sessions 为空），但 ping 完成事件仍应入队并处理，让 worker 自然退出。
     queue.ping = await run(
       Effect.sleep(30).pipe(
-        Effect.andThen(warm.emit({ type: "ping.failed", sessionId: "s1", ping: {}, error: "late" })),
+        Effect.andThen(warm.emit({ type: "ping.failed", sessionId: "s1", ping: {}, error: "late", durationMs: 0 })),
         Effect.forkDetach,
       ),
     )
