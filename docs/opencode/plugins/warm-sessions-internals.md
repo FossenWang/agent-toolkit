@@ -61,6 +61,7 @@ type Event = {
 intent.enable / intent.disable                     // 操作：payload 带 reply Deferred
 session.archived / session.deleted / session.moved // 生命周期：操作
 title.changed      // session.renamed 适配器 -> 强制标题同步（仅已管理会话）
+model.changed      // session.model.selected 适配器 -> 刷新模型窗口、丢弃旧锚点并停在 Stopped（仅已管理会话，payload 带新模型）
 step.started                                       // Step.Started：dispatch / assistant step 开始
 step.streamed                                      // Step.Streamed：响应体结束，tool 仍在跑
 step.ended                                         // Step.Ended：step 结束，带 usage
@@ -140,12 +141,13 @@ type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 
 ### 会话与队列的生命周期
 
-**会话对象存在 ⇔ 归本实例管理且 enabled。每个实例的 `queues` 按 `sessionID` 持有自己的队列；`WarmSession` 不引用队列。**
+**会话对象存在 ⇔ 归本实例管理且 enabled。当前模型 `allow:false` 的会话也保留 dormant 运行时，以接收后续模型/请求事件。每个实例的 `queues` 按 `sessionID` 持有自己的队列；`WarmSession` 不引用队列。**
 
 | 时机 | 动作 |
 | --- | --- |
-| 启动 scan 到 enabled | 读事实 → `createSession` → `warm.ensureQueue` |
-| `/keep-warm` | `warm.ensureQueue` → `emitIntent` 投 `intent.enable` 并等待 → handler：写盘 → `createSession` → `applyFacts` → `resume` |
+| 启动 scan 到 enabled | 读事实 → `createSession` → `warm.ensureQueue`；模型不允许时停在 Stopped |
+| 切模型 | `model.changed` handler：刷新模型与窗口 → `stop` + `dropEvidence` → 持久化 `{enabled:true}` → 标题 💤；不关闭会话 |
+| `/keep-warm` | `warm.ensureQueue` → `emitIntent` 投 `intent.enable` 并等待 → handler：校验模型 `allow` → 写盘 → `createSession` → `applyFacts` → `resume` |
 | `/stop-warm` | `warm.ensureQueue` → `emitIntent` 投 `intent.disable` 并等待 → handler：落盘 → `deactivate` + `closeSession` |
 | move | 各实例适配器 `warm.ensureQueue`；`session.moved` handler：非目标实例关闭自己的运行时，目标实例 `restoreSession` |
 | `/stop-warm` | 命令 `warm.ensureQueue`；`intent.disable` handler：落盘（失败则命令失败、运行时保持原状）→ `deactivate` + `closeSession` |
@@ -300,10 +302,10 @@ session:<sessionID> -> {
 - `/stop-warm` 保留 tombstone：`enabled:false`，`pingAnchorAt` 保留。再次开启时可以复用最后一次 ping 锚点；如果缓存已冷，仍然落 Stopped。
 - `/stop-warm` 的读取或落盘失败会让命令失败，内存里的保温状态保持不变；不会出现“界面已关闭、重启后又恢复”的情况。
 - 归档同样写 `enabled:false`；取消归档不自动恢复保温。
-- 请求锚点不持久化，从 `session.context` 重建。
-- 不持久化 stop reason、窗口锚点、统计字段、事件日志。
-- 启动时 `scan` 前缀 `session:`，跳过 disabled 记录；enabled 记录经 location 校验后直接恢复。
-- 如果 context 里没有请求锚点，持久化的 ping 锚点作废（可能属于旧前缀）。
+- 请求锚点不持久化，从 `session.context` 重建；只取最近一次 `model-switched` 之后且 `assistant.model` 匹配当前模型的请求。
+- 不持久化 model、stop reason、窗口锚点、统计字段、事件日志。当前模型从 session / 选择事件读取；模型身份包含 `providerID/id/variant`。
+- `pingAnchorAt` 早于最近 `model-switched` 时作废，restore 时写回清理后的快照；如果 context 里当前模型没有请求锚点，ping 锚点同样无效。
+- 启动时 `scan` 前缀 `session:`，跳过 disabled 记录；enabled 记录经 location 校验后恢复，当前模型 `allow:false` 时创建 dormant 运行时并停在 Stopped。
 - 会话删除时删除 key，并结束该会话的 timer；会话队列在空且无运行时后回收；归档按 Off 处理。
 
 ### 会话聚合状态
@@ -319,3 +321,5 @@ session:<sessionID> -> {
 | `appliedMark` | 上次成功写入的标题标记 | 否，仅内存 |
 
 timer / ping 的过期判断不使用状态字段，直接比较事件携带的 fiber 与会话上的 `timer` / `ping`。
+
+`WarmSession.model` / `settings` 只存在于运行时；`settings` 包含当前模型的 `allow`、窗口和 `intervalSource`。`model.changed` 与 timer 的 `session.get` 都会比较模型身份并及时刷新，发现模型变化时先丢弃旧锚点，不拿旧模型证据给新模型发 ping。

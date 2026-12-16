@@ -20,7 +20,7 @@
 - ping 请求最终失败时停止（Stopped(`ping_failed`）），失败请求不产生缓存证据；
 - ping 命中率明显下降视为缓存失效；官方 `write > read` 在标准 ping 下已被命中率判据覆盖。
 
-MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，也不接管官方 `warming` 配置项。
+MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，也不接管官方 `warming` 配置项。
 
 ## 产品定义
 
@@ -31,6 +31,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 | 默认 | 关闭；未开启的会话不参与任何保温判断 |
 | 范围 | 只处理顶层会话，subagent 不参与 |
 | 空会话 | 没有真实请求锚点，`/keep-warm` 被拒绝；先发一条消息再开启 |
+| 模型资格 | `allow` 控制模型是否允许保温，默认 `false`；不允许的模型拒绝 `/keep-warm` |
 | 归档 | 归档等于 Off；取消归档不自动恢复，需要重新 `/keep-warm` |
 | 删除 | 结束生命周期并清理存储 |
 | 反馈 | 标题标记 ☀️ / 💤，日志留痕；不写合成消息 |
@@ -39,7 +40,8 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 
 保温对象是**当前前缀缓存**，不是请求。请求只是缓存写入的载体。
 
-- **缓存锚点（anchor）**：一次缓存写入的时间证据。`Step.Started.started`（dispatch）即视为有效锚点；失败请求的补发 `Step.Started + Step.Failed` 会由 `Step.Failed` 立即清除该乐观锚点。`Step.Streamed` 确认请求体结束。恢复时从 `session.context` 的 assistant 倒序找两个锚点：最近有效请求（可能是 `Step.Started` 乐观锚点）和更早/同级最近确认锚点；失败且无 usage 的跳过，有 usage 或成功完成（即使无 usage）的算确认锚点。乐观锚点失败后回退到确认锚点。prompt usage 不参与请求锚点的判断，只用于 ping 命中率。
+- **模型绑定**：前缀缓存属于具体模型（`providerID/id/variant`）。旧模型的锚点不能证明新模型的缓存，切模型即放弃旧锚点；插件不持久化 model，模型事实来自 session 与历史里的 `model-switched`。
+- **缓存锚点（anchor）**：一次缓存写入的时间证据。`Step.Started.started`（dispatch）即视为有效锚点；失败请求的补发 `Step.Started + Step.Failed` 会由 `Step.Failed` 立即清除该乐观锚点。`Step.Streamed` 确认请求体结束。恢复时从 `session.context` 的 assistant 倒序找两个锚点：最近有效请求（可能是 `Step.Started` 乐观锚点）和更早/同级最近确认锚点；只看最近一次 `model-switched` 之后且模型匹配当前模型的 assistant，失败且无 usage 的跳过，有 usage 或成功完成（即使无 usage）的算确认锚点。`pingAnchorAt` 早于最近 `model-switched` 时作废。乐观锚点失败后回退到确认锚点。prompt usage 不参与请求锚点的判断，只用于 ping 命中率。
 - **缓存寿命**：等于配置的 ping 间隔（默认 8 分钟）。时间基准取 `max(最近真实请求 dispatch, 最近 ping.at)`。
 - **缓存存活**：`now < 时间基准 + 缓存寿命`。
 - **保温窗口（`duration`）**：默认 180 分钟，可被模型级配置覆盖；从最近一次真实请求的 dispatch 算，ping 不延长。时间到即停，即使缓存还活着。
@@ -62,7 +64,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 | 状态 | 含义 | timer | 标题 |
 | --- | --- | --- | --- |
 | Scheduled | 已开启，缓存被判定存活，已排期 | 有 | ☀️ |
-| Stopped | 已开启，但缓存无法证明存活 | 无 | 💤 |
+| Stopped | 已开启，但当前模型不允许保温，或缓存无法证明存活 | 无 | 💤 |
 | Off | 未开启，或已关闭/归档 | 无 | 无标记 |
 
 ### 标题标记同步
@@ -89,11 +91,11 @@ MVP 不实现官方 warming 的 TTL 自动间隔、provider/model 级配置，�
 ### 开启 / 重启恢复
 
 1. 启动 scan 读取所有 enabled 的持久化快照。
-2. 对每个 session 读 `session.get`：父会话跳过；`location` 与实例不一致跳过；已归档写 `enabled:false` 并保留 `pingAnchorAt`。
-3. 读 `session.context` 得到真实锚点和最新 completed compaction。恢复时 assistant 只要有 tokens 就可以作为请求锚点，不要求它成功结束；aborted 也可能带真实 tokens，全 0 tokens 才跳过。
+2. 对每个 session 读 `session.get`：父会话跳过；`location` 与实例不一致跳过；已归档写 `enabled:false` 并保留 `pingAnchorAt`。当前模型 `allow:false` 时仍创建 dormant 运行时（标题 💤，不排期、不 ping），以便继续接收 `model.changed` 和请求事件。
+3. 读 `session.context` 得到当前模型真实锚点和最新 completed compaction。只看最近一次 `model-switched` 之后、`assistant.model` 匹配当前模型的请求；`pingAnchorAt` 早于最近切模型时间则丢弃。恢复时 assistant 只要有 tokens 就可以作为请求锚点，不要求它成功结束；aborted 也可能带真实 tokens，全 0 tokens 才跳过。
 4. 恢复直接应用状态（`applyFacts` + `resume`），不经过事件队列；恢复不是事件。
 5. `resume` 使用 5s grace：超过间隔但在 5s 内仍判 warm，排到时间锚点 + 间隔（可能已过去，下一 tick 立即触发）；超出 grace 才进入 Stopped。
-6. `/keep-warm` 用 `emitIntent` 投 `intent.enable` 并等待结果；handler 校验父会话、归档和 location，读取 `session.context` 与 tombstone 的 `pingAnchorAt`，先用当前窗口 `evaluateWarmth` 判定；判 warm 才写 `enabled:true` 并 `activateSession`，否则保留 tombstone 并让命令失败。
+6. `/keep-warm` 用 `emitIntent` 投 `intent.enable` 并等待结果；handler 校验父会话、归档、location 和当前模型 `allow`，读取 `session.context` 与 tombstone 的 `pingAnchorAt`，先用当前窗口 `evaluateWarmth` 判定；模型允许且判 warm 才写 `enabled:true` 并 `activateSession`，否则保留已有状态并让命令失败。
 
 开启命令不伪造锚点、不立即 ping。
 
@@ -141,9 +143,19 @@ compaction 后前缀已经换了，旧缓存不再代表当前上下文：
 
 旧探针看到的“hook 早 3ms”是事件异步投递造成的观察差，不是发布顺序；现在两条路径都只依赖事件。
 
-`session.context` 已经按最后一次 completed compaction 截断，恢复时不需要再扫描 compaction；只需要从后往前找最后一条带有效非零 tokens 的 assistant。
+`session.context` 已经按最后一次 completed compaction 截断，恢复时不需要再扫描 compaction；只需要在缓存模型边界内从后往前找最后一条带有效非零 tokens 的 assistant。
 
 探针实测：compaction 后 context 已重置，但此时再发 ping 仍可能读到旧的 cache read。**ping 的 read 不能证明当前上下文前缀还活着**，所以 compaction 必须直接停，不能靠 ping 结果判断。
+
+### 会话切换模型
+
+前缀缓存绑定模型，切模型后旧锚点只代表旧模型的缓存：
+
+- `session.model.selected` 只对已管理会话投递 `model.changed`；上游已过滤掉同模型/同 variant 的选择。
+- 切模型时按新模型刷新 `settings`（窗口与 `allow`），落 Stopped(`model_changed`)，清 timer 和在途 ping，丢弃全部请求/ping 锚点；持久化 `{ enabled: true }`，保留会话管理，标题 💤。
+- 新模型的第一次真实请求重新建立锚点；若新模型 `allow:true`，正常恢复 ☀️；若 `allow:false`，保持 💤，不排期、不 ping。
+- 插件重启/离线期间切模型也能靠 `model-switched` 边界和 `assistant.model` 判断，不复活旧模型锚点，不需要持久化 model。
+- timer 触发时发现 `session.get` 的模型与运行时模型不一致，也按切模型处理，不拿旧锚点给新模型发 ping。
 
 ### 会话移动
 
@@ -165,8 +177,10 @@ move 只涉及 location 资格，不涉及所有权协商：
 | compaction | Stopped(`compacted`) |
 | 命中率不足：`read / (input + read + write) < minHitRate`（含 `read == 0`） | Stopped(`cache_miss`)，默认 `0.8`，暂定 |
 | ping 请求最终失败（且不是旧锚点结果） | Stopped(`ping_failed`) |
+| 当前模型 `allow:false` | Stopped(`model_disallowed`)，不排期、不 ping |
 | 手动关闭 | Off |
 | 归档 | Off |
+| 会话切换模型 | Stopped(`model_changed`)，丢弃旧锚点、保留 `enabled:true`；新模型下一次真实请求恢复 |
 | 会话删除 | 生命周期结束 |
 | 新实例接管 | 旧实例停 timer、排空队列后关闭 |
 | 插件卸载 | 取消所有 timer |
@@ -241,7 +255,7 @@ miss = hit < minHitRate
 
 ## 配置
 
-全局默认值和模型级配置都放在插件 options 里：
+全局默认值和模型级覆盖都放在插件 options 里。`allow` 默认 `false`，未配置的模型没有保温资格：
 
 ```jsonc
 {
@@ -251,15 +265,18 @@ miss = hit < minHitRate
     {
       "package": "/home/opencode/.config/opencode/plugins/warm-sessions",
       "options": {
+        "allow": false,
         "interval": "8 minutes",
         "duration": "180 minutes",
         "minHitRate": 0.8,
         "models": {
           "opencode-go/deepseek-v4.1-flash": {
+            "allow": true,
             "interval": "22 minutes",
             "duration": "12 hours"
           },
           "opencode-go/hy4-flash": {
+            "allow": true,
             "interval": "22 minutes",
             "duration": "6 hours"
           }
@@ -270,16 +287,20 @@ miss = hit < minHitRate
 }
 ```
 
+全允许时把顶层 `allow` 设为 `true`，用模型级 `"allow": false` 排除短 TTL 模型；全禁止时保持顶层 `allow:false`，只给需要保温的模型写 `"allow": true`。
+
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `prompt` | 官方 keep-alive prompt | ping 使用的提示词，仅全局配置 |
+| `allow` | `false` | 模型是否允许保温；不是会话状态的 `enabled` |
 | `interval` | `8m` | ping 间隔 |
 | `duration` | `180m` | 保温窗口，从最近一次真实请求算 |
 | `minHitRate` | `0.8` | ping 自身缓存命中率阈值；暂定，待实测校准 |
-| `models` | `{}` | `providerID/modelID` -> `{ interval?, duration? }`，覆盖全局窗口 |
+| `models` | `{}` | `providerID/modelID` -> `{ allow?, interval?, duration? }`，覆盖全局策略 |
 
-- 读取时机：enable、restore、timer 触发时，用 `session.get().model` 直接查插件配置，不访问模型列表；
+- 读取时机：enable、restore、timer 触发和模型切换时，用 `session.get().model` 或选择事件里的模型直接查插件配置，不访问模型列表；
 - 模型级未写的字段回退到全局配置，再回退到默认值；
+- 当前模型 `allow:false` 时 `/keep-warm` 明确拒绝；已开启会话切到不允许的模型时保留 `enabled:true`，停在 Stopped（💤），不排期、不 ping；
 - `prompt` / `minHitRate` 只支持全局配置；
 - 配置值非法、出现未知字段或 key 不是 `providerID/modelID` 时插件加载失败并给出明确错误，不静默退回默认值；
 - 不复用 `cache.warming`：官方插件会对它生效，即使全局 `warming: false`，会和本插件重复 ping。
@@ -309,7 +330,9 @@ miss = hit < minHitRate
 
 ## 验收标准
 
-- `/keep-warm` 后按 `时间锚点 + 间隔` 排期；开启时已过期则 Stopped，不发 ping。
+- `/keep-warm` 后按 `时间锚点 + 间隔` 排期；开启时已过期或当前模型未允许则命令失败，不发 ping。
+- `allow` 默认 `false`；模型级覆盖全局，当前模型不允许时已开启会话停在 Stopped（💤）。
+- 切模型丢弃旧模型锚点、保留 `enabled:true`、同步新模型窗口；新模型下一次真实请求恢复；重启/离线切模型不会复活旧锚点。
 - ping 成功会续上 ping 锚点；零命中或自命中率不足会停止，且不再发 ping。
 - compaction 后停止，等下一条真实请求。
 - 重启后从会话事实重新评估；tombstone 能在缓存仍存活时恢复。

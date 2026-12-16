@@ -9,6 +9,7 @@ import { Cause, Context, DateTime, Deferred, Effect, Fiber, Queue, Schema, Scope
 
 const DEFAULTS = {
   prompt: "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK",
+  allow: false,
   intervalMs: 8 * 60_000,
   durationMs: 180 * 60_000,
   /** 部分 miss 比例阈值；暂定值，待真实样本校准。 */
@@ -28,19 +29,30 @@ const TIMER_GRACE_MS = 5_000
 
 type WarmWindow = { durationMs: number; intervalMs: number }
 
-type WarmModelConfig = Partial<WarmWindow>
+type WarmModelConfig = Partial<WarmWindow> & { allow?: boolean }
 
 type WarmConfig = WarmWindow & {
+  allow: boolean
   prompt: string
   minHitRate: number
-  /** `providerID/modelID` -> 覆盖全局窗口。 */
+  /** `providerID/modelID` -> 覆盖全局策略。 */
   models: Record<string, WarmModelConfig>
 }
+
+type ModelRef = { providerID: string; id: string; variant?: string }
 
 /** 会话状态的持久化子集。 */
 type StoredState = Pick<SessionState, "enabled" | "pingAnchorAt">
 
-type StopReason = "no_request" | "expired" | "idle" | "compacted" | "cache_miss" | "ping_failed"
+type StopReason =
+  | "no_request"
+  | "expired"
+  | "idle"
+  | "compacted"
+  | "cache_miss"
+  | "ping_failed"
+  | "model_changed"
+  | "model_disallowed"
 
 type PingMissLog = { read: number; total: number; hit: number; minHitRate: number }
 
@@ -48,7 +60,7 @@ type PingResult = { kind: "warm" } | { kind: "stop"; reason: "no_request" | "cac
 
 type IntervalSource = "model" | "global"
 
-type WarmSettings = WarmWindow & { intervalSource: IntervalSource }
+type WarmSettings = WarmWindow & { allow: boolean; intervalSource: IntervalSource }
 
 type WarmthResult = { kind: "warm"; at: number } | { kind: "stop"; reason: "no_request" | "idle" | "expired" }
 
@@ -78,6 +90,7 @@ type EventPayload =
   | { type: "session.archived" }
   | { type: "session.deleted" }
   | { type: "title.changed" }
+  | { type: "model.changed"; model?: ModelRef }
   | { type: "session.moved" }
   | { type: "step.started" }
   | { type: "step.streamed" }
@@ -114,7 +127,7 @@ type WarmSession = {
   id: string
   state: SessionState
   settings: WarmSettings
-  model?: SessionInfo["model"]
+  model?: ModelRef
   /** 上次成功写入的标题标记；仅内存，不持久化。 */
   appliedMark?: TitleMark
   ping?: object
@@ -199,12 +212,13 @@ export class WarmPlugin {
   }
 
   /** 全局配置 + model 覆盖；只查插件 options，不依赖模型列表。 */
-  resolveWindow(model: SessionInfo["model"]): WarmSettings {
+  resolveWindow(model: ModelRef | undefined): WarmSettings {
     const local = model === undefined ? undefined : this.config.models[`${model.providerID}/${model.id}`]
+    const allow = local?.allow ?? this.config.allow
     const intervalMs = local?.intervalMs ?? this.config.intervalMs
     const durationMs = local?.durationMs ?? this.config.durationMs
     const intervalSource: IntervalSource = local?.intervalMs === undefined ? "global" : "model"
-    return { intervalMs, durationMs, intervalSource }
+    return { allow, intervalMs, durationMs, intervalSource }
   }
 
   /** 幂等创建会话队列；不看 `sessions`，没有 WarmSession 也能接收事件。drain 后拒绝新建。 */
@@ -464,6 +478,23 @@ const snapshotOf = (state: SessionState): StoredState => ({
 const usageTotal = (usage: TokenUsageInfo): number =>
   usage.input + usage.cache.read + usage.cache.write
 
+const modelVariant = (model: ModelRef) => model.variant ?? "default"
+
+const sameModel = (left: ModelRef | undefined, right: ModelRef | undefined): boolean =>
+  left !== undefined &&
+  right !== undefined &&
+  left.providerID === right.providerID &&
+  left.id === right.id &&
+  modelVariant(left) === modelVariant(right)
+
+const sanitizePingAnchor = (
+  pingAnchorAt: number | undefined,
+  modelChangedAt: number | undefined,
+): number | undefined =>
+  pingAnchorAt !== undefined && modelChangedAt !== undefined && pingAnchorAt < modelChangedAt
+    ? undefined
+    : pingAnchorAt
+
 function modelFields(session: WarmSession) {
   return session.model === undefined
     ? {}
@@ -579,6 +610,7 @@ function closeSession(session: WarmSession): WarmEffect<void> {
 // ------------------------------------------------------------------ 状态迁移
 
 type RequestAnchors = Pick<SessionState, "requestAnchorAt" | "lastRequestAt" | "requestStreaming">
+type RequestAnchorFacts = RequestAnchors & { modelChangedAt?: number }
 
 function applyAnchors(state: SessionState, anchors: RequestAnchors): void {
   state.requestAnchorAt = anchors.requestAnchorAt
@@ -817,6 +849,7 @@ function armNext(session: WarmSession, at: number): WarmEffect<void> {
 
 /** 用现有锚点尝试继续保温；锚点可能已经过期。 */
 function resume(session: WarmSession, now: number, grace = 0): WarmEffect<void> {
+  if (!session.settings.allow) return stop(session, "model_disallowed", now)
   const result = evaluateWarmth(session.state, now, session.settings, grace)
   return result.kind === "stop" ? stop(session, result.reason, now) : armNext(session, result.at)
 }
@@ -860,6 +893,9 @@ function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unkn
 
     const existing = warm.sessions.get(sessionID)
     if (existing !== undefined && existing.state.enabled) {
+      if (!existing.settings.allow) {
+        return yield* Effect.fail(new Error("当前模型未允许保温，请在插件配置中开启 allow"))
+      }
       yield* syncTitle(existing, true)
       return
     }
@@ -870,12 +906,16 @@ function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unkn
     if (info.time.archived != null) {
       return yield* Effect.fail(new Error("会话已归档，请先取消归档再开启保温"))
     }
-    const anchors = yield* readRequestAnchorsSafe(sessionID)
-
     const settings = warm.resolveWindow(info.model)
+    if (!settings.allow) {
+      return yield* Effect.fail(new Error("当前模型未允许保温，请在插件配置中开启 allow"))
+    }
+    const anchors = yield* readRequestAnchorsSafe(sessionID, info.model)
+    const pingAnchorAt = sanitizePingAnchor(previous?.pingAnchorAt, anchors.modelChangedAt)
+
     const state: SessionState = {
       enabled: true,
-      pingAnchorAt: previous?.pingAnchorAt,
+      pingAnchorAt,
       requestAnchorAt: undefined,
       lastRequestAt: undefined,
       requestStreaming: false,
@@ -887,17 +927,17 @@ function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unkn
       yield* logInfo("enable_refused", {
         reason: verdict.reason,
         requestAnchorAt: state.lastRequestAt ?? state.requestAnchorAt,
-        pingAnchorAt: previous?.pingAnchorAt,
+        pingAnchorAt,
         intervalMs: settings.intervalMs,
         intervalSource: settings.intervalSource,
       })
-      yield* settleDisabled(sessionID, previous?.pingAnchorAt)
+      yield* settleDisabled(sessionID, pingAnchorAt)
       return yield* Effect.fail(new Error("缓存证据已过期，请先在该会话发一条消息，再开启保温"))
     }
 
     const stored: StoredState = {
       enabled: true,
-      ...(previous?.pingAnchorAt === undefined ? {} : { pingAnchorAt: previous.pingAnchorAt }),
+      ...(pingAnchorAt === undefined ? {} : { pingAnchorAt }),
     }
     yield* writeStored(sessionID, stored)
     yield* activateSession(sessionID, stored, info, anchors, startedAt, 0)
@@ -929,6 +969,13 @@ function onStepStarted(event: EventOf<"step.started">): WarmEffect<void> {
     const warm = yield* WarmRuntime
     const session = warm.sessions.get(event.sessionId)
     if (session === undefined) return
+    if (!session.settings.allow) {
+      endRequest(session.state)
+      session.state.stopped = true
+      yield* clearTimer(session)
+      yield* syncTitle(session)
+      return
+    }
     beginRequest(session.state, event.at)
     yield* clearTimer(session)
     yield* syncTitle(session)
@@ -941,6 +988,13 @@ function onStepStreamed(event: EventOf<"step.streamed">): WarmEffect<void> {
     const session = warm.sessions.get(event.sessionId)
     if (session === undefined) return
     const { state } = session
+    if (!session.settings.allow) {
+      endRequest(state)
+      state.stopped = true
+      yield* clearTimer(session)
+      yield* syncTitle(session)
+      return
+    }
     const at = state.lastRequestAt
     endRequest(state)
     // 响应体结束即视为请求完成：锚点、排期和标题都在这里确定，不等 Ended。
@@ -1013,8 +1067,22 @@ function onTimerFired(event: EventOf<"timer.fired">): WarmEffect<void, unknown> 
       yield* closeSession(session)
       return
     }
+    const modelChanged =
+      session.model !== undefined && info.model !== undefined && !sameModel(session.model, info.model)
     session.settings = warm.resolveWindow(info.model)
     session.model = info.model
+    if (modelChanged) {
+      yield* stop(session, "model_changed", event.at)
+      dropEvidence(session)
+      yield* persist(session)
+      yield* syncTitle(session)
+      return
+    }
+    if (!session.settings.allow) {
+      yield* stop(session, "model_disallowed", event.at)
+      yield* syncTitle(session)
+      return
+    }
     const result = evaluateWarmth(state, event.at, session.settings, TIMER_GRACE_MS)
     if (result.kind === "stop") {
       yield* stop(session, result.reason, event.at)
@@ -1106,6 +1174,28 @@ function onTitleChanged(event: EventOf<"title.changed">): WarmEffect<void> {
   })
 }
 
+function onModelChanged(event: EventOf<"model.changed">): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const session = warm.sessions.get(event.sessionId)
+    if (session === undefined) return
+    const previous = modelFields(session)
+    if (event.model !== undefined) {
+      session.model = event.model
+      session.settings = warm.resolveWindow(event.model)
+    }
+    yield* logInfo("model_changed", {
+      sessionID: event.sessionId,
+      previous,
+      ...modelFields(session),
+    })
+    yield* stop(session, "model_changed", event.at)
+    dropEvidence(session)
+    yield* persist(session)
+    yield* syncTitle(session)
+  })
+}
+
 const handlers: HandlerTable = {
   "intent.enable": onIntentEnable,
   "intent.disable": onIntentDisable,
@@ -1113,6 +1203,7 @@ const handlers: HandlerTable = {
   "session.deleted": onDeleted,
   "session.moved": onMoved,
   "title.changed": onTitleChanged,
+  "model.changed": onModelChanged,
   "step.started": onStepStarted,
   "step.streamed": onStepStreamed,
   "drain": () => Effect.void,
@@ -1127,21 +1218,34 @@ const handlers: HandlerTable = {
 
 // ------------------------------------------------------------------ 适配器
 
-/** 读 context，返回最近有效锚点和最近确认锚点。
+/** 读 context，返回当前模型最近有效锚点和最近确认锚点。
+ * 只看最近一次 model-switched 之后、模型匹配当前模型的 assistant。
  * - latest：倒序找到的第一条有效请求，可能是 Step.Started 的乐观锚点；
  * - confirmedAt：最近一条确认有缓存的请求时间，用于乐观锚点失败后回退。
  * 失败且无 usage 的历史请求跳过；成功请求（即使无 usage）和有 usage 的请求都算确认锚点。 */
-function readRequestAnchors(sessionID: string): WarmEffect<RequestAnchors, unknown> {
+function readRequestAnchors(sessionID: string, model: ModelRef | undefined): WarmEffect<RequestAnchorFacts, unknown> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
     const messages = yield* warm.ctx.session.context({ sessionID: sid(sessionID) })
     let lastRequestAt: number | undefined
     let requestStreaming: boolean | undefined
     let confirmedAt: number | undefined
+    let modelChangedAt: number | undefined
+    let start = 0
 
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const message = messages[index]
+      if (message?.type !== "model-switched") continue
+      const time = (message as { time?: { created?: unknown } }).time?.created
+      if (time !== undefined) modelChangedAt = DateTime.toEpochMillis(time as never)
+      start = index + 1
+      break
+    }
+
+    for (let index = messages.length - 1; index >= start; index -= 1) {
+      const message = messages[index]
       if (message?.type !== "assistant") continue
+      if (model !== undefined && !sameModel(model, (message as { model?: ModelRef }).model)) continue
 
       const at = DateTime.toEpochMillis(message.time.created)
       const hasUsage = message.tokens != null && usageTotal(message.tokens) > 0
@@ -1171,16 +1275,19 @@ function readRequestAnchors(sessionID: string): WarmEffect<RequestAnchors, unkno
     return {
       ...(confirmedAt === undefined ? {} : { requestAnchorAt: confirmedAt }),
       ...(lastRequestAt === undefined ? {} : { lastRequestAt }),
+      ...(modelChangedAt === undefined ? {} : { modelChangedAt }),
       requestStreaming: requestStreaming ?? false,
     }
   })
 }
 
 /** 读锚点失败只记日志；调用方按“没有锚点”处理。 */
-function readRequestAnchorsSafe(sessionID: string): WarmEffect<RequestAnchors> {
-  return readRequestAnchors(sessionID).pipe(
+function readRequestAnchorsSafe(sessionID: string, model: ModelRef | undefined): WarmEffect<RequestAnchorFacts> {
+  return readRequestAnchors(sessionID, model).pipe(
     Effect.catchCause((cause) =>
-      logInfo("context_read_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(Effect.as({ requestStreaming: false })),
+      logInfo("context_read_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(
+        Effect.as({ requestStreaming: false }),
+      ),
     ),
   )
 }
@@ -1253,14 +1360,27 @@ function restoreSession(sessionID: string, stored: StoredState): WarmEffect<Warm
       return undefined
     }
 
-    const anchors = yield* readRequestAnchors(sessionID).pipe(
+    const anchors = yield* readRequestAnchors(sessionID, info.model).pipe(
       Effect.catchCause((cause) =>
         logInfo("restore_context_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(Effect.as(null)),
       ),
     )
     if (anchors === null || warm.draining) return undefined
 
-    return yield* activateSession(sessionID, stored, info, anchors, Date.now(), TIMER_GRACE_MS).pipe(
+    const pingAnchorAt = sanitizePingAnchor(stored.pingAnchorAt, anchors.modelChangedAt)
+    const scopedStored: StoredState = {
+      enabled: stored.enabled,
+      ...(pingAnchorAt === undefined ? {} : { pingAnchorAt }),
+    }
+    if (pingAnchorAt !== stored.pingAnchorAt) {
+      yield* writeStored(sessionID, scopedStored).pipe(
+        Effect.catchCause((cause) =>
+          logInfo("restore_ping_anchor_write_failed", { sessionID, error: String(Cause.squash(cause)) }),
+        ),
+      )
+    }
+
+    return yield* activateSession(sessionID, scopedStored, info, anchors, Date.now(), TIMER_GRACE_MS).pipe(
       Effect.catchCause((cause) =>
         logInfo("restore_activate_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(Effect.as(undefined)),
       ),
@@ -1384,12 +1504,14 @@ const DurationOption = Schema.Union([
 ])
 
 const ModelOptions = Schema.Struct({
+  allow: Schema.optional(Schema.Boolean),
   interval: Schema.optional(DurationOption),
   duration: Schema.optional(DurationOption),
 })
 
 const Options = Schema.Struct({
   prompt: Schema.optional(Schema.String.check(Schema.isNonEmpty())),
+  allow: Schema.optional(Schema.Boolean),
   interval: Schema.optional(DurationOption),
   duration: Schema.optional(DurationOption),
   minHitRate: Schema.optional(Schema.Number.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(1))),
@@ -1410,6 +1532,7 @@ function readConfig(options: Readonly<Record<string, unknown>> | undefined): War
     const intervalMs = toMs(value.interval)
     const durationMs = toMs(value.duration)
     models[key] = {
+      ...(value.allow === undefined ? {} : { allow: value.allow }),
       ...(intervalMs === undefined ? {} : { intervalMs }),
       ...(durationMs === undefined ? {} : { durationMs }),
     }
@@ -1417,6 +1540,7 @@ function readConfig(options: Readonly<Record<string, unknown>> | undefined): War
 
   return {
     prompt: raw.prompt ?? DEFAULTS.prompt,
+    allow: raw.allow ?? DEFAULTS.allow,
     intervalMs: toMs(raw.interval) ?? DEFAULTS.intervalMs,
     durationMs: toMs(raw.duration) ?? DEFAULTS.durationMs,
     minHitRate: raw.minHitRate ?? DEFAULTS.minHitRate,
@@ -1440,7 +1564,7 @@ const SIMPLE_EVENTS: Record<string, EventPayload> = {
 type BusEvent = {
   type: string
   created: number
-  data: { sessionID: string; started?: number; tokens?: TokenUsageInfo }
+  data: { sessionID: string; started?: number; tokens?: TokenUsageInfo; model?: ModelRef }
 }
 
 /** 把 OpenCode 事件转换成内部事件；生命周期事件先确保队列存在。 */
@@ -1452,6 +1576,15 @@ function dispatchBusEvent(event: BusEvent): WarmEffect<void> {
     if (event.type === "session.renamed") {
       if (!warm.sessions.has(event.data.sessionID)) return
       yield* warm.emit({ ...scope, type: "title.changed" })
+      return
+    }
+    if (event.type === "session.model.selected") {
+      if (!warm.sessions.has(event.data.sessionID)) return
+      yield* warm.emit({
+        ...scope,
+        type: "model.changed",
+        ...(event.data.model === undefined ? {} : { model: event.data.model }),
+      })
       return
     }
     const payload =
@@ -1534,7 +1667,7 @@ function* activateFlow() {
       types: [
         "session.step.started", "session.step.streamed", "session.step.ended", "session.step.failed",
         "session.compaction.started", "session.archived", "session.deleted", "session.moved",
-        "session.renamed",
+        "session.renamed", "session.model.selected",
       ],
     })
     .pipe(

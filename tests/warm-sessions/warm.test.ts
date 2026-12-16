@@ -7,7 +7,11 @@ const sessionID = "ses_test"
 const key = `session:${sessionID}`
 const usage = { input: 100, output: 1, reasoning: 0, cache: { read: 1000, write: 0 } }
 
-const assistant = (created: number, tokens: typeof usage | null = usage) => ({
+const assistant = (
+  created: number,
+  tokens: typeof usage | null = usage,
+  model: { id: string; providerID: string; variant?: string } = { id: "model", providerID: "provider" },
+) => ({
   id: `msg_${created}`,
   type: "assistant",
   time: { created: DateTime.makeUnsafe(created) },
@@ -15,7 +19,7 @@ const assistant = (created: number, tokens: typeof usage | null = usage) => ({
   finish: "stop",
   content: [],
   agent: "build",
-  model: { id: "model", providerID: "provider" },
+  model,
 })
 
 type Anchor = number
@@ -157,7 +161,7 @@ describe("warm-sessions", () => {
     const created = Date.now()
     await withFake(
       {
-        messages: [assistant(created)],
+        messages: [assistant(created, usage, { providerID: "p", id: "m" })],
         interval: "1h",
         duration: "12h",
         model: { providerID: "p", id: "m" },
@@ -174,6 +178,11 @@ describe("warm-sessions", () => {
     await expect(
       createFake({ messages: [assistant(Date.now())], interval: "auto" }),
     ).rejects.toThrow(/interval/)
+  })
+
+  test("配置缺省 allow 为 false", () => {
+    const { warm } = createQueueWarm()
+    expect(warm.config.allow).toBe(false)
   })
 
   test("开启时已经过期则命令失败，不 ping", async () => {
@@ -555,6 +564,212 @@ describe("warm-sessions", () => {
       async (fake) => {
         await fake.command()
         await waitFor(() => fake.title === "☀️ Test")
+      },
+    )
+  })
+
+  test("会话切换模型后停在 Stopped，保留 enabled 和会话运行时", async () => {
+    const created = Date.now()
+    await withFake(
+      { messages: [assistant(created)], interval: "30ms", duration: "1h" },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.generated >= 1)
+
+        await fake.run({
+          id: eventID(),
+          type: "session.model.selected",
+          data: { sessionID, model: { providerID: "provider", id: "m2" } },
+        })
+        await waitFor(() => fake.title === "💤 Test")
+        expect(await stored(fake)).toEqual({ enabled: true })
+        const count = fake.generated
+        await Bun.sleep(100)
+        expect(fake.generated).toBe(count)
+        expect(fake.title).toBe("💤 Test")
+
+        await stepStarted(fake)
+        await stepStreamed(fake)
+        await stepEnded(fake, usage)
+        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.generated > count)
+      },
+    )
+  })
+
+  test("切换模型后使用新模型的窗口配置", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [assistant(created)],
+        interval: "1h",
+        duration: "2h",
+        models: { "provider/m2": { interval: "20ms", duration: "1h" } },
+      },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "☀️ Test")
+
+        await fake.run({
+          id: eventID(),
+          type: "session.model.selected",
+          data: { sessionID, model: { providerID: "provider", id: "m2" } },
+        })
+        await waitFor(() => fake.title === "💤 Test")
+
+        await stepStarted(fake)
+        await stepStreamed(fake)
+        await waitFor(() => fake.generated >= 1)
+      },
+    )
+  })
+
+  test("timer 的 session.get 发现模型变化时丢弃旧锚点并停止", async () => {
+    const created = Date.now()
+    await withFake(
+      { messages: [assistant(created)], interval: "60ms", duration: "1h" },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "☀️ Test")
+        fake.setModel({ providerID: "provider", id: "m2" })
+        await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
+        await Bun.sleep(80)
+        expect(fake.generated).toBe(0)
+        expect(await stored(fake)).toEqual({ enabled: true })
+      },
+    )
+  })
+
+  test("重启时忽略切模型前的请求锚点和 ping 锚点", async () => {
+    const now = Date.now()
+    const old = now - 1000
+    const shared = createStorage({ [key]: { enabled: true, pingAnchorAt: old } })
+    await withFake(
+      {
+        storage: shared,
+        model: { providerID: "provider", id: "m2" },
+        messages: [
+          assistant(old),
+          {
+            id: "msg_switch",
+            type: "model-switched",
+            time: { created: DateTime.makeUnsafe(now - 500) },
+            model: { providerID: "provider", id: "m2" },
+          },
+        ],
+        interval: "20ms",
+        duration: "1h",
+      },
+      async (fake) => {
+        await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
+        await waitFor(async () => (await stored(fake))?.pingAnchorAt === undefined)
+        await Bun.sleep(100)
+        expect(fake.generated).toBe(0)
+        expect(await stored(fake)).toEqual({ enabled: true })
+      },
+    )
+  })
+
+  test("默认配置不允许保温，/keep-warm 被拒绝", async () => {
+    const created = Date.now()
+    await withFake(
+      { messages: [assistant(created)], allow: false, interval: "20ms", duration: "1h" },
+      async (fake) => {
+        await expect(fake.command()).rejects.toThrow("当前模型未允许保温")
+        await Bun.sleep(50)
+        expect(fake.generated).toBe(0)
+        expect(await stored(fake)).toBeUndefined()
+      },
+    )
+  })
+
+  test("模型级 allow 覆盖全局 allow，非法 allow 导致加载失败", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [assistant(created, usage, { providerID: "p", id: "m" })],
+        allow: false,
+        model: { providerID: "p", id: "m" },
+        models: { "p/m": { allow: true, interval: "20ms", duration: "1h" } },
+      },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.generated >= 1)
+      },
+    )
+    await expect(
+      createFake({ messages: [assistant(Date.now())], allow: "yes" as never }),
+    ).rejects.toThrow(/allow/)
+  })
+
+  test("切到不允许的模型后保持 Stopped，切回允许模型再发请求会恢复", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [assistant(created)],
+        allow: false,
+        interval: "20ms",
+        duration: "1h",
+        models: { "provider/model": { allow: true } },
+      },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "☀️ Test")
+
+        await fake.run({
+          id: eventID(),
+          type: "session.model.selected",
+          data: { sessionID, model: { providerID: "provider", id: "disabled" } },
+        })
+        await waitFor(() => fake.title === "💤 Test")
+        expect(await stored(fake)).toEqual({ enabled: true })
+
+        await stepStarted(fake)
+        await stepStreamed(fake)
+        await Bun.sleep(80)
+        expect(fake.title).toBe("💤 Test")
+        expect(fake.generated).toBe(0)
+
+        await fake.run({
+          id: eventID(),
+          type: "session.model.selected",
+          data: { sessionID, model: { providerID: "provider", id: "model" } },
+        })
+        await stepStarted(fake)
+        await stepStreamed(fake)
+        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.generated >= 1)
+      },
+    )
+  })
+
+  test("重启恢复不允许的模型时保持 dormant，可接收切回模型事件", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [assistant(created, usage, { providerID: "provider", id: "short" })],
+        model: { providerID: "provider", id: "short" },
+        allow: false,
+        initial: { [key]: { enabled: true, pingAnchorAt: created } },
+        interval: "20ms",
+        duration: "1h",
+        models: { "provider/model": { allow: true } },
+      },
+      async (fake) => {
+        await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
+        await Bun.sleep(80)
+        expect(fake.generated).toBe(0)
+
+        await fake.run({
+          id: eventID(),
+          type: "session.model.selected",
+          data: { sessionID, model: { providerID: "provider", id: "model" } },
+        })
+        await stepStarted(fake)
+        await stepStreamed(fake)
+        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.generated >= 1)
       },
     )
   })

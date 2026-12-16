@@ -17,6 +17,7 @@ export type FakeOptions = {
   messages?: any[]
   usage?: Usage
   title?: string | null
+  allow?: boolean
   interval?: string
   duration?: string
   getThrows?: boolean
@@ -33,7 +34,7 @@ export type FakeOptions = {
   initial?: Record<string, unknown>
   getDelayMs?: number
   generateDelayMs?: number
-  model?: { providerID: string; id: string }
+  model?: { providerID: string; id: string; variant?: string }
   models?: Record<string, unknown>
   storage?: FakeStorage
 }
@@ -113,6 +114,7 @@ export const createFake = async (options: FakeOptions = {}) => {
   let title = options.title === undefined ? "Test" : (options.title ?? undefined)
 
   let sessionLocation = options.sessionLocation ?? options.location ?? "/project"
+  let sessionModel = options.model ?? { id: "model", providerID: "provider" }
 
   const info = {
     id: "ses_test",
@@ -124,9 +126,7 @@ export const createFake = async (options: FakeOptions = {}) => {
       ...(options.archived === undefined ? {} : { archived: options.archived }),
     },
     location: { directory: sessionLocation },
-    ...(options.model === undefined
-      ? {}
-      : { model: { id: options.model.id, providerID: options.model.providerID } }),
+    model: sessionModel,
     tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
   }
 
@@ -162,6 +162,7 @@ export const createFake = async (options: FakeOptions = {}) => {
 
   const fake = {
     options: {
+      allow: options.allow ?? true,
       ...(options.interval === undefined ? {} : { interval: options.interval }),
       ...(options.duration === undefined ? {} : { duration: options.duration }),
       ...(options.models === undefined ? {} : { models: options.models }),
@@ -214,6 +215,10 @@ export const createFake = async (options: FakeOptions = {}) => {
   let cleaned = false
 
   const run = async (event: { type: string; data: Record<string, any>; id: string }) => {
+    if (event.type === "session.model.selected" && event.data.model !== undefined) {
+      sessionModel = event.data.model
+      info.model = sessionModel
+    }
     Queue.offerUnsafe(events, event)
     await Bun.sleep(5)
   }
@@ -261,6 +266,10 @@ export const createFake = async (options: FakeOptions = {}) => {
     setSessionLocation: (directory: string) => {
       sessionLocation = directory
       info.location.directory = directory
+    },
+    setModel: (model: { providerID: string; id: string; variant?: string }) => {
+      sessionModel = model
+      info.model = model
     },
     setTitle: (next: string | undefined) => {
       title = next
