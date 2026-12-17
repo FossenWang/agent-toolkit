@@ -82,4 +82,4 @@ grep title-local ~/.local/share/opencode/log/opencode.log
 - OpenCode 若改回「改标题也重新生成」，本插件会因为「已有标题」而自动让行，不需要跟着改
 - 子代理会话带标题这件事来自 OpenCode 的创建路径，不是插件行为；核对版本时一并看过
 
-核对版本：OpenCode 2.5.1（`@opencode/plugin` 类型依赖为 2.4.1；小模型失败后回退主模型一次的行为是否在 2.4.1 已存在未复核）。
+核对版本：OpenCode 2.5.1（`@opencode/plugin` 类型依赖同为 2.5.1）。
