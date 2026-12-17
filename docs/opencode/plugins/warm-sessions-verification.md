@@ -111,6 +111,23 @@ off 后标题：warm-real-deepseek（标记移除）
 - 锚点落盘不再按离线固定间隔清理；`/stop-warm` 保留 `pingAnchorAt`，enable 先按当前窗口判定再写 `enabled:true`。
 - 本轮未重跑真机；reload / move 的真实 provider 行为仍按下方未验证项跟踪。
 
+### 2026-12-17 隔离真机验证（6494cfa）
+
+临时 `HOME` / `XDG` / `opencode.jsonc` 启动独立 `opencode serve --standalone`，安装 `6494cfa`（sha256 `b60b3e9f…a535d`），使用真实 `opencode-go` 模型；临时配置 `interval=8s`、`duration=30s`，`deepseek-v4.1-flash` / `hy4-flash` 为 `allow:true`，`glm-5.3` 为 `allow:false`。测试完成后已删除临时环境。
+
+| 场景 | 结果 |
+| --- | --- |
+| `allow:false` 开启 | `glm-5.3` 上 `/keep-warm` 返回 `当前模型未允许保温`，无存储记录、无标题标记 |
+| 正常开启与 ping | `deepseek-v4.1-flash` 开启后标题 ☀️；8 秒后 ping，`ping_result verdict=warm hitRate≈0.985`，存储写入 `pingAnchorAt` + 完整 `pingModel`（含 `variant:"default"`） |
+| timer 触发时刻 | 连续 ping 的 `sinceLastRequestMs` 为 `8006 / 16013 / 24017ms`；`duration=30s` 在 `requestAnchorAt + 30020ms` 停止 `reason=idle`，没有晚一个 interval |
+| A→B→A 无请求 | 切到 `hy4-flash` 再切回 `deepseek-v4.1-flash`，标题保持 ☀️，下一次 ping 仍为 A，`pingModel` 保持 A |
+| A→B 后等 timer | 切到 B 不发请求，下一次 timer 停止 `reason=model_changed`，没有向 B 发 ping，存储变为 `{enabled:true}`，标题 💤 |
+| B 发真实请求恢复 | 在 B 发真实请求后标题 ☀️，随后 ping B，存储 `pingModel` 变为 B |
+| disabled tombstone | 刚 `/stop-warm` 的 tombstone 在 interval 内 reload 保留，超过 interval 后 reload 删除；手工写入缺 `pingModel` 的旧记录在 reload 时删除；带新鲜 `pingModel` 的孤儿记录保留到过期 |
+| reload / drain | 多次 reload 出现 `drain_done`，无 `handler_failed` / `write_failed` / `restore_*_failed` |
+
+本轮自动测试：`bun test tests/warm-sessions` 85 通过，`bun run typecheck`、`bun run typecheck:tsc` 通过。
+
 ### 仍未验证
 
 - 真正的 provider 错误（非用户中断）的 `step.failed` 形态
