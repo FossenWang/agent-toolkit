@@ -10,12 +10,14 @@
 - **标题来源**：会话首条 user 消息的第一个非空行；去掉行首 Markdown 标记（`#`、`>`、`*`、`-`），压缩连续空白。按码点计最多 40 字符，正好 40 个不加省略号；超长时有空格则优先在空格处断词（保留前缀不足 10 字符时改为硬截），硬截结果去掉尾部标点，再追加 `…`
 - **已有标题时不接管**：`session.title` 有值且不是时间戳占位标题（`New session - <ISO>` / `Child session - <ISO>`）时直接返回，留给原本的链路；占位标题视为未命名
 - **拿不到文本时不接管**：首条消息是纯附件、或读不到会话 / 读不到消息，都安静地让原链路处理；插件回调内的任何异常都不会抛出
-- **不解析提示词**：只用 `session.hook("title")`、`session.get`、`session.context` 三个公开接口，不认识 OpenCode 的模板字符串
-- **不调用模型**，也不干预手动改名（`/rename <文字>` 走的是改名路径）
+- **可选：免费模型放行**：配置 `passFreeModels: true` 后，若本次标题请求所用模型标价全零，则不写 `event.result`，交给 OpenCode 的标题模型生成；付费、查不到模型或查询出错的，仍走本地标题。默认关闭
+- **不解析提示词**：只用 `session.hook("title")`、`session.get`、`session.context`、`model.list` 这几个公开接口，不认识 OpenCode 的模板字符串
+- **默认不调用模型**，也不干预手动改名（`/rename <文字>` 走的是改名路径）
 
 ## 与 `agents.title.model` 的关系
 
-同时开启时插件优先：hook 写入 `event.result` 后，OpenCode 在发起模型请求前直接采用该结果，`agents.title.model`（以及旧配置 `small_model`）不会被调用，标题模型的选择不影响本插件。想改用模型生成标题时，需要关闭本插件。
+- 开关关闭（默认）：插件总是优先，hook 写入 `event.result` 后 OpenCode 在发起模型请求前直接采用该结果，`agents.title.model`（以及旧配置 `small_model`）不会被调用。
+- 开关开启：标题请求所用模型为免费时放行，由 OpenCode 的标题模型路径生成——此时配置了 `agents.title.model` 就用它，否则按 OpenCode 默认选模型；付费或判定不了的模型仍由插件写本地标题，不调用模型。
 
 ## 子代理会话不会被接管
 
@@ -24,7 +26,7 @@
 于是：
 
 - OpenCode 不会为它发起标题请求——标题生成只在「根会话 + 还没有标题」时发生；
-- 插件即使被调用，也会因为 `session.title !== undefined` 直接让行。
+- 插件即使被调用，也会因为已有标题直接让行。
 
 子代理卡片上显示的就是那个 `description`，和本插件无关。这也意味着给子代理起名要准确，它不会像普通会话那样按首行或模型结果改写。
 
@@ -54,10 +56,32 @@ cp -r opencode/plugins/title-local ~/.config/opencode/plugins/
 
 两种方式不要同时用，否则同一插件加载两次。用 `opencode plugin list` 检查，同一 ID 出现两次就是重复了。
 
+## 配置
+
+| 选项 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `passFreeModels` | boolean | `false` | `true` 时免费模型放行给 OpenCode 的标题模型，付费或判定不了的仍走本地标题；只有严格等于 `true` 才生效 |
+
+传 options 必须用对象写法，字符串写法和全局发现目录都无法传参、使用默认值：
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/Path/to/agent-toolkit/opencode/plugins/title-local",
+      "options": { "passFreeModels": true }
+    }
+  ]
+}
+```
+
+「免费」按 `model.list` 里的标价判断：模型存在且 `cost` 非空，所有档位的 input、output、cache 读写都为 0。查不到模型、定价为空或查询报错一律按非免费处理。它只看标价，不代表免费池额度可用；限时免费（promotion）不计入免费。
+
 ## 验证
 
 1. 新开一个会话，发送任意消息
-2. 标题应当就是这条消息的首行（去掉了 Markdown 前缀），而不是模型生成的短语
+2. 默认（开关关闭或付费模型）标题应当就是这条消息的首行（去掉了 Markdown 前缀），而不是模型生成的短语；开关开启且标题模型为免费时，标题来自模型
 3. `opencode api get /api/session` 可以直接查到 title
 
 没生效时看日志：
@@ -81,5 +105,6 @@ grep title-local ~/.local/share/opencode/log/opencode.log
 - 「标题请求只在首条输入后、首轮请求前发出」是 OpenCode 的调度行为，插件不依赖这个时序，只是它决定了插件的实际触发时机
 - OpenCode 若改回「改标题也重新生成」，本插件会因为「已有标题」而自动让行，不需要跟着改
 - 子代理会话带标题这件事来自 OpenCode 的创建路径，不是插件行为；核对版本时一并看过
+- 开关开启时依赖 `model.list` 的定价字段（`Model.Info.cost`）和标题请求 hook 带的 `event.model`（本次 attempt 实际使用的模型）
 
 核对版本：OpenCode 2.5.1（`@opencode/plugin` 类型依赖同为 2.5.1）。
