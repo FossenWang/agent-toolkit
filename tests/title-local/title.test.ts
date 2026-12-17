@@ -270,15 +270,15 @@ describe("title-local", () => {
       return event
     }
 
-    test("默认关闭时免费模型仍走本地标题", async () => {
+    test("默认开启时免费模型放行", async () => {
       const event = await runWith({ models: [freeModel] })
-      expect(event.result).toBe("local title")
-    })
-
-    test("开启时免费模型放行", async () => {
-      const event = await runWith({ options: { passFreeModels: true }, models: [freeModel] })
       expect(event.result).toBeUndefined()
       expect("result" in event).toBe(false)
+    })
+
+    test("passFreeModels 显式关闭时免费模型仍走本地标题", async () => {
+      const event = await runWith({ options: { passFreeModels: false }, models: [freeModel] })
+      expect(event.result).toBe("local title")
     })
 
     test("开启时付费模型走本地标题", async () => {
@@ -363,6 +363,16 @@ describe("title-local", () => {
       }
       expect(error).toBeUndefined()
       expect(event.result).toBe("local title")
+    })
+
+    test("enabled 为 false 时不注册 hook", async () => {
+      const { hookCount } = await setup({ options: { enabled: false } })
+      expect(hookCount).toBe(0)
+    })
+
+    test("enabled 为 false 时即使 passFreeModels 为 true 也不注册 hook", async () => {
+      const { hookCount } = await setup({ options: { enabled: false, passFreeModels: true }, models: [freeModel] })
+      expect(hookCount).toBe(0)
     })
 
     test("开启时已有标题一律让行", async () => {

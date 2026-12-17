@@ -60,7 +60,8 @@ const isFreeModel = (model: ModelRef | undefined, models: ReadonlyArray<ModelInf
 export default Plugin.define({
   id: "title-local",
   async setup(ctx) {
-    const passFreeModels = ctx.options.passFreeModels === true
+    if (ctx.options.enabled === false) return
+    const passFreeModels = ctx.options.passFreeModels !== false
 
     const freeTitleModel = async (model: ModelRef | undefined) => {
       try {

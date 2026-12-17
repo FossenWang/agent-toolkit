@@ -34,6 +34,8 @@ export type FakeOptions = {
 
 export type Fake = {
   ctx: Ctx
+  /** setup 注册的 hook 数量 */
+  hookCount: number
   /** 触发注册的 title 回调 */
   run: (event: TitleEvent) => Promise<void>
 }
@@ -71,6 +73,7 @@ export const createFake = async (options: FakeOptions = {}): Promise<Fake> => {
 
   return {
     ctx,
+    hookCount: captured.length,
     run: async (event) => {
       if (captured.length !== 1) {
         throw new Error(`expected exactly one hook, got ${captured.length}`)
