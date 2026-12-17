@@ -177,7 +177,7 @@ move 只涉及 location 资格，不涉及所有权协商：
 | --- | --- |
 | `duration` 窗口结束 | Stopped(`idle`) |
 | compaction | Stopped(`compacted`) |
-| 连续 2 次命中率不足：`read / (input + read + write) < minHitRate`（含 `read == 0`） | 第 1 次容忍并把该 ping 当作新锚点，第 2 次 Stopped(`cache_miss`)，默认 `0.8`，暂定 |
+| 连续 2 次命中率不足：`read / (input + read + write) < minHitRate`（含 `read == 0`） | 第 1 次容忍并把该 ping 当作新锚点，第 2 次 Stopped(`cache_miss`)，默认 `0.8` |
 | ping 请求最终失败（且不是旧锚点结果） | Stopped(`ping_failed`) |
 | 当前模型 `allow:false` | Stopped(`model_disallowed`)，不排期、不 ping |
 | 手动关闭 | Off |
@@ -274,13 +274,13 @@ miss = hit < minHitRate
         "models": {
           "opencode-go/deepseek-v4.1-flash": {
             "allow": true,
-            "interval": "22 minutes",
+            "interval": "30 minutes",
             "duration": "12 hours"
           },
           "opencode-go/hy4-flash": {
             "allow": true,
-            "interval": "22 minutes",
-            "duration": "6 hours"
+            "interval": "8 minutes",
+            "duration": "2 hours"
           }
         }
       }
@@ -297,7 +297,7 @@ miss = hit < minHitRate
 | `allow` | `false` | 模型是否允许保温；不是会话状态的 `enabled` |
 | `interval` | `8m` | ping 间隔 |
 | `duration` | `180m` | 保温窗口，从最近一次真实请求算 |
-| `minHitRate` | `0.8` | ping 自身缓存命中率阈值；暂定，待实测校准 |
+| `minHitRate` | `0.8` | ping 自身缓存命中率阈值；日志样本（命中 ≥0.9145、miss ≤0.0221）校准后保留 |
 | `models` | `{}` | `providerID/modelID` -> `{ allow?, interval?, duration? }`，覆盖全局策略 |
 
 - 读取时机：enable、restore、timer 触发和模型切换时，用 `session.get().model` 或选择事件里的模型直接查插件配置，不访问模型列表；
@@ -319,10 +319,10 @@ miss = hit < minHitRate
 
 以 `opencode-go` 当前价格为例（价格会随模型目录变化）：
 
-| 模型 | input | cache read | `r` | `N` | 22m interval 的 `T_max` | 推荐 `duration` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `deepseek-v4.1-flash` | 0.15 | 0.003 | 2.00% | 50 | 18h20m | `12 hours`（约 32 次 ping，0.64 次冷请求成本） |
-| `hy4-flash` | 0.07 | 0.003 | 4.29% | 约 23.3 | 约 8h33m | `6 hours`（约 16 次 ping，0.69 次冷请求成本） |
+| 模型 | input | cache read | `r` | `N` | 实测缓存边界 | 配置 `interval` | `T_max` | 推荐 `duration` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `deepseek-v4.1-flash` | 0.15 | 0.003 | 2.00% | 50 | (35, 40] 分钟 | 30 分钟 | 25h | `12 hours`（约 24 次 ping，0.48 次冷请求成本） |
+| `hy4-flash` | 0.07 | 0.003 | 4.29% | 约 23.3 | (10, 12] 分钟 | 8 分钟 | 约 3h6m | `2 hours`（约 15 次 ping，0.64 次冷请求成本） |
 
 注意：
 

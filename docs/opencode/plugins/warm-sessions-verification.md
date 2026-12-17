@@ -125,14 +125,19 @@ off 后标题：warm-real-deepseek（标记移除）
 | B 发真实请求恢复 | 在 B 发真实请求后标题 ☀️，随后 ping B，存储 `pingModel` 变为 B |
 | disabled tombstone | 刚 `/stop-warm` 的 tombstone 在 interval 内 reload 保留，超过 interval 后 reload 删除；手工写入缺 `pingModel` 的旧记录在 reload 时删除；带新鲜 `pingModel` 的孤儿记录保留到过期 |
 | reload / drain | 多次 reload 出现 `drain_done`，无 `handler_failed` / `write_failed` / `restore_*_failed` |
+| 归档状态下直接 `session.generate` | 临时子会话归档后直接调用 `generate` 仍正常返回 `OK` 与 tokens（`input=6213, cache.read=768`），无报错；归档不阻断上游 generate，插件仍靠 `session.archived` 事件自行停保温 |
+| 多目录 / move | 独立 `opencode serve` 中创建目录 A 会话并 `/keep-warm`，标题 ☀️；15s 后 ping warm（`hitRate=0.973`）；调用 `session.move` 移到目录 B 后标题保持 ☀️，随后 30s / 45s 的 ping 仍命中（`0.948` / `0.998`），无重复 ping |
+| 长请求：tool 相位 | interval=8s，让 agent 执行 `sleep 25` 工具；工具执行期间 8s / 16s / 24s 的 ping 均正常命中（`hitRate≈0.99`），标题保持 ☀️，工具结束后继续排期 |
+| 长请求：流式响应 | interval=5s，一次响应 firstToken≈2.55s、streamed≈26.5s：pre-token 窗口的 ping 正常命中；流式中到期的 timer 记 `ping_skipped reason=streaming`；流式结束后的 timer 因锚点（dispatch）距今超过 interval+grace 判 `expired` 停止（💤），符合保守判据 |
+| 真实 provider 错误 | 隔离库里临时把凭据改为无效 key，真实请求返回 assistant `finish=error`、`error.type=provider.auth`、session `outcome=failed`；插件未误停（标题保持 ☀️），恢复凭据后下一发 ping 命中（`hitRate=0.983`），说明 `Step.Failed` 回退旧确认锚点并重排有效 |
+| 多次手动 compaction | 同一会话连续两次 `/compact`：每次都 `stop reason=compacted`、标题 💤；中间发真实请求恢复 ☀️。观察到 compaction 只清内存证据，存储里仍保留旧 `pingAnchorAt`/`pingModel`；新请求和重启路径以 request anchor 为准，未观察到误恢复 |
+| 自动 compaction | 隔离配置 `compaction.buffer="99%"` 压低阈值（约 1% 窗口）；发送大 prompt 后自动触发 compaction，插件收到 `compaction.started` 停止（`reason=compacted`，标题 💤） |
 
 本轮自动测试：`bun test tests/warm-sessions` 85 通过，`bun run typecheck`、`bun run typecheck:tsc` 通过。
 
 ### 仍未验证
 
-- 真正的 provider 错误（非用户中断）的 `step.failed` 形态
-- 归档状态下直接 `session.generate`（不经 command）的行为
-- 多次 compaction、`native` 形式、自动 compaction
+- `native` compaction：当前 `opencode-go` 模型路由不支持 provider 级压缩（本地仅有 `xai-responses` 路线实现 compact），没有可用 provider 凭据，留给支持的环境验证
 - 两个 server 共享 data dir 时的双 ping（明确不支持）
 - 命中率 miss 的更多样本
 
@@ -140,10 +145,10 @@ off 后标题：warm-real-deepseek（标记移除）
 
 ## 待研究
 
-- **命中率判据**：已改为 ping 自身 `cache.read / (input + read + write) < minHitRate`，默认 `0.8`；不再依赖上一发 anchor。阈值仍需更多缓存块粒度、部分失效和成本样本校准。
+- **命中率判据**：已改为 ping 自身 `cache.read / (input + read + write) < minHitRate`，默认 `0.8`；不再依赖上一发 anchor。已用现有日志 415 条 `ping_result`（413 条 deepseek + 2 条 hy4-flash-free）校准：超出阈值的命中最低 0.9145，miss 最高 0.0221，0.1–0.9 区间没有样本；保留 0.8，两侧余量充足，部分命中样本仍需后续观察。
 - **失败/中断后的 timer 恢复**：已定；见过 `Step.Streamed` 的失败不改变保温状态；首 token 前的失败按现有锚点重新评估，锚点仍存活就重排，否则停止。
 - **适配器接入顺序**：已定用 `session.step.started/streamed/ended/failed` 做请求生命周期；`Step.Started` 提供 dispatch 时间，`Step.Streamed` 标记请求结束，`Step.Ended/Failed` 提供 usage。`context` hook 已移除。
 - **reload**：已实现「新旧实例交接」。`opencode reload` 的 location 重建路径在被执行中的 step / shell 拖住时，新旧实例会重叠；新实例通过进程内实例目录接管旧实例。改配置 / 插件文件走 `Plugin.activate`，严格串行。
 - **删除/归档清理**：事件形态已验证；懒清理 vs 事件即时清理仍待定。
-- 真正的 provider 错误（非中断）、归档状态下直接 generate、`native` / 自动 compaction：还没验证。
+- 真正的 provider 错误（非中断）、多次/自动 compaction 已验证；`native` compaction 本地无支持 provider，未验证；归档状态下直接 generate 已验证可正常返回。
 - 存储版本字段暂不引入；锚点清理已按 compaction 下界处理。
