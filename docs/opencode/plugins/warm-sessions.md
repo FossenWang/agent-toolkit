@@ -32,7 +32,8 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 | 范围 | 只处理顶层会话，subagent 不参与 |
 | 空会话 | 没有真实请求锚点，`/keep-warm` 被拒绝；先发一条消息再开启 |
 | 模型资格 | `allow` 控制模型是否允许保温，默认 `false`；不允许的模型拒绝 `/keep-warm` |
-| 归档 | 归档等于 Off；取消归档不自动恢复，需要重新 `/keep-warm` |
+| 归档 | 归档等于 Off，去掉标题标记；取消归档保持 Off，不自动恢复，需要重新 `/keep-warm` |
+| fork | 子会话未开启保温，剥离从父会话继承的标题标记 |
 | 删除 | 结束生命周期并清理存储 |
 | 反馈 | 标题标记 ☀️ / 💤，日志留痕；不写合成消息 |
 
@@ -74,7 +75,8 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 - 触发点：状态迁移（activate / restore / step.streamed / step.failed / stop / compaction / off / 归档）非强制同步；`/keep-warm` 对已开启会话和 `session.renamed` 强制同步。
 - `session.renamed` 只对本实例已管理的会话投递 `title.changed`，不 `ensureQueue`、不复活冷会话。
 - 未命名或精确 timestamp fallback 标题（`New session - <created ISO>` / `Child session - ...`）阶段不主动写标题；自动命名完成后由 rename 事件补标记，避免打断标题生成。
-- 标题读 / 写失败记 `title_read_failed` / `title_write_failed`，不改保温状态、不更新 `appliedMark`，随下一次触发重试。
+- 未管理会话的标题残留：`session.forked` 子会话、`session.unarchived` 会话和 restore 发现的已归档会话直接剥离前导标记，保留其余文字和 `(fork #N)` 后缀；这些清理不进会话队列。取消归档发现存储仍为 `enabled:true` 时补写 disabled tombstone。
+- 已管理会话的标题同步读 / 写失败记 `title_read_failed` / `title_write_failed`，不改保温状态、不更新 `appliedMark`，随下一次触发重试；未管理会话的残留清理不吞错误，由订阅或恢复的错误路径处理。
 
 ## 实现细节
 
@@ -91,7 +93,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 ### 开启 / 重启恢复
 
 1. 启动 scan 读取持久化快照：enabled 记录进入恢复；disabled tombstone 只按 ping 证据判断缓存是否过期——缺 `pingModel` / 无 `pingAnchorAt`，或 `now >= pingAnchorAt + resolveWindow(pingModel).intervalMs` 才删除，否则保留。清理不读 session/context，不加字段、不加 timer。
-2. 对每个 enabled session 读 `session.get`：父会话跳过；`location` 与实例不一致跳过；已归档写 `enabled:false` 并保留有效 ping 证据（`pingAnchorAt` + `pingModel`）。当前模型 `allow:false` 时仍创建 dormant 运行时（不加载进行中请求锚点，标题 💤，不排期、不 ping），以便继续接收 `model.changed` 和请求事件。
+2. 对每个 enabled session 读 `session.get`：父会话跳过；`location` 与实例不一致跳过；已归档写 `enabled:false`、保留有效 ping 证据（`pingAnchorAt` + `pingModel`）并剥离标题标记。当前模型 `allow:false` 时仍创建 dormant 运行时（不加载进行中请求锚点，标题 💤，不排期、不 ping），以便继续接收 `model.changed` 和请求事件。
 3. 读 `session.context` 得到当前模型真实锚点和最新 completed compaction。先找最后一条有效真实请求；它属于当前模型才作为请求锚点，不属于则没有当前模型的有效请求锚点。ping 证据与当前模型不匹配则丢弃。恢复时 assistant 只要有 tokens 就可以作为请求锚点，不要求它成功结束；aborted 也可能带真实 tokens，全 0 tokens 才跳过。
 4. 恢复直接应用状态（`applyFacts` + `resume`），不经过事件队列；恢复不是事件。
 5. `resume` 使用 5s grace：超过间隔但在 5s 内仍判 warm，排到时间锚点 + 间隔（可能已过去，下一 tick 立即触发）；超出 grace 才进入 Stopped。
@@ -337,6 +339,7 @@ miss = hit < minHitRate
 - compaction 后停止，等下一条真实请求。
 - 重启后从会话事实重新评估；tombstone 能在缓存仍存活时恢复。
 - `/stop-warm` 保留 tombstone；归档等于 Off；删除会清理；startup scan 只清理缺 ping 证据或按 `pingModel` 窗口已过期的 disabled tombstone。
+- fork 子会话和取消归档会话剥离残留标题标记；取消归档不自动恢复保温，并修正残留的 `enabled:true`。
 - `Step.Started` 立即确立乐观锚点、清 `stopped` 并切标题；`Step.Streamed` 确认锚点并排下一发；`Step.Ended` 只提供 usage。
 - `requestStreaming` 时 timer 到期直接丢弃，由 step 结束事件重新排；tool 相位不特殊处理。
 - `Step.Streamed` 后请求视为确认完成，不依赖 usage；首 token 前失败由 `Step.Failed` 清除本次 `Step.Started` 的乐观锚点。

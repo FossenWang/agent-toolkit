@@ -64,6 +64,7 @@
 - **外部事实在适配器入口拒绝未接管会话**：不靠队列 `closing` 丢事件，队列函数不判断 `sessions` 所有权；`warm.emit` 仍不检查 drain 状态，drain 完成后没有可写队列，晚到事件自然丢弃。会话是否还活着只看 `sessions` 里是否还是同一个对象。
 - **命令在 drain 开始时 dispose transform**：cleanup 窗口内不再有新命令；已开始执行的命令由 drain 等待并结算。
 - **标题按期望值同步**：mark 由 `enabled` + `stopped` 推导；状态迁移外，`session.renamed` 也触发一次比较式同步，标记未变时靠 `appliedMark` 零 I/O。未命名 / fallback 阶段不写，等 rename 事件补标记。
+- **未管理会话直接清理标题残留**：fork 子会话、取消归档会话和 restore 发现的归档会话剥离前导标记；`session.forked` / `session.unarchived` 在适配器直接处理，不进队列。取消归档同时修正残留的 `enabled:true`，保持 Off 语义。
 - **关闭不按时间删锚点**：`/stop-warm` / 归档只写 `{enabled:false, pingAnchorAt, pingModel}`；是否还能复用由 enable 时的当前窗口判定，不在关闭时丢证据。
 - **enable 先判定再写 enabled:true**：无请求锚点或已过期时命令失败，保留 tombstone，避免盘上 enabled:true、运行时却已 stop。
 - **持久化存 `enabled` + ping 证据（`pingAnchorAt` + `pingModel`）**：不存当前会话 model、usage 明细、停止原因或版本字段；派生写失败只记日志。没有 `pingModel` 等价于没有 `pingAnchorAt`，旧记录在启动时丢弃/清理，不按最大 interval 猜测。

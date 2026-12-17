@@ -77,6 +77,7 @@ ping.succeeded / ping.failed
 - 外部事实由适配器准入：本实例已接管该会话，或处于 setup 缓冲期，才写入队列；没有 runtime 的会话不再接收新的外部事实。
 - 生命周期事件也进入会话队列，由 handler 统一处理，不再直接调用适配器函数；它们先 `warm.ensureQueue`，没有 runtime 也能执行。
 - `session.renamed` 只对 `warm.sessions` 已存在的会话投递 `title.changed`，不创建队列。
+- `session.forked` / `session.unarchived` 在适配器直接处理，不进 `pending`、不进队列、不新增内部事件：目标会话不在 `warm.sessions` 时剥离标题残留；未归档还会在存储为 `enabled:true` 时补写 disabled tombstone。
 - `warm.emit` 负责补齐 `at` 和 `id`，id 只用于日志和排障，不做去重。
 - setup 期间 `warm.emit` 写入实例的 `pending`；`warm.flushPending` 之后才进入队列。
 - 会话关闭后，已经入队的内部事件（timer / ping / intent）和已排队事实继续处理；只有之后到达的外部事实在适配器入口被拒绝。
@@ -303,7 +304,7 @@ session:<sessionID> -> {
 - `enabled` 是显式字段，不靠 key 是否存在来推断。
 - `/stop-warm` 保留 tombstone：`enabled:false`，ping 证据（`pingAnchorAt` + `pingModel`）保留。再次开启时可以复用最后一次 ping 锚点；如果缓存已冷、模型变更或缺少模型，锚点失效。
 - `/stop-warm` 的读取或落盘失败会让命令失败，内存里的保温状态保持不变；不会出现“界面已关闭、重启后又恢复”的情况。
-- 归档同样写 `enabled:false`；取消归档不自动恢复保温。
+- 归档同样写 `enabled:false`；restore 发现已归档会话也会写 disabled 并剥离标题标记；取消归档不自动恢复保温，发现残留 `enabled:true` 时补写 disabled tombstone。
 - 请求锚点不持久化，从 `session.context` 重建：取最后一条有效真实请求并记录其模型；它匹配当前模型才算有效；若它还在流式，再向前找同模型最近确认锚点。
 - 不持久化当前会话 model、stop reason、窗口锚点、统计字段、事件日志。当前模型从 session / 选择事件读取；`pingModel` 只是缓存证据的归属模型，用于配置窗口查找、模型一致性校验和 tombstone 清理；模型身份统一为 `providerID/id/variant`（`variant` 缺省 `default`）。
 - ping 证据校验：`pingModel` 必须与当前模型 `sameModel`。没有 `pingModel` 的旧记录等价于没有 ping 锚点：restore 时丢弃并写回清理后的快照；disabled 清理时直接删除 key。`model-switched` 时间戳不再作为缓存失效依据（实测切走再切回且无真实请求时 provider 缓存仍有效）。

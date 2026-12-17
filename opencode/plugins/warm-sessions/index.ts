@@ -746,6 +746,31 @@ function syncTitle(session: WarmSession, force = false): WarmEffect<void> {
   })
 }
 
+/** 剥离未管理会话标题上的插件标记；失败只记日志。 */
+function stripTitleMark(sessionID: string, current?: SessionInfo): WarmEffect<void, unknown> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const info = current ?? (yield* warm.ctx.session.get({ sessionID: sid(sessionID) }))
+    if (isUntitled(info)) return
+
+    const title = info.title ?? ""
+    if (markIn(title) === undefined) return
+    const desired = title.replace(MARKS, "").trim()
+    yield* warm.ctx.session.update({ sessionID: sid(sessionID), title: desired })
+  })
+}
+
+/** 取消归档：保持 Off，修正可能残留的 enabled:true 并剥离标题标记。 */
+function handleUnarchived(sessionID: string): WarmEffect<void, unknown> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    if (warm.sessions.has(sessionID)) return
+    const stored = yield* readStored(sessionID)
+    if (stored?.enabled === true) yield* settleDisabled(sessionID, pingEvidenceOf(stored))
+    yield* stripTitleMark(sessionID)
+  })
+}
+
 function clearTimer(queue: SessionQueue | undefined): Effect.Effect<void> {
   return Effect.gen(function* () {
     if (queue?.timer !== undefined) yield* Fiber.interrupt(queue.timer.fiber)
@@ -1414,7 +1439,7 @@ function activateSession(
 }
 
 /** 读事实 → 创建会话 → 应用状态；失败就不创建。 */
-function restoreSession(sessionID: string, stored: StoredState): WarmEffect<WarmSession | undefined> {
+function restoreSession(sessionID: string, stored: StoredState): WarmEffect<WarmSession | undefined, unknown> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
     const existing = warm.sessions.get(sessionID)
@@ -1434,6 +1459,7 @@ function restoreSession(sessionID: string, stored: StoredState): WarmEffect<Warm
           logInfo("restore_archive_settle_failed", { sessionID, error: String(Cause.squash(cause)) }),
         ),
       )
+      yield* stripTitleMark(sessionID, info)
       return undefined
     }
 
@@ -1544,7 +1570,7 @@ function onDeleted(event: EventOf<"session.deleted">): WarmEffect<void> {
 }
 
 /** move：本实例不再拥有该 location 时关闭；目标实例各自恢复。 */
-function onMoved(event: EventOf<"session.moved">): WarmEffect<void> {
+function onMoved(event: EventOf<"session.moved">): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
     const info = yield* warm.ctx.session.get({ sessionID: sid(event.sessionId) }).pipe(
@@ -1653,11 +1679,19 @@ type BusEvent = {
 }
 
 /** 把 OpenCode 事件转换成内部事件；生命周期事件先确保队列存在。 */
-function dispatchBusEvent(event: BusEvent): WarmEffect<void> {
+function dispatchBusEvent(event: BusEvent): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
     const at = event.type === "session.step.started" ? (event.data.started ?? event.created) : event.created
     const scope = { sessionId: event.data.sessionID, at }
+    if (event.type === "session.forked") {
+      if (!warm.sessions.has(event.data.sessionID)) yield* stripTitleMark(event.data.sessionID)
+      return
+    }
+    if (event.type === "session.unarchived") {
+      yield* handleUnarchived(event.data.sessionID)
+      return
+    }
     if (event.type === "session.renamed") {
       if (!warm.sessions.has(event.data.sessionID)) return
       yield* warm.emit({ ...scope, type: "title.changed" })
@@ -1757,7 +1791,7 @@ function* activateFlow() {
       types: [
         "session.step.started", "session.step.streamed", "session.step.ended", "session.step.failed",
         "session.compaction.started", "session.archived", "session.deleted", "session.moved",
-        "session.renamed", "session.model.selected",
+        "session.renamed", "session.model.selected", "session.forked", "session.unarchived",
       ],
     })
     .pipe(

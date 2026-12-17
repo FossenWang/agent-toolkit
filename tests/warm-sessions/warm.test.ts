@@ -342,6 +342,90 @@ describe("warm-sessions", () => {
     )
   })
 
+  test("fork 子会话剥离继承的标题标记并保留后缀", async () => {
+    await withFake({ messages: [], title: "☀️ Parent (fork #1)" }, async (fake) => {
+      await fake.run({
+        id: eventID(),
+        type: "session.forked",
+        data: { sessionID, parentID: "ses_parent" },
+      })
+      await waitFor(() => fake.title === "Parent (fork #1)")
+      expect(fake.updates.length).toBe(1)
+    })
+  })
+
+  test("取消归档保持 Off，剥离标记且不自动恢复保温", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [assistant(created)],
+        title: "💤 Parent",
+        initial: { [key]: { enabled: false, pingAnchorAt: created, pingModel: defaultModel } },
+        interval: "1h",
+      },
+      async (fake) => {
+        await fake.run({ id: eventID(), type: "session.unarchived", data: { sessionID } })
+        await waitFor(() => fake.title === "Parent")
+        await Bun.sleep(50)
+        expect(fake.generated).toBe(0)
+        const record = (await stored(fake)) as { enabled?: boolean; pingAnchorAt?: number }
+        expect(record?.enabled).toBe(false)
+        expect(record?.pingAnchorAt).toBe(created)
+      },
+    )
+  })
+
+  test("取消归档修正残留的 enabled:true", async () => {
+    const created = Date.now()
+    const shared = createStorage()
+    await withFake(
+      { messages: [assistant(created)], title: "☀️ Test", storage: shared, interval: "1h" },
+      async (fake) => {
+        await Effect.runPromise(
+          shared.set(key, { enabled: true, pingAnchorAt: created, pingModel: defaultModel }),
+        )
+        await fake.run({ id: eventID(), type: "session.unarchived", data: { sessionID } })
+        await waitFor(() => fake.title === "Test")
+        await waitFor(async () => (await stored(fake))?.enabled === false)
+        expect((await stored(fake))?.pingAnchorAt).toBe(created)
+        expect((await stored(fake))?.pingModel).toEqual(defaultModel)
+      },
+    )
+  })
+
+  test("fork / unarchive 不处理已管理会话和无标记标题", async () => {
+    const created = Date.now()
+    await withFake(
+      { messages: [assistant(created)], title: "☀️ Test", interval: "1h", duration: "2h" },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "☀️ Test")
+        const count = fake.updates.length
+        await fake.run({
+          id: eventID(),
+          type: "session.forked",
+          data: { sessionID, parentID: "ses_parent" },
+        })
+        await fake.run({ id: eventID(), type: "session.unarchived", data: { sessionID } })
+        await Bun.sleep(50)
+        expect(fake.title).toBe("☀️ Test")
+        expect(fake.updates.length).toBe(count)
+      },
+    )
+    await withFake({ messages: [], title: "Plain" }, async (fake) => {
+      await fake.run({ id: eventID(), type: "session.unarchived", data: { sessionID } })
+      await Bun.sleep(30)
+      expect(fake.updates.length).toBe(0)
+      expect(fake.title).toBe("Plain")
+    })
+    await withFake({ messages: [], title: null }, async (fake) => {
+      await fake.run({ id: eventID(), type: "session.forked", data: { sessionID, parentID: "ses_parent" } })
+      await Bun.sleep(30)
+      expect(fake.updates.length).toBe(0)
+      expect(fake.title).toBeUndefined()
+    })
+  })
+
   test("未命名会话不主动写标记，自动命名后补上", async () => {
     const created = Date.now()
     await withFake({ messages: [assistant(created)], title: null, interval: "1h", duration: "2h" }, async (fake) => {
@@ -1431,17 +1515,19 @@ describe("warm-sessions", () => {
     }
   })
 
-  test("启动时发现归档会话会写 tombstone", async () => {
+  test("启动时发现归档会话会写 tombstone 并剥离标题标记", async () => {
     const created = Date.now()
     let fake: Awaited<ReturnType<typeof createFake>> | undefined
     try {
       fake = await createFake({
         messages: [assistant(created)],
+        title: "☀️ Test",
         initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created), pingModel: defaultModel } },
         archived: Date.now(),
       })
       await waitFor(async () => (await stored(fake!))?.enabled === false)
       expect((await stored(fake))?.pingAnchorAt).toBeDefined()
+      await waitFor(() => fake!.title === "Test")
     } finally {
       await fake?.cleanup()
     }
