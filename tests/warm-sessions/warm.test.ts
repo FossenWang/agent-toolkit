@@ -5,6 +5,7 @@ import { createFake, createStorage, waitFor, type FakeOptions } from "./helpers.
 
 const sessionID = "ses_test"
 const key = `session:${sessionID}`
+const defaultModel = { id: "model", providerID: "provider" }
 const usage = { input: 100, output: 1, reasoning: 0, cache: { read: 1000, write: 0 } }
 
 const assistant = (
@@ -46,14 +47,14 @@ const openAssistant = (
   ...(options.error === undefined ? {} : { error: options.error }),
   content: [],
   agent: "build",
-  model: { id: "model", providerID: "provider" },
+  model: defaultModel,
 })
 
 const anchorOf = (at: number): Anchor => at
 
 const stored = async (fake: Awaited<ReturnType<typeof createFake>>) => {
   return (await Effect.runPromise(fake.storage.get(key))) as
-    | { enabled?: boolean; pingAnchorAt?: Anchor }
+    | { enabled?: boolean; pingAnchorAt?: Anchor; pingModel?: typeof defaultModel }
     | undefined
 }
 
@@ -80,11 +81,15 @@ const createQueueWarm = (overrides: Record<string, unknown> = {}) => {
 let eventSeq = 0
 const eventID = () => `evt_test_${++eventSeq}`
 
-const stepStarted = (fake: Fake, started = Date.now()) =>
+const stepStarted = (
+  fake: Fake,
+  started = Date.now(),
+  model?: { providerID: string; id: string; variant?: string },
+) =>
   fake.run({
     id: eventID(),
     type: "session.step.started",
-    data: { sessionID, assistantMessageID: "msg_assistant", started },
+    data: { sessionID, assistantMessageID: "msg_assistant", started, model: model ?? fake.getModel() },
   })
 
 const stepStreamed = (fake: Fake) =>
@@ -153,6 +158,7 @@ describe("warm-sessions", () => {
       await fake.command()
       await waitFor(() => fake.generated >= 1)
       await waitFor(async () => typeof (await stored(fake))?.pingAnchorAt === "number")
+      expect((await stored(fake))?.pingModel).toEqual(defaultModel)
       await waitFor(() => fake.updates.some((update) => update.title === "☀️ Test"))
     })
   })
@@ -253,7 +259,7 @@ describe("warm-sessions", () => {
     await withFake(
       {
         messages: [],
-        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(Date.now()) } },
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(Date.now()), pingModel: defaultModel } },
         interval: "30ms",
         duration: "1h",
       },
@@ -325,7 +331,7 @@ describe("warm-sessions", () => {
     await withFake(
       {
         messages: [assistant(created)],
-        initial: { [key]: { enabled: false, pingAnchorAt: anchorOf(created) } },
+        initial: { [key]: { enabled: false, pingAnchorAt: anchorOf(created), pingModel: defaultModel } },
       },
       async (fake) => {
         await rename(fake, "Renamed")
@@ -431,7 +437,7 @@ describe("warm-sessions", () => {
     await withFake(
       {
         messages: [],
-        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(Date.now()) } },
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(Date.now()), pingModel: defaultModel } },
         interval: "30ms",
         duration: "1h",
       },
@@ -616,11 +622,84 @@ describe("warm-sessions", () => {
           type: "session.model.selected",
           data: { sessionID, model: { providerID: "provider", id: "m2" } },
         })
-        await waitFor(() => fake.title === "💤 Test")
-
         await stepStarted(fake)
         await stepStreamed(fake)
         await waitFor(() => fake.generated >= 1)
+        await waitFor(async () => (await stored(fake))?.pingModel?.id === "m2")
+      },
+    )
+  })
+
+  test("切换模型再切回且无真实请求时保留锚点并继续保温", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [assistant(created)],
+        interval: "60ms",
+        duration: "1h",
+      },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "☀️ Test")
+
+        await fake.run({
+          id: eventID(),
+          type: "session.model.selected",
+          data: { sessionID, model: { providerID: "provider", id: "m2" } },
+        })
+        await fake.run({
+          id: eventID(),
+          type: "session.model.selected",
+          data: { sessionID, model: defaultModel },
+        })
+        await Bun.sleep(10)
+        expect(fake.title).toBe("☀️ Test")
+        await waitFor(() => fake.generated >= 1)
+        await waitFor(async () => (await stored(fake))?.pingModel?.id === defaultModel.id)
+        expect(fake.title).toBe("☀️ Test")
+      },
+    )
+  })
+
+  test("Step.Started 按实际请求模型判断 allow，而不是当前选择模型", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [assistant(created)],
+        interval: "1h",
+        duration: "2h",
+        models: { "provider/m2": { allow: false } },
+      },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "☀️ Test")
+        await stepStarted(fake, Date.now(), { providerID: "provider", id: "m2" })
+        await waitFor(() => fake.title === "💤 Test")
+        expect(await stored(fake)).toEqual({ enabled: true })
+      },
+    )
+  })
+
+  test("切换模型后停下一次定时 ping，保留 enabled", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [assistant(created)],
+        interval: "60ms",
+        duration: "1h",
+      },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "☀️ Test")
+        await fake.run({
+          id: eventID(),
+          type: "session.model.selected",
+          data: { sessionID, model: { providerID: "provider", id: "m2" } },
+        })
+        await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
+        await Bun.sleep(80)
+        expect(fake.generated).toBe(0)
+        expect(await stored(fake)).toEqual({ enabled: true })
       },
     )
   })
@@ -641,10 +720,42 @@ describe("warm-sessions", () => {
     )
   })
 
+  test("重启时切过模型又切回且无新请求，仍可用当前模型锚点", async () => {
+    const now = Date.now()
+    const shared = createStorage({ [key]: { enabled: true, pingAnchorAt: now, pingModel: defaultModel } })
+    await withFake(
+      {
+        storage: shared,
+        model: defaultModel,
+        messages: [
+          assistant(now - 1000),
+          {
+            id: "msg_switch_1",
+            type: "model-switched",
+            time: { created: DateTime.makeUnsafe(now - 700) },
+            model: { providerID: "provider", id: "m2" },
+          },
+          {
+            id: "msg_switch_2",
+            type: "model-switched",
+            time: { created: DateTime.makeUnsafe(now - 500) },
+            model: defaultModel,
+          },
+        ],
+        interval: "30ms",
+        duration: "1h",
+      },
+      async (fake) => {
+        await waitFor(() => fake.generated >= 1)
+        expect((await stored(fake))?.pingModel).toEqual(defaultModel)
+      },
+    )
+  })
+
   test("重启时忽略切模型前的请求锚点和 ping 锚点", async () => {
     const now = Date.now()
     const old = now - 1000
-    const shared = createStorage({ [key]: { enabled: true, pingAnchorAt: old } })
+    const shared = createStorage({ [key]: { enabled: true, pingAnchorAt: old, pingModel: defaultModel } })
     await withFake(
       {
         storage: shared,
@@ -722,11 +833,10 @@ describe("warm-sessions", () => {
           type: "session.model.selected",
           data: { sessionID, model: { providerID: "provider", id: "disabled" } },
         })
-        await waitFor(() => fake.title === "💤 Test")
-        expect(await stored(fake)).toEqual({ enabled: true })
-
         await stepStarted(fake)
         await stepStreamed(fake)
+        await waitFor(() => fake.title === "💤 Test")
+        expect(await stored(fake)).toEqual({ enabled: true })
         await Bun.sleep(80)
         expect(fake.title).toBe("💤 Test")
         expect(fake.generated).toBe(0)
@@ -751,7 +861,13 @@ describe("warm-sessions", () => {
         messages: [assistant(created, usage, { providerID: "provider", id: "short" })],
         model: { providerID: "provider", id: "short" },
         allow: false,
-        initial: { [key]: { enabled: true, pingAnchorAt: created } },
+        initial: {
+          [key]: {
+            enabled: true,
+            pingAnchorAt: created,
+            pingModel: { providerID: "provider", id: "short" },
+          },
+        },
         interval: "20ms",
         duration: "1h",
         models: { "provider/model": { allow: true } },
@@ -807,7 +923,7 @@ describe("warm-sessions", () => {
     await withFake(
       {
         messages: [assistant(created)],
-        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created) } },
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created), pingModel: defaultModel } },
         interval: "1h",
         duration: "1h",
       },
@@ -824,7 +940,7 @@ describe("warm-sessions", () => {
   test("off 后窗口内重新开启沿用 ping 锚点", async () => {
     const now = Date.now()
     const shared = createStorage({
-      [key]: { enabled: true, pingAnchorAt: anchorOf(now - 5 * 60_000) },
+      [key]: { enabled: true, pingAnchorAt: anchorOf(now - 5 * 60_000), pingModel: defaultModel },
     })
     await withFake(
       {
@@ -850,11 +966,11 @@ describe("warm-sessions", () => {
   test("off 后超窗重新开启失败并保留 ping 锚点", async () => {
     const now = Date.now()
     const shared = createStorage({
-      [key]: { enabled: false, pingAnchorAt: anchorOf(now - 30 * 60_000) },
+      [key]: { enabled: false, pingAnchorAt: anchorOf(now - 5 * 60_000), pingModel: defaultModel },
     })
     await withFake(
       {
-        messages: [assistant(now - 40 * 60_000)],
+        messages: [assistant(now - 3 * 60 * 60_000)],
         storage: shared,
         model: { providerID: "provider", id: "model" },
         models: { "provider/model": { interval: "25m", duration: "2h" } },
@@ -862,15 +978,15 @@ describe("warm-sessions", () => {
       async (fake) => {
         await expect(fake.command("keep-warm")).rejects.toThrow("缓存证据已过期")
         expect((await stored(fake))?.enabled).toBe(false)
-        expect((await stored(fake))?.pingAnchorAt).toBe(now - 30 * 60_000)
+        expect((await stored(fake))?.pingAnchorAt).toBe(now - 5 * 60_000)
       },
     )
   })
 
-  test("启动时保留 disabled tombstone", async () => {
+  test("启动时清理过期 disabled tombstone，保留未过期记录", async () => {
     const fresh = await createFake({
       messages: [],
-      initial: { [key]: { enabled: false, pingAnchorAt: anchorOf(Date.now()) } },
+      initial: { [key]: { enabled: false, pingAnchorAt: anchorOf(Date.now()), pingModel: defaultModel } },
       interval: "5m",
     })
     try {
@@ -881,14 +997,143 @@ describe("warm-sessions", () => {
 
     const stale = await createFake({
       messages: [],
-      initial: { [key]: { enabled: false, pingAnchorAt: anchorOf(Date.now() - 10 * 60_000) } },
+      initial: {
+        [key]: { enabled: false, pingAnchorAt: anchorOf(Date.now() - 10 * 60_000), pingModel: defaultModel },
+      },
       interval: "5m",
     })
     try {
-      expect((await stored(stale))?.enabled).toBe(false)
+      expect(await stored(stale)).toBeUndefined()
     } finally {
       await stale.cleanup()
     }
+  })
+
+  test("启动清理 disabled tombstone：无锚点或缺模型删除，未过期时不看当前模型", async () => {
+    const created = Date.now()
+    const noAnchor = await createFake({
+      messages: [],
+      initial: { [key]: { enabled: false } },
+      interval: "5m",
+    })
+    try {
+      expect(await stored(noAnchor)).toBeUndefined()
+    } finally {
+      await noAnchor.cleanup()
+    }
+
+    const noModel = await createFake({
+      messages: [],
+      initial: { [key]: { enabled: false, pingAnchorAt: created } },
+      interval: "5m",
+    })
+    try {
+      expect(await stored(noModel)).toBeUndefined()
+    } finally {
+      await noModel.cleanup()
+    }
+
+    const pinned = {
+      enabled: false,
+      pingAnchorAt: created,
+      pingModel: { providerID: "other", id: "model" },
+    }
+    const mismatch = await createFake({
+      messages: [],
+      initial: { [key]: pinned },
+      interval: "5m",
+    })
+    try {
+      expect(await stored(mismatch)).toEqual(pinned)
+    } finally {
+      await mismatch.cleanup()
+    }
+
+    const variantMismatch = await createFake({
+      messages: [],
+      model: { providerID: "provider", id: "model", variant: "fast" },
+      initial: {
+        [key]: { enabled: false, pingAnchorAt: created, pingModel: defaultModel },
+      },
+      interval: "5m",
+    })
+    try {
+      expect((await stored(variantMismatch))?.enabled).toBe(false)
+    } finally {
+      await variantMismatch.cleanup()
+    }
+
+    const switched = await createFake({
+      messages: [
+        assistant(created - 1000),
+        {
+          id: "msg_switch",
+          type: "model-switched",
+          time: { created: DateTime.makeUnsafe(created + 10) },
+          model: defaultModel,
+        },
+      ],
+      initial: {
+        [key]: { enabled: false, pingAnchorAt: created, pingModel: defaultModel },
+      },
+      interval: "5m",
+    })
+    try {
+      expect((await stored(switched))?.enabled).toBe(false)
+    } finally {
+      await switched.cleanup()
+    }
+  })
+
+  test("disabled tombstone 过期按 pingModel 自己的窗口判断", async () => {
+    const now = Date.now()
+    const fake = await createFake({
+      messages: [],
+      model: defaultModel,
+      models: { "provider/model": { interval: "1m" } },
+      initial: {
+        [key]: { enabled: false, pingAnchorAt: now - 2 * 60_000, pingModel: defaultModel },
+      },
+      interval: "5m",
+    })
+    try {
+      expect(await stored(fake)).toBeUndefined()
+    } finally {
+      await fake.cleanup()
+    }
+  })
+
+  test("启动清理 disabled tombstone：会话 NotFound 时新鲜记录先保留", async () => {
+    const created = Date.now()
+    const fake = await createFake({
+      messages: [],
+      initial: {
+        [key]: { enabled: false, pingAnchorAt: created, pingModel: defaultModel },
+      },
+      interval: "5m",
+      getError: { _tag: "Session.NotFoundError", sessionID },
+    })
+    try {
+      expect((await stored(fake))?.enabled).toBe(false)
+    } finally {
+      await fake.cleanup()
+    }
+  })
+
+  test("启动恢复丢弃没有 pingModel 的旧 ping 锚点", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [assistant(created)],
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created) } },
+        interval: "1h",
+        duration: "2h",
+      },
+      async (fake) => {
+        await waitFor(async () => (await stored(fake))?.pingAnchorAt === undefined)
+        expect(await stored(fake)).toEqual({ enabled: true })
+      },
+    )
   })
 
   test("重启恢复：tombstone 不恢复，enabled 会话重新排期", async () => {
@@ -896,7 +1141,7 @@ describe("warm-sessions", () => {
     await withFake(
       {
         messages: [assistant(created)],
-        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created) } },
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created), pingModel: defaultModel } },
         interval: "30ms",
         duration: "1h",
       },
@@ -911,7 +1156,7 @@ describe("warm-sessions", () => {
     await withFake(
       {
         messages: [assistant(created)],
-        initial: { [key]: { enabled: false, pingAnchorAt: anchorOf(created) } },
+        initial: { [key]: { enabled: false, pingAnchorAt: anchorOf(created), pingModel: defaultModel } },
         interval: "20ms",
         duration: "1h",
       },
@@ -931,6 +1176,7 @@ describe("warm-sessions", () => {
           [key]: {
             enabled: true,
             pingAnchorAt: created + 10,
+            pingModel: defaultModel,
           },
         },
         interval: "40ms",
@@ -1031,7 +1277,7 @@ describe("warm-sessions", () => {
     await withFake(
       {
         messages: [],
-        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(Date.now()) } },
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(Date.now()), pingModel: defaultModel } },
         interval: "30ms",
         duration: "1h",
       },
@@ -1191,7 +1437,7 @@ describe("warm-sessions", () => {
     try {
       fake = await createFake({
         messages: [assistant(created)],
-        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created) } },
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created), pingModel: defaultModel } },
         archived: Date.now(),
       })
       await waitFor(async () => (await stored(fake!))?.enabled === false)
@@ -1207,7 +1453,7 @@ describe("warm-sessions", () => {
     try {
       fake = await createFake({
         messages: [assistant(created)],
-        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created) } },
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created), pingModel: defaultModel } },
         getError: new Error("database is busy"),
       })
       expect(await stored(fake)).toBeDefined()
@@ -1222,7 +1468,7 @@ describe("warm-sessions", () => {
     try {
       fake = await createFake({
         messages: [assistant(created)],
-        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created) } },
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created), pingModel: defaultModel } },
         getError: { _tag: "Session.NotFoundError", sessionID },
       })
       expect(await stored(fake)).toBeUndefined()
@@ -1265,7 +1511,7 @@ describe("warm-sessions", () => {
 
   test("off 写 tombstone 失败时命令失败，记录保持 enabled", async () => {
     const created = Date.now()
-    const shared = createStorage({ [key]: { enabled: true, pingAnchorAt: anchorOf(created) } })
+    const shared = createStorage({ [key]: { enabled: true, pingAnchorAt: anchorOf(created), pingModel: defaultModel } })
     const originalSet = shared.set
     let failWrites = false
     const fake = await createFake({
@@ -1431,7 +1677,7 @@ describe("warm-sessions", () => {
     // 会话已关闭（sessions 为空），但 ping 完成事件仍应入队并处理，让 worker 自然退出。
     queue.ping = await run(
       Effect.sleep(30).pipe(
-        Effect.andThen(warm.emit({ type: "ping.failed", sessionId: "s1", ping: {}, error: "late", durationMs: 0 })),
+        Effect.andThen(warm.emit({ type: "ping.failed", sessionId: "s1", pingId: 0, error: "late", durationMs: 0 })),
         Effect.forkDetach,
       ),
     )
@@ -1516,7 +1762,7 @@ describe("warm-sessions", () => {
 
   test("restore 在间隔边界后 5s 内补发一次 ping", async () => {
     const created = Date.now() - 31_000
-    const shared = createStorage({ [key]: { enabled: true, pingAnchorAt: created } })
+    const shared = createStorage({ [key]: { enabled: true, pingAnchorAt: created, pingModel: defaultModel } })
     await withFake(
       { storage: shared, messages: [assistant(created)], interval: "30s", duration: "1h" },
       async (fake) => {
@@ -1528,7 +1774,7 @@ describe("warm-sessions", () => {
 
   test("restore 超过 grace 仍停止", async () => {
     const created = Date.now() - 40_000
-    const shared = createStorage({ [key]: { enabled: true, pingAnchorAt: created } })
+    const shared = createStorage({ [key]: { enabled: true, pingAnchorAt: created, pingModel: defaultModel } })
     await withFake(
       { storage: shared, messages: [assistant(created)], interval: "30s", duration: "1h" },
       async (fake) => {

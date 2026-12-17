@@ -271,6 +271,7 @@ export const createFake = async (options: FakeOptions = {}) => {
       sessionModel = model
       info.model = model
     },
+    getModel: () => sessionModel,
     setTitle: (next: string | undefined) => {
       title = next
     },

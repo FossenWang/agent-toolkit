@@ -20,7 +20,7 @@
 - 队列创建是显式的：`createSession`、命令发 intent 前、生命周期事件适配器调用 `warm.ensureQueue`；`warm.ensureQueue` 不看 `sessions`，没有 WarmSession 也能建队列、收事件。实例 `draining` 后已存在的队列仍可复用，但不允许再新建队列。
 - 外部事实在适配器 `dispatchBusEvent` 里准入：只放行本实例已接管的会话，或 setup 缓冲期；生命周期事件直接 `warm.ensureQueue` + `warm.emit`，没有 runtime 也能处理。队列函数只负责投递和串行化，不判断会话是否该收事实。
 - 命令用 `emitIntent` 把 `reply: Deferred` 塞进 `intent.enable` / `intent.disable` payload，再等待 handler 结算。
-- 请求开始/结束不来自 hook：`step.started` 由 `session.step.started` 生成（`at` 用 payload 的 dispatch 时间），`step.streamed` 由 `session.step.streamed` 生成；`step.ended` / `step.failed` 来自 `session.step.ended` / `session.step.failed`。
+- 请求开始/结束不来自 hook：`step.started` 由 `session.step.started` 生成（`at` 用 payload 的 dispatch 时间，`model` 透传实际请求模型），`step.streamed` 由 `session.step.streamed` 生成；`step.ended` / `step.failed` 来自 `session.step.ended` / `session.step.failed`。
 - 插件不再注册任何 session hook：请求、compaction、生命周期全部来自事件订阅；command 只发 intent，timer / ping 只发内部事件。
 - 会话关闭只撤销所有权：`closeSession` 清 timer、从 `sessions` 删除，不关闭队列；外部事实从此不再入队，已入队事件和内部事件继续由 worker 处理完。
 - worker 在 draining 下持续消费，直到队列为空且本队列没有在途 ping 才关闭并退出；正常模式下队列为空且没有 runtime 时退出。`Queue.take` 只在队列正常 end 时退出，fiber 被中断会继续向上抛。
@@ -37,8 +37,8 @@
 | `EventScope` | `{ sessionId, at? }`，事件路由字段，可整体绑定 |
 | `EventDraft` | `EventScope & payload`，`warm.emit` 的入参 |
 | `Event` | `{ id, sessionId, at } & payload` |
-| `SessionQueue` | 按 `sessionID` 的 FIFO：`events`（Effect `Queue<Event, Cause.Done>`）+ `worker` fiber + `ping`（最近一次 ping 的 fiber）；由实例的 `queues` 持有 |
-| `WarmSession` | `state` + timer（fiber + 身份 token）+ ping 身份 token + `appliedMark`（上次成功写入的标题标记，仅内存）；会话存在与否只看 `sessions` 里是否还有同一个对象 |
+| `SessionQueue` | 按 `sessionID` 的 FIFO：`events`（Effect `Queue<Event, Cause.Done>`）+ `worker` fiber + timer（fiber + 数字代际 ID）+ ping fiber / `pingId`；所有会话异步操作的宿主 |
+| `WarmSession` | `state` + `settings` + `appliedMark`（上次成功写入的标题标记，仅内存）；会话存在与否只看 `sessions` 里是否还有同一个对象 |
 | `warm.bind(scope)` | 绑定路由字段（`sessionId` / 可选 `at`），返回 `(payload) => WarmEffect<void>`；`at` 缺省由 `warm.emit` 补 `Date.now()` |
 | `emitIntent` | 命令侧：给 `intent.*` payload 塞入 `reply` Deferred，返回可等待的 Effect |
 | `Handler<E>` | 事件 handler 类型：`(event: E) => Effect<void, unknown, WarmRuntime>` |
@@ -61,7 +61,7 @@ type Event = {
 intent.enable / intent.disable                     // 操作：payload 带 reply Deferred
 session.archived / session.deleted / session.moved // 生命周期：操作
 title.changed      // session.renamed 适配器 -> 强制标题同步（仅已管理会话）
-model.changed      // session.model.selected 适配器 -> 刷新模型窗口、丢弃旧锚点并停在 Stopped（仅已管理会话，payload 带新模型）
+model.changed      // session.model.selected 适配器 -> 只刷新运行时窗口（仅已管理会话，payload 带新模型）
 step.started                                       // Step.Started：dispatch / assistant step 开始
 step.streamed                                      // Step.Streamed：响应体结束，tool 仍在跑
 step.ended                                         // Step.Ended：step 结束，带 usage
@@ -71,7 +71,7 @@ timer.fired
 ping.succeeded / ping.failed
 ```
 
-`timer.fired` / `ping.*` 的 payload 携带身份 token；handler 用 token 判断结果是否过期。
+`timer.fired` / `ping.*` 的 payload 携带数字代际 ID（`timerId` / `pingId`）；handler 与 `SessionQueue.timer.id` / `SessionQueue.pingId` 比较判断结果是否过期。
 
 - 队列显式创建：`createSession`、命令发 intent 前、生命周期事件适配器调用 `warm.ensureQueue`。
 - 外部事实由适配器准入：本实例已接管该会话，或处于 setup 缓冲期，才写入队列；没有 runtime 的会话不再接收新的外部事实。
@@ -122,7 +122,7 @@ type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 - `ping`：开始时记 `providerID` / `modelID` / `intervalMs` / `durationMs` / `intervalSource` / `requestAnchorAt` / `pingAnchorAt` / `lastRequestAt` / `sinceLastRequestMs`。
 - `ping_result` / `ping_failed`：带同样的 model 字段，以及 `input` / `output` / `reasoning` / `cacheRead` / `cacheWrite` / `total` / `hitRate` / `minHitRate` / `verdict` / `durationMs`；成功时带 `nextAt`。锚点已旧时记 `ping_stale`。`durationMs` 在 ping 完成/失败时计算并随事件携带，不包含 handler 队列等待时间。
 - `ping_skipped`：`reason` 为 `timer_stale` / `streaming` / `in_flight` / `location_changed`。
-- `stop`：带 `reason`、`requestAnchorAt`、`pingAnchorAt` 和 model 字段。
+- `stop`：带 `reason`、`requestAnchorAt`、`pingAnchorAt`。
 - 真实请求的命中率不另记日志：直接读会话消息里的 assistant tokens。
 - ping、enable 用 `Effect.withSpan` 包裹。
 
@@ -131,9 +131,9 @@ type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 | 类别 | 例子 | 方式 |
 | --- | --- | --- |
 | 用户意图 / 终态 | `enabled`、删除、归档 | 在 handler 里 `yield*` 写透；失败回给命令 |
-| 派生证据 | ping 的 `pingAnchorAt`、标题 | 在同一个 handler 里 `yield*`；失败只记日志 |
+| 派生证据 | ping 的 `pingAnchorAt` + `pingModel`、标题 | 在同一个 handler 里 `yield*`；失败只记日志 |
 
-`intent.enable` handler 先用 `session.context` 与 tombstone 的 `pingAnchorAt` 判定；判 warm 才写 `enabled:true` 并创建 runtime，过期/无锚点则保留 tombstone 并让命令失败。ping 产生的锚点在对应 handler 内写完再继续排期。所有写都由每会话队列串行化，不再有独立的写链。
+`intent.enable` handler 先用 `session.context` 与 tombstone 的 ping 证据（`pingAnchorAt` + `pingModel`，`pingModel` 必须匹配当前模型）判定；当前模型请求锚点来自最后一条有效真实请求；判 warm 才写 `enabled:true` 并创建 runtime，过期/无锚点/模型不匹配则保留或清理 tombstone 并让命令失败。ping 产生的锚点与模型在对应 handler 内写完再继续排期。所有写都由每会话队列串行化，不再有独立的写链。
 
 命令驱动的写透失败会回传给命令，不静默成功：`intent.enable` 写盘失败、`intent.disable` 的读取或落盘失败都会让 `/stop-warm` 报错，运行时保持原状。归档、删除这类事实驱动路径仍只记日志，因为运行时必须继续收尾。
 
@@ -146,7 +146,7 @@ type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 | 时机 | 动作 |
 | --- | --- |
 | 启动 scan 到 enabled | 读事实 → `createSession` → `warm.ensureQueue`；模型不允许时停在 Stopped |
-| 切模型 | `model.changed` handler：刷新模型与窗口 → `stop` + `dropEvidence` → 持久化 `{enabled:true}` → 标题 💤；不关闭会话 |
+| 切模型 | `model.changed` handler：只刷新运行时模型与窗口；下一次 timer 用最新 `session.get` 判断证据模型 |
 | `/keep-warm` | `warm.ensureQueue` → `emitIntent` 投 `intent.enable` 并等待 → handler：校验模型 `allow` → 写盘 → `createSession` → `applyFacts` → `resume` |
 | `/stop-warm` | `warm.ensureQueue` → `emitIntent` 投 `intent.disable` 并等待 → handler：落盘 → `deactivate` + `closeSession` |
 | move | 各实例适配器 `warm.ensureQueue`；`session.moved` handler：非目标实例关闭自己的运行时，目标实例 `restoreSession` |
@@ -165,7 +165,7 @@ enable 与 restore 各自读取会话事实并判断资格，再共用 `activate
 - 每个实例内，每个 `sessionID` 一条 FIFO、一个 worker fiber；同一实例收到的同一 session 事件天然串行，不需要额外锁。worker 在 draining 下排空队列且没有在途 ping 后退出。
 - 跨会话、跨实例在 `yield*` 处交错；`session.moved` 由源实例和目标实例各自处理，不转移队列。
 - `warm.sessions.has(sessionId)` 表示当前实例负责这个会话的运行时；没有 runtime 的队列处理完当前事件后回收。
-- 过期的 timer / ping 结果由 token 身份丢弃：handler 比较 `session.timer.token` / `session.ping` 与事件携带的 token。正在执行的 ping 由 `SessionQueue.ping.pollUnsafe()` 判断；只允许一个 ping，有在途 ping 时 timer 触发直接跳过。
+- 过期的 timer / ping 结果由数字代际 ID 丢弃：handler 比较 `queue.timer?.id` / `queue.pingId` 与事件携带的 `timerId` / `pingId`。正在执行的 ping 由 `SessionQueue.ping.pollUnsafe()` 判断；只允许一个 ping，有在途 ping 时 timer 触发直接跳过。timer 和 ping 的 fiber/身份都挂在 `SessionQueue` 上，`WarmSession` 不持有异步操作。
 - 这不是事件溯源：不持久化事件日志，不支持 replay。
 
 ### 为什么队列挂在实例上
@@ -202,7 +202,7 @@ location 身份是 `directory + workspaceID`，统一由 `warm.sameLocation` 比
 
 `session.get` 失败只在明确的 `Session.NotFoundError` 时删除记录；其他错误保留，避免把一条仍然有效的记录删掉。
 
-timer / ping 的过期判断只服务本实例：timer 用 token 比较；ping 用 `SessionQueue.ping` 判断是否在跑，用 `session.ping` token 判断结果是否有效。ping 结果按锚点判断：`event.at < lastRequestAt` 说明真实请求在 ping 之后才 dispatch，结果作废，只按新锚点补排一次；否则正常结算。只有 stop / off / archive / compaction 和本次 `commitPing` 会清 `session.ping`。
+timer / ping 的过期判断只服务本实例：timer 用 `queue.timer?.id === event.timerId` 比较；ping 用 `SessionQueue.ping` fiber 判断是否在跑，用 `queue.pingId === event.pingId` 判断结果是否有效。ping 结果按锚点判断：`event.at < lastRequestAt` 说明真实请求在 ping 之后才 dispatch，结果作废，只按新锚点补排一次；否则正常结算。stop / off / archive / compaction / 模型不匹配 / stale ping 和本次成功结算会清 `queue.pingId`，fiber 保留给 worker 判断是否结束。
 
 ## 新旧实例交接
 
@@ -288,6 +288,7 @@ setup 完全不等事件；`warm.flushPending` 之后返回。
 session:<sessionID> -> {
   enabled: boolean
   pingAnchorAt?: number
+  pingModel?: { providerID: string; id: string; variant?: string }
 }
 ```
 
@@ -295,17 +296,21 @@ session:<sessionID> -> {
 | --- | --- | --- |
 | `enabled` | 用户是否开启保温 | 开启 / 关闭 / 归档 |
 | `pingAnchorAt` | 最后一次成功 ping 的时间锚点 | 每次 ping 成功 |
+| `pingModel` | 该次 ping 的完整模型身份 `ModelRef` | 每次 ping 成功，与 `pingAnchorAt` 成对 |
 
 说明：
 
 - `enabled` 是显式字段，不靠 key 是否存在来推断。
-- `/stop-warm` 保留 tombstone：`enabled:false`，`pingAnchorAt` 保留。再次开启时可以复用最后一次 ping 锚点；如果缓存已冷，仍然落 Stopped。
+- `/stop-warm` 保留 tombstone：`enabled:false`，ping 证据（`pingAnchorAt` + `pingModel`）保留。再次开启时可以复用最后一次 ping 锚点；如果缓存已冷、模型变更或缺少模型，锚点失效。
 - `/stop-warm` 的读取或落盘失败会让命令失败，内存里的保温状态保持不变；不会出现“界面已关闭、重启后又恢复”的情况。
 - 归档同样写 `enabled:false`；取消归档不自动恢复保温。
-- 请求锚点不持久化，从 `session.context` 重建；只取最近一次 `model-switched` 之后且 `assistant.model` 匹配当前模型的请求。
-- 不持久化 model、stop reason、窗口锚点、统计字段、事件日志。当前模型从 session / 选择事件读取；模型身份包含 `providerID/id/variant`。
-- `pingAnchorAt` 早于最近 `model-switched` 时作废，restore 时写回清理后的快照；如果 context 里当前模型没有请求锚点，ping 锚点同样无效。
-- 启动时 `scan` 前缀 `session:`，跳过 disabled 记录；enabled 记录经 location 校验后恢复，当前模型 `allow:false` 时创建 dormant 运行时并停在 Stopped。
+- 请求锚点不持久化，从 `session.context` 重建：取最后一条有效真实请求并记录其模型；它匹配当前模型才算有效；若它还在流式，再向前找同模型最近确认锚点。
+- 不持久化当前会话 model、stop reason、窗口锚点、统计字段、事件日志。当前模型从 session / 选择事件读取；`pingModel` 只是缓存证据的归属模型，用于配置窗口查找、模型一致性校验和 tombstone 清理；模型身份统一为 `providerID/id/variant`（`variant` 缺省 `default`）。
+- ping 证据校验：`pingModel` 必须与当前模型 `sameModel`。没有 `pingModel` 的旧记录等价于没有 ping 锚点：restore 时丢弃并写回清理后的快照；disabled 清理时直接删除 key。`model-switched` 时间戳不再作为缓存失效依据（实测切走再切回且无真实请求时 provider 缓存仍有效）。
+- 启动时 `scan` 前缀 `session:`。disabled tombstone 清理只按缓存证据是否过期：
+  - 无 ping 证据（包括缺 `pingModel`）直接删除；
+  - 按 `resolveWindow(pingModel).intervalMs` 判断，`now >= pingAnchorAt + intervalMs` 直接删除，否则保留；不调用 session API，不比较当前模型或 `model-switched`。
+- enabled 记录经 location 校验后恢复；ping 证据无效时写回清理后的快照，当前模型 `allow:false` 时创建 dormant 运行时并停在 Stopped。
 - 会话删除时删除 key，并结束该会话的 timer；会话队列在空且无运行时后回收；归档按 Off 处理。
 
 ### 会话聚合状态
@@ -314,12 +319,15 @@ session:<sessionID> -> {
 | --- | --- | --- |
 | `enabled` | 用户意图 | 是 |
 | `pingAnchorAt` | 最后一次成功 ping 的时间锚点 | 是 |
+| `pingModel` | ping 锚点所属模型（完整 `ModelRef`） | 是 |
 | `requestAnchorAt` | 最近一次确认的真实请求 dispatch 时间（`Streamed` / 已 streamed 的进行中请求 / 恢复确认锚点）；失败时作为回退锚点 | 否，从 context 重建 / 事件更新 |
+| `requestAnchorModel` | 确认请求锚点所属模型 | 否 |
 | `lastRequestAt` | 最近一次真实模型请求的 dispatch 时刻（`Step.Started` 写入）；进行中作为有效乐观锚点，失败时回退到 `requestAnchorAt` | 否 |
+| `lastRequestModel` | 最近一次请求所属模型（`Step.Started` 写入） | 否 |
 | `requestStreaming` | 响应体是否正在流式返回（`Step.Started` → `Step.Streamed`）；enable 从 context 未完成 assistant 推断；tool 相位不单独建模 | 否 |
 | `stopped` | 是否已停止保温（停止原因只进日志） | 否，仅用于推导标题标记 |
 | `appliedMark` | 上次成功写入的标题标记 | 否，仅内存 |
 
 timer / ping 的过期判断不使用状态字段，直接比较事件携带的 fiber 与会话上的 `timer` / `ping`。
 
-`WarmSession.model` / `settings` 只存在于运行时；`settings` 包含当前模型的 `allow`、窗口和 `intervalSource`。`model.changed` 与 timer 的 `session.get` 都会比较模型身份并及时刷新，发现模型变化时先丢弃旧锚点，不拿旧模型证据给新模型发 ping。
+`WarmSession.settings` 只存在于运行时，包含当前选择模型的 `allow`、窗口和 `intervalSource`；不缓存 `session.model`。`model.changed` 只刷新 `settings`；`onTimerFired` 用 `session.get` 的最新 `info.model` 刷新 `settings` 并校验证据模型，发现证据属于其他模型时才停止、丢弃锚点并持久化，不拿旧模型证据给新模型发 ping。`Step.Started` 用 payload 的实际请求模型查 `resolveWindow` 判断 `allow` 并记录请求模型，不允许时清掉本次乐观请求时间；`Step.Streamed` 只确认锚点与排期，不再重复判断 `allow`（restore 为不允许模型时不加载进行中请求锚点）；`Step.Failed` 用回退请求模型的窗口重新评估。Step 事件不额外读 `session.get`。

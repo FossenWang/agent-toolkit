@@ -40,8 +40,8 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 
 保温对象是**当前前缀缓存**，不是请求。请求只是缓存写入的载体。
 
-- **模型绑定**：前缀缓存属于具体模型（`providerID/id/variant`）。旧模型的锚点不能证明新模型的缓存，切模型即放弃旧锚点；插件不持久化 model，模型事实来自 session 与历史里的 `model-switched`。
-- **缓存锚点（anchor）**：一次缓存写入的时间证据。`Step.Started.started`（dispatch）即视为有效锚点；失败请求的补发 `Step.Started + Step.Failed` 会由 `Step.Failed` 立即清除该乐观锚点。`Step.Streamed` 确认请求体结束。恢复时从 `session.context` 的 assistant 倒序找两个锚点：最近有效请求（可能是 `Step.Started` 乐观锚点）和更早/同级最近确认锚点；只看最近一次 `model-switched` 之后且模型匹配当前模型的 assistant，失败且无 usage 的跳过，有 usage 或成功完成（即使无 usage）的算确认锚点。`pingAnchorAt` 早于最近 `model-switched` 时作废。乐观锚点失败后回退到确认锚点。prompt usage 不参与请求锚点的判断，只用于 ping 命中率。
+- **模型绑定**：前缀缓存属于具体模型（`providerID/id/variant`）。请求锚点带实际请求模型（`Step.Started` payload 的 `model`，不以当前选择模型为准），ping 证据额外持久化 `pingModel`（完整 `ModelRef`）；不持久化也不在运行时缓存当前选择模型，下一次 ping 目标模型由 `onTimerFired` 的 `session.get().model` 决定。模型切换事件本身不销毁证据：实测切走再切回、中间没有真实请求时 provider 缓存仍有效；真正发 ping 前用当前 `info.model` 判断证据是否适用。
+- **缓存锚点（anchor）**：一次缓存写入的时间证据。`Step.Started.started`（dispatch）即视为有效锚点；失败请求的补发 `Step.Started + Step.Failed` 会由 `Step.Failed` 立即清除该乐观锚点。`Step.Streamed` 确认请求体结束。恢复时从 `session.context` 找最后一条有效真实请求（可能是 `Step.Started` 乐观锚点）；它不属于当前模型则没有有效请求锚点。如果它还在流式，再向前找同模型最近确认锚点作为失败回退；失败且无 usage 的跳过，有 usage 或成功完成（即使无 usage）的算确认锚点。ping 证据要求 `pingModel` 与当前模型一致；缺 `pingModel` 的旧记录等价于没有 ping 锚点。乐观锚点失败后回退到确认锚点。prompt usage 不参与请求锚点的判断，只用于 ping 命中率。
 - **缓存寿命**：等于配置的 ping 间隔（默认 8 分钟）。时间基准取 `max(最近真实请求 dispatch, 最近 ping.at)`。
 - **缓存存活**：`now < 时间基准 + 缓存寿命`。
 - **保温窗口（`duration`）**：默认 180 分钟，可被模型级配置覆盖；从最近一次真实请求的 dispatch 算，ping 不延长。时间到即停，即使缓存还活着。
@@ -90,12 +90,12 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 
 ### 开启 / 重启恢复
 
-1. 启动 scan 读取所有 enabled 的持久化快照。
-2. 对每个 session 读 `session.get`：父会话跳过；`location` 与实例不一致跳过；已归档写 `enabled:false` 并保留 `pingAnchorAt`。当前模型 `allow:false` 时仍创建 dormant 运行时（标题 💤，不排期、不 ping），以便继续接收 `model.changed` 和请求事件。
-3. 读 `session.context` 得到当前模型真实锚点和最新 completed compaction。只看最近一次 `model-switched` 之后、`assistant.model` 匹配当前模型的请求；`pingAnchorAt` 早于最近切模型时间则丢弃。恢复时 assistant 只要有 tokens 就可以作为请求锚点，不要求它成功结束；aborted 也可能带真实 tokens，全 0 tokens 才跳过。
+1. 启动 scan 读取持久化快照：enabled 记录进入恢复；disabled tombstone 只按 ping 证据判断缓存是否过期——缺 `pingModel` / 无 `pingAnchorAt`，或 `now >= pingAnchorAt + resolveWindow(pingModel).intervalMs` 才删除，否则保留。清理不读 session/context，不加字段、不加 timer。
+2. 对每个 enabled session 读 `session.get`：父会话跳过；`location` 与实例不一致跳过；已归档写 `enabled:false` 并保留有效 ping 证据（`pingAnchorAt` + `pingModel`）。当前模型 `allow:false` 时仍创建 dormant 运行时（不加载进行中请求锚点，标题 💤，不排期、不 ping），以便继续接收 `model.changed` 和请求事件。
+3. 读 `session.context` 得到当前模型真实锚点和最新 completed compaction。先找最后一条有效真实请求；它属于当前模型才作为请求锚点，不属于则没有当前模型的有效请求锚点。ping 证据与当前模型不匹配则丢弃。恢复时 assistant 只要有 tokens 就可以作为请求锚点，不要求它成功结束；aborted 也可能带真实 tokens，全 0 tokens 才跳过。
 4. 恢复直接应用状态（`applyFacts` + `resume`），不经过事件队列；恢复不是事件。
 5. `resume` 使用 5s grace：超过间隔但在 5s 内仍判 warm，排到时间锚点 + 间隔（可能已过去，下一 tick 立即触发）；超出 grace 才进入 Stopped。
-6. `/keep-warm` 用 `emitIntent` 投 `intent.enable` 并等待结果；handler 校验父会话、归档、location 和当前模型 `allow`，读取 `session.context` 与 tombstone 的 `pingAnchorAt`，先用当前窗口 `evaluateWarmth` 判定；模型允许且判 warm 才写 `enabled:true` 并 `activateSession`，否则保留已有状态并让命令失败。
+6. `/keep-warm` 用 `emitIntent` 投 `intent.enable` 并等待结果；handler 校验父会话、归档、location 和当前模型 `allow`，读取 `session.context` 与 tombstone 的 ping 证据（`pingModel` 必须匹配当前模型），先用当前窗口 `evaluateWarmth` 判定；模型允许且判 warm 才写 `enabled:true` 并 `activateSession`，否则保留已有状态并让命令失败。
 
 开启命令不伪造锚点、不立即 ping。
 
@@ -103,7 +103,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 
 timer fiber 到期后只做一次 `warm.emit({ type: "timer.fired", ... })`，不做 I/O：
 
-1. `session.get`、location 校验、timer token 校验、`requestStreaming` 检查全部在 `onTimerFired` 里做；如果本会话已有 ping 在跑（`SessionQueue.ping.pollUnsafe()` 为 `undefined`），直接跳过这次 timer。
+1. `session.get`、location 校验、timer 代际 ID 校验、`requestStreaming` 检查全部在 `onTimerFired` 里做；如果本会话已有 ping 在跑（`SessionQueue.ping.pollUnsafe()` 为 `undefined`），直接跳过这次 timer。
 2. 响应体仍在流式返回（`requestStreaming`）→ 直接丢弃；`Step.Streamed` 会重新排，首 token 前的 `Step.Failed` 会重新评估。
 3. 其余情况（空闲或 tool 相位）→ 正常检查窗口和缓存，决定 ping 或停。tool 相位不是特殊状态。
 4. 窗口结束 / 缓存过期 → Stopped；否则调用 `ping()`。
@@ -121,12 +121,12 @@ timer fiber 到期后只做一次 `warm.emit({ type: "timer.fired", ... })`，�
 
 运行期按 step 事件迁移，不再使用 `context` hook：
 
-- `Step.Started`：`started` 是 dispatch 时刻，立即成为有效锚点（`lastRequestAt = started`，`requestStreaming = true`，`stopped = false`），取消当前 timer 并同步标题。它可能在首个输出时发，也可能在失败结算时和 `Step.Failed` 成对补发；后者会很快清除这个乐观锚点。
-- `Step.Streamed`：响应体结束，请求完成。`requestStreaming = false`，`requestAnchorAt = lastRequestAt`，按 `lastRequestAt + interval` 排下一发，并把标题切到 ☀️。tool 相位不单独建模，长工具期间到期即可 ping。
+- `Step.Started`：`started` 是 dispatch 时刻，payload 的 `model` 是实际请求模型；allow 判断和请求锚点模型都用它，不用当前选择模型。立即成为有效锚点（`lastRequestAt = started`，`requestStreaming = true`，`stopped = false`），取消当前 timer 并同步标题。它可能在首个输出时发，也可能在失败结算时和 `Step.Failed` 成对补发；后者会很快清除这个乐观锚点。
+- `Step.Streamed`：响应体结束，请求完成。`requestStreaming = false`，`requestAnchorAt = lastRequestAt`，按 `lastRequestAt + interval` 排下一发，并把标题切到 ☀️。请求准入的 `allow` 只在 `Step.Started` 判断；restore 时不允许的模型不会保留进行中请求锚点。tool 相位不单独建模，长工具期间到期即可 ping。
 - `Step.Ended`：只提供 usage；不参与锚点、排期或标题。
 - `Step.Failed`：
   - 见过 `Streamed`：请求已经完成，失败发生在 tool 相位，不改变保温状态；
-  - 没见过 `Streamed`：首 token 前失败，清除本次 `Step.Started` 的乐观锚点，回退到最近确认的 `requestAnchorAt` 重新评估；没有确认锚点就进入 Stopped(`no_request`)。
+  - 没见过 `Streamed`：首 token 前失败，清除本次 `Step.Started` 的乐观锚点，回退到最近确认的 `requestAnchorAt`（及其模型）重新评估；没有确认锚点就进入 Stopped(`no_request`)。
 - 重试复用同一个 assistant message ID；每次 `Step.Started` 都覆盖 `lastRequestAt`，最终以最后一次 `Streamed` 为准。
 
 请求是否继续保温以 `Step.Started` 的乐观锚点为准，`Step.Streamed` 负责确认；失败请求的 `Step.Failed` 会立即清除无效锚点。
@@ -149,13 +149,13 @@ compaction 后前缀已经换了，旧缓存不再代表当前上下文：
 
 ### 会话切换模型
 
-前缀缓存绑定模型，切模型后旧锚点只代表旧模型的缓存：
+前缀缓存绑定模型，但切换模型这个本地选择动作本身不证明缓存过期：
 
-- `session.model.selected` 只对已管理会话投递 `model.changed`；上游已过滤掉同模型/同 variant 的选择。
-- 切模型时按新模型刷新 `settings`（窗口与 `allow`），落 Stopped(`model_changed`)，清 timer 和在途 ping，丢弃全部请求/ping 锚点；持久化 `{ enabled: true }`，保留会话管理，标题 💤。
-- 新模型的第一次真实请求重新建立锚点；若新模型 `allow:true`，正常恢复 ☀️；若 `allow:false`，保持 💤，不排期、不 ping。
-- 插件重启/离线期间切模型也能靠 `model-switched` 边界和 `assistant.model` 判断，不复活旧模型锚点，不需要持久化 model。
-- timer 触发时发现 `session.get` 的模型与运行时模型不一致，也按切模型处理，不拿旧锚点给新模型发 ping。
+- `session.model.selected` 只对已管理会话投递 `model.changed`；上游已过滤掉同模型/同 variant 的选择。handler 只刷新运行时 `settings`，不立即停止、不丢弃锚点。
+- 下一次 `onTimerFired` 用 `session.get` 的最新 `info.model` 对照证据模型：请求/ping 证据模型与当前模型不一致，落 Stopped(`model_changed`)，丢弃证据并持久化 `{ enabled: true }`，不发 ping。
+- 如果用户在 timer 前切到别的模型又切回同一模型，且中间没有真实请求，证据模型仍匹配，缓存继续有效并正常 ping。
+- 新模型的第一次真实请求以 `Step.Started` 事件携带的实际请求模型更新请求锚点，不依赖当前选择模型；下一次 ping 仍以 timer 读取的 `session.get().model` 为准。实际请求模型 `allow:false` 时 Step 事件保持 Stopped，不排期、不 ping。
+- 插件重启/离线期间切模型：恢复时请求锚点按最后有效请求的模型匹配当前模型，ping 证据按 `pingModel` 匹配当前模型；不依赖 `model-switched` 时间戳，也不持久化当前会话 model。
 
 ### 会话移动
 
@@ -180,7 +180,7 @@ move 只涉及 location 资格，不涉及所有权协商：
 | 当前模型 `allow:false` | Stopped(`model_disallowed`)，不排期、不 ping |
 | 手动关闭 | Off |
 | 归档 | Off |
-| 会话切换模型 | Stopped(`model_changed`)，丢弃旧锚点、保留 `enabled:true`；新模型下一次真实请求恢复 |
+| 下一次 ping 前发现证据模型与当前模型不一致 | Stopped(`model_changed`)，丢弃旧锚点、保留 `enabled:true`；新模型下一次真实请求恢复 |
 | 会话删除 | 生命周期结束 |
 | 新实例接管 | 旧实例停 timer、排空队列后关闭 |
 | 插件卸载 | 取消所有 timer |
@@ -332,11 +332,11 @@ miss = hit < minHitRate
 
 - `/keep-warm` 后按 `时间锚点 + 间隔` 排期；开启时已过期或当前模型未允许则命令失败，不发 ping。
 - `allow` 默认 `false`；模型级覆盖全局，当前模型不允许时已开启会话停在 Stopped（💤）。
-- 切模型丢弃旧模型锚点、保留 `enabled:true`、同步新模型窗口；新模型下一次真实请求恢复；重启/离线切模型不会复活旧锚点。
+- 切到别的模型后下一次 ping 发现证据模型不一致时停止并丢弃旧锚点、保留 `enabled:true`；切走再切回且无真实请求时证据仍有效；重启恢复按最后有效请求与 `pingModel` 匹配当前模型。
 - ping 成功会续上 ping 锚点；零命中或自命中率不足会停止，且不再发 ping。
 - compaction 后停止，等下一条真实请求。
 - 重启后从会话事实重新评估；tombstone 能在缓存仍存活时恢复。
-- `/stop-warm` 保留 tombstone；归档等于 Off；删除会清理。
+- `/stop-warm` 保留 tombstone；归档等于 Off；删除会清理；startup scan 只清理缺 ping 证据或按 `pingModel` 窗口已过期的 disabled tombstone。
 - `Step.Started` 立即确立乐观锚点、清 `stopped` 并切标题；`Step.Streamed` 确认锚点并排下一发；`Step.Ended` 只提供 usage。
 - `requestStreaming` 时 timer 到期直接丢弃，由 step 结束事件重新排；tool 相位不特殊处理。
 - `Step.Streamed` 后请求视为确认完成，不依赖 usage；首 token 前失败由 `Step.Failed` 清除本次 `Step.Started` 的乐观锚点。

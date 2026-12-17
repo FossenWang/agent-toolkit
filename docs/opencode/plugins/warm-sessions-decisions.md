@@ -13,7 +13,7 @@
 - **保温对象是缓存，不是成功请求**：`Step.Started.started`（dispatch）即视为有效锚点，不要求 usage；失败请求可能补发 `Step.Started + Step.Failed`，配对事件很快到达，`Step.Failed` 会立即清除这次乐观锚点。`Step.Streamed` 作为请求体结束的确认。恢复时从 `session.context` 倒序找最近有效请求和最近确认锚点：有 usage 或成功完成（成功请求无 usage 也有效）的是确认锚点，失败且无 usage 的跳过；乐观锚点失败后回退到确认锚点。
 - **失败按是否见过 `Streamed` 分流**：见过就是请求已完成后的 tool 相位失败，不改变保温状态；没见过就清除本次 `Step.Started` 的乐观锚点，回退到最近确认的 `requestAnchorAt` 重新评估，没有确认锚点则按 `no_request` 停止。
 - **只处理顶层会话，默认关闭，`/keep-warm` 显式开启**：避免子会话和批量成本，用户显式付费。
-- **锚点只保存时间戳**：排期只需要时间；`session.context` 是事实来源，不持久化 usage 明细。
+- **请求锚点运行时记录模型，ping 证据同时持久化模型**：请求锚点从 `session.context` 重建，取最后一条有效真实请求并校验其模型；不持久化请求锚点或 usage 明细。ping 不写会话历史，持久化 `pingAnchorAt` 时必须同时保存 `pingModel`（完整 `ModelRef`），用于模型一致性校验、按模型窗口判断过期和 tombstone 清理。
 - **ping 命中率用 ping 自身 usage**：避免用上一发 anchor 做分母造成 stale；`minHitRate=0.8` 仍是暂定值，待真实样本校准。
 - **Streamed 后的失败不需要 usage 也是证据**：响应体已经结束，前缀已被处理；Ended/Failed 的 usage 只用于观测，不参与排期。
 - **compaction 后直接停止，不靠 ping 证明前缀**：compaction 后 ping 仍可能命中旧缓存，数值会误导。
@@ -64,9 +64,13 @@
 - **外部事实在适配器入口拒绝未接管会话**：不靠队列 `closing` 丢事件，队列函数不判断 `sessions` 所有权；`warm.emit` 仍不检查 drain 状态，drain 完成后没有可写队列，晚到事件自然丢弃。会话是否还活着只看 `sessions` 里是否还是同一个对象。
 - **命令在 drain 开始时 dispose transform**：cleanup 窗口内不再有新命令；已开始执行的命令由 drain 等待并结算。
 - **标题按期望值同步**：mark 由 `enabled` + `stopped` 推导；状态迁移外，`session.renamed` 也触发一次比较式同步，标记未变时靠 `appliedMark` 零 I/O。未命名 / fallback 阶段不写，等 rename 事件补标记。
-- **关闭不按时间删锚点**：`/stop-warm` / 归档只写 `{enabled:false, pingAnchorAt}`；是否还能复用由 enable 时的当前窗口判定，不在关闭时丢证据。
+- **关闭不按时间删锚点**：`/stop-warm` / 归档只写 `{enabled:false, pingAnchorAt, pingModel}`；是否还能复用由 enable 时的当前窗口判定，不在关闭时丢证据。
 - **enable 先判定再写 enabled:true**：无请求锚点或已过期时命令失败，保留 tombstone，避免盘上 enabled:true、运行时却已 stop。
-- **持久化只存 `enabled` + `pingAnchorAt`**：锚点已经足够；不存 usage 明细、停止原因或版本字段。派生写失败只记日志。
+- **持久化存 `enabled` + ping 证据（`pingAnchorAt` + `pingModel`）**：不存当前会话 model、usage 明细、停止原因或版本字段；派生写失败只记日志。没有 `pingModel` 等价于没有 `pingAnchorAt`，旧记录在启动时丢弃/清理，不按最大 interval 猜测。
+- **disabled tombstone 只在启动扫描按缓存过期清理**：无 ping 证据（含缺 `pingModel`）或 `now >= pingAnchorAt + resolveWindow(pingModel).intervalMs` 直接删除；未过期就保留。清理不读 session/context，不比较当前模型或 `model-switched`，不引入字段、常驻定时器或周期扫描。
+- **模型切换事件不立即销毁证据**：`session.model.selected` 只刷新运行时 `settings` 窗口；实测切到别的模型再切回且中间无真实请求时，原模型缓存仍有效。下一次 `onTimerFired` 用最新 `info.model` 对照证据模型，模型不一致才停止、丢弃锚点并持久化；这样只有发 ping 时的模型判断才决定证据是否有效。
+- **请求锚点用实际请求模型**：`Step.Started` payload 自带实际 `model`；请求的 `allow` 判断和锚点归属都用它，不用当前选择模型。选择事件只决定下一次 ping 的目标模型（由 timer 的 `session.get` 读取）。
+- **请求准入只在 `Step.Started` 判 `allow`**：同一次请求的模型在结束时不变，`Step.Streamed` 只确认和排期，不重复判 `allow`；restore 到不允许模型时不加载进行中请求锚点，避免重启后错过 `Step.Started` 的情况下被 `Step.Streamed` 激活。
 - **会话先于 warm 退出**：drain 先 `warm.sessions.clear()` 再 `unregister`；`hasRuntime` 只看 `sessions` 里是否还有该会话，队列按空 + 无 runtime 自行删除。
 - **只有 `Session.NotFoundError` 才删记录**：其他读取错误保留记录，避免误删仍然有效的数据；restore 顶层错误重新抛出并清理半初始化 runtime。
 
