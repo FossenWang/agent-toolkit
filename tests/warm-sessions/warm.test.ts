@@ -1711,6 +1711,7 @@ describe("warm-sessions", () => {
     try {
       await source.command()
       await waitFor(() => source.generated >= 1)
+      expect(source.warm.sessions.has(sessionID)).toBe(true)
 
       target = await createFake({
         messages: targetMessages,
@@ -1730,11 +1731,15 @@ describe("warm-sessions", () => {
       await target!.run({ id: "evt_moved", type: "session.moved", data: { sessionID } })
 
       await waitFor(() => target!.generated >= 1)
+      await waitFor(() => source.warm.sessions.size === 0 && source.warm.queues.size === 0)
+      expect(target!.warm.sessions.has(sessionID)).toBe(true)
       // 源实例可能有一次已经在飞的 ping，等它落地再确认不再新增。
       await Bun.sleep(120)
       const stoppedAt = source.generated
       await Bun.sleep(150)
       expect(source.generated).toBe(stoppedAt)
+      expect(source.warm.sessions.size).toBe(0)
+      expect(source.warm.queues.size).toBe(0)
     } finally {
       await source.cleanup()
       await target?.cleanup()

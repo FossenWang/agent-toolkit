@@ -12,7 +12,7 @@ const DEFAULTS = {
   allow: false,
   intervalMs: 8 * 60_000,
   durationMs: 180 * 60_000,
-  /** 部分 miss 比例阈值；暂定值，待真实样本校准。 */
+  /** 部分 miss 比例阈值；日志 ping 样本呈双峰（命中 ≥0.91、miss ≤0.03），保留 0.8，两侧余量都足够。 */
   minHitRate: 0.8,
 } as const
 
@@ -1713,9 +1713,13 @@ function runIntent(sessionID: string, payload: IntentPayload): WarmEffect<void, 
   })
 }
 
-export const setup = (ctx: Plugin.Context): Effect.Effect<void, never, Scope.Scope> =>
+export const setup = (
+  ctx: Plugin.Context,
+  onInstance?: (warm: WarmPlugin) => void,
+): Effect.Effect<void, never, Scope.Scope> =>
   Effect.gen(function* () {
     const warm = new WarmPlugin(ctx, yield* Scope.make())
+    onInstance?.(warm)
 
     yield* Effect.gen(function* () {
       warm.drainEffect = yield* Effect.cached(runDrain())

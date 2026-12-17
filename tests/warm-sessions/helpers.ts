@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { Cause, DateTime, Effect, Exit, Logger, Queue, References, Scope, Stream } from "effect"
-import { setup } from "../../opencode/plugins/warm-sessions/index.ts"
+import { setup, type WarmPlugin } from "../../opencode/plugins/warm-sessions/index.ts"
 
 export type Ctx = Parameters<typeof setup>[0]
 
@@ -200,7 +200,10 @@ export const createFake = async (options: FakeOptions = {}) => {
   const logLayer = Logger.layer(loggers, { mergeWithExisting: false })
 
   const scope = Effect.runSync(Scope.make())
-  const runnable = setup(fake as unknown as Ctx).pipe(
+  let warm: WarmPlugin | undefined
+  const runnable = setup(fake as unknown as Ctx, (instance) => {
+    warm = instance
+  }).pipe(
     Effect.provideService(Scope.Scope, scope),
     Effect.provide(logLayer),
     Effect.provideService(References.MinimumLogLevel, "Debug"),
@@ -244,6 +247,10 @@ export const createFake = async (options: FakeOptions = {}) => {
     command,
     run,
     disposeStarted,
+    get warm() {
+      if (warm === undefined) throw new Error("warm instance not initialized")
+      return warm
+    },
     cleanup: async () => {
       if (cleaned) return
       cleaned = true
