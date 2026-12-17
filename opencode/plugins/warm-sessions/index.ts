@@ -599,14 +599,7 @@ const readStored = (sessionID: string): WarmEffect<StoredState | undefined> =>
   })
 
 const readStoredSafe = (sessionID: string): WarmEffect<StoredState | undefined> =>
-  readStored(sessionID).pipe(
-    Effect.catchCause((cause) =>
-      logInfo("storage_read_failed", {
-        sessionID,
-        error: String(Cause.squash(cause)),
-      }).pipe(Effect.as(undefined)),
-    ),
-  )
+  readStored(sessionID).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
 
 const writeStored = (sessionID: string, stored: StoredState): WarmEffect<void, unknown> =>
   Effect.gen(function* () {
@@ -697,15 +690,10 @@ function isUntitled(info: { title?: string; parentID?: string; time: { created: 
   return info.title === fallback
 }
 
-/** 派生写失败只记日志，不影响后续状态迁移。 */
-function persist(session: WarmSession): WarmEffect<void> {
+function persist(session: WarmSession): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
-    return yield* warm.ctx.storage.set(keyOf(session.id), snapshotOf(session.state) as Schema.Json).pipe(
-      Effect.catchCause((cause) =>
-        logInfo("write_failed", { sessionID: session.id, error: String(Cause.squash(cause)) }),
-      ),
-    )
+    return yield* warm.ctx.storage.set(keyOf(session.id), snapshotOf(session.state) as Schema.Json)
   })
 }
 
@@ -719,12 +707,7 @@ function syncTitle(session: WarmSession, force = false): WarmEffect<void> {
     if (!force && mark === session.appliedMark) return
 
     const current = yield* warm.ctx.session.get({ sessionID: sid(session.id) }).pipe(
-      Effect.catchCause((cause) =>
-        logInfo("title_read_failed", {
-          sessionID: session.id,
-          error: String(Cause.squash(cause)),
-        }).pipe(Effect.as(undefined)),
-      ),
+      Effect.catchCause(() => Effect.succeed(undefined)),
     )
     if (current === undefined) return
     if (isUntitled(current)) return
@@ -739,9 +722,7 @@ function syncTitle(session: WarmSession, force = false): WarmEffect<void> {
     const desired = mark ? `${mark}${base ? ` ${base}` : ""}` : base
     yield* warm.ctx.session.update({ sessionID: sid(session.id), title: desired }).pipe(
       Effect.tap(() => Effect.sync(() => (session.appliedMark = mark))),
-      Effect.catchCause((cause) =>
-        logInfo("title_write_failed", { sessionID: session.id, error: String(Cause.squash(cause)) }),
-      ),
+      Effect.catchCause(() => Effect.void),
     )
   })
 }
@@ -795,11 +776,7 @@ function runDrain(): WarmEffect<void> {
     warm.draining = true
     const dispose = warm.commandDispose
     warm.commandDispose = undefined
-    if (dispose !== undefined) {
-      yield* dispose.pipe(
-        Effect.catchCause((cause) => logInfo("command_dispose_failed", { error: String(Cause.squash(cause)) })),
-      )
-    }
+    if (dispose !== undefined) yield* dispose.pipe(Effect.catchCause(() => Effect.void))
     if (warm.subscription !== undefined) yield* Fiber.interrupt(warm.subscription)
     for (const queue of warm.queues.values()) yield* clearTimer(queue)
 
@@ -1202,7 +1179,7 @@ function stalePing(session: WarmSession, event: { at: number }): WarmEffect<bool
   })
 }
 
-function onPingSucceeded(event: EventOf<"ping.succeeded">): WarmEffect<void> {
+function onPingSucceeded(event: EventOf<"ping.succeeded">): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
     const session = warm.sessions.get(event.sessionId)
@@ -1370,11 +1347,7 @@ function readRequestAnchors(sessionID: string, model: ModelRef | undefined): War
 /** 读锚点失败只记日志；调用方按“没有锚点”处理。 */
 function readRequestAnchorsSafe(sessionID: string, model: ModelRef | undefined): WarmEffect<RequestAnchors> {
   return readRequestAnchors(sessionID, model).pipe(
-    Effect.catchCause((cause) =>
-      logInfo("context_read_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(
-        Effect.as({ requestStreaming: false }),
-      ),
-    ),
+    Effect.catchCause(() => Effect.succeed({ requestStreaming: false })),
   )
 }
 
@@ -1454,19 +1427,13 @@ function restoreSession(sessionID: string, stored: StoredState): WarmEffect<Warm
       return undefined
     }
     if (info.time.archived != null) {
-      yield* settleDisabled(sessionID, pingEvidenceOf(stored)).pipe(
-        Effect.catchCause((cause) =>
-          logInfo("restore_archive_settle_failed", { sessionID, error: String(Cause.squash(cause)) }),
-        ),
-      )
+      yield* settleDisabled(sessionID, pingEvidenceOf(stored)).pipe(Effect.catchCause(() => Effect.void))
       yield* stripTitleMark(sessionID, info)
       return undefined
     }
 
     const anchors = yield* readRequestAnchors(sessionID, info.model).pipe(
-      Effect.catchCause((cause) =>
-        logInfo("restore_context_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(Effect.as(null)),
-      ),
+      Effect.catchCause(() => Effect.succeed(null)),
     )
     if (anchors === null || warm.draining) return undefined
 
@@ -1479,17 +1446,11 @@ function restoreSession(sessionID: string, stored: StoredState): WarmEffect<Warm
       scopedStored.pingAnchorAt !== stored.pingAnchorAt ||
       !sameOptionalModel(scopedStored.pingModel, stored.pingModel)
     ) {
-      yield* writeStored(sessionID, scopedStored).pipe(
-        Effect.catchCause((cause) =>
-          logInfo("restore_ping_anchor_write_failed", { sessionID, error: String(Cause.squash(cause)) }),
-        ),
-      )
+      yield* writeStored(sessionID, scopedStored).pipe(Effect.catchCause(() => Effect.void))
     }
 
     return yield* activateSession(sessionID, scopedStored, info, anchors, Date.now(), TIMER_GRACE_MS).pipe(
-      Effect.catchCause((cause) =>
-        logInfo("restore_activate_failed", { sessionID, error: String(Cause.squash(cause)) }).pipe(Effect.as(undefined)),
-      ),
+      Effect.catchCause(() => Effect.succeed(undefined)),
     )
   })
 }
@@ -1543,11 +1504,7 @@ function onArchived(event: EventOf<"session.archived">): WarmEffect<void> {
       session === undefined
         ? pingEvidenceOf(stored ?? {})
         : pingEvidenceOf(session.state) ?? pingEvidenceOf(stored ?? {})
-    yield* settleDisabled(sessionID, ping).pipe(
-      Effect.catchCause((cause) =>
-        logInfo("archive_settle_failed", { sessionID, error: String(Cause.squash(cause)) }),
-      ),
-    )
+    yield* settleDisabled(sessionID, ping).pipe(Effect.catchCause(() => Effect.void))
     if (session === undefined) return
     yield* deactivate(session, "archived", at)
     yield* syncTitle(session)
@@ -1560,11 +1517,7 @@ function onDeleted(event: EventOf<"session.deleted">): WarmEffect<void> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
     const session = warm.sessions.get(event.sessionId)
-    yield* warm.ctx.storage.remove(keyOf(event.sessionId)).pipe(
-      Effect.catchCause((cause) =>
-        logInfo("delete_failed", { sessionID: event.sessionId, error: String(Cause.squash(cause)) }),
-      ),
-    )
+    yield* warm.ctx.storage.remove(keyOf(event.sessionId)).pipe(Effect.catchCause(() => Effect.void))
     if (session !== undefined) yield* closeSession(session)
   })
 }
@@ -1725,12 +1678,7 @@ function dispatchBusEvent(event: BusEvent): WarmEffect<void, unknown> {
     if (lifecycle) {
       if (warm.draining) return
       const queue = yield* warm.ensureQueue(event.data.sessionID).pipe(
-        Effect.catchCause((cause) =>
-          logInfo("ensure_queue_failed", {
-            sessionID: event.data.sessionID,
-            error: String(Cause.squash(cause)),
-          }).pipe(Effect.as(undefined)),
-        ),
+        Effect.catchCause(() => Effect.succeed(undefined)),
       )
       if (queue === undefined) return
     }

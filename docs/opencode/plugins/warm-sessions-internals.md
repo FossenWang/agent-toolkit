@@ -116,7 +116,7 @@ type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 
 ### 日志
 
-- 事件名保持不变：`ping`、`stop`、`schedule`、`enable`、`disable`、`takeover`、`drain_done`、`storage_read_failed`、`title_read_failed`、`title_write_failed`、`handler_failed` 等；
+- 事件名保持不变：`ping`、`stop`、`schedule`、`enable`、`disable`、`takeover`、`drain_done`、`handler_failed` 等；
 - 日志用 `Effect.logInfo(event, fields)` / `Effect.logDebug(event, fields)`：事件名是 message，细节放在字段里，便于在 `opencode.log` 中按字段 grep；不再把数组当 message；
 - 所有日志带 `plugin: "warm-sessions"` annotation，handler 内再加 `sessionID`；
 - 逐事件日志用 `logDebug`，`Info` 保留 enable / off / stop / 交接 / 错误；ping 用 Info。

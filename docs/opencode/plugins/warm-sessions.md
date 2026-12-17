@@ -76,7 +76,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 - `session.renamed` 只对本实例已管理的会话投递 `title.changed`，不 `ensureQueue`、不复活冷会话。
 - 未命名或精确 timestamp fallback 标题（`New session - <created ISO>` / `Child session - ...`）阶段不主动写标题；自动命名完成后由 rename 事件补标记，避免打断标题生成。
 - 未管理会话的标题残留：`session.forked` 子会话、`session.unarchived` 会话和 restore 发现的已归档会话直接剥离前导标记，保留其余文字和 `(fork #N)` 后缀；这些清理不进会话队列。取消归档发现存储仍为 `enabled:true` 时补写 disabled tombstone。
-- 已管理会话的标题同步读 / 写失败记 `title_read_failed` / `title_write_failed`，不改保温状态、不更新 `appliedMark`，随下一次触发重试；未管理会话的残留清理不吞错误，由订阅或恢复的错误路径处理。
+- 已管理会话的标题同步读 / 写失败静默跳过，不改保温状态、不更新 `appliedMark`，随下一次触发重试；未管理会话的残留清理不吞错误，由订阅或恢复的错误路径处理。
 
 ## 实现细节
 
