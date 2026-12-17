@@ -2,9 +2,18 @@ import plugin from "../../opencode/plugins/title-local/index.ts"
 
 // ctx 类型从插件反推，避免手抄后与源码漂移
 export type Ctx = Parameters<typeof plugin.setup>[0]
-export type TitleEvent = { sessionID: string; result?: string }
+export type TitleEvent = {
+  sessionID: string
+  result?: string
+  model?: { providerID: string; id: string; variant?: string }
+}
 export type TitleHook = (event: TitleEvent) => Promise<void> | void
 export type Message = { type: string; text?: string }
+export type FakeModel = {
+  providerID: string
+  id: string
+  cost: Array<{ input: number; output: number; cache: { read: number; write: number } }>
+}
 
 export type FakeOptions = {
   /** 已有标题；null 表示“没有标题” */
@@ -15,6 +24,12 @@ export type FakeOptions = {
   contextThrows?: boolean
   /** session.context 返回的消息 */
   messages?: Message[]
+  /** 传给插件 setup 的 ctx.options */
+  options?: Record<string, unknown>
+  /** ctx.model.list 返回的模型目录 */
+  models?: FakeModel[]
+  /** ctx.model.list 是否抛错 */
+  modelListThrows?: boolean
 }
 
 export type Fake = {
@@ -28,6 +43,13 @@ export const createFake = async (options: FakeOptions = {}): Promise<Fake> => {
   const captured: TitleHook[] = []
 
   const fake = {
+    options: options.options ?? {},
+    model: {
+      list: async () => {
+        if (options.modelListThrows) throw new Error("model list failed")
+        return { data: options.models ?? [] }
+      },
+    },
     session: {
       hook: async (_name: string, fn: TitleHook) => {
         captured.push(fn)

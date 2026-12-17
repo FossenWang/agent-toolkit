@@ -36,9 +36,41 @@ const titleOf = (text: string) => {
 const firstUserText = (messages: ReadonlyArray<{ type: string; text?: string }>) =>
   messages.find((message) => message.type === "user" && typeof message.text === "string")?.text
 
+type ModelRef = { providerID: string; id: string }
+type ModelInfo = {
+  providerID: string
+  id: string
+  cost: ReadonlyArray<{
+    input: number
+    output: number
+    cache: { read: number; write: number }
+  }>
+}
+
+// 只认标价全零的模型；查不到、定价缺失或结构异常都按非免费处理
+const isFreeModel = (model: ModelRef | undefined, models: ReadonlyArray<ModelInfo>) => {
+  if (!model) return false
+  const found = models.find((item) => item.providerID === model.providerID && item.id === model.id)
+  if (!found || found.cost.length === 0) return false
+  return found.cost.every(
+    (cost) => cost.input === 0 && cost.output === 0 && cost.cache.read === 0 && cost.cache.write === 0,
+  )
+}
+
 export default Plugin.define({
   id: "title-local",
   async setup(ctx) {
+    const passFreeModels = ctx.options.passFreeModels === true
+
+    const freeTitleModel = async (model: ModelRef | undefined) => {
+      try {
+        const { data } = await ctx.model.list()
+        return isFreeModel(model, data)
+      } catch {
+        return false
+      }
+    }
+
     await ctx.session.hook("title", async (event) => {
       // 插件不能把标题链路弄得更糟：任何异常都安静让行，交给原本的链路。
       try {
@@ -46,6 +78,9 @@ export default Plugin.define({
         // 查不到会话时按“还没有标题”处理：本地标题总比空标题好。
         const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined)
         if (session && hasTitle(session)) return
+
+        // 开关开启时免费模型放行给 OpenCode 的标题模型；付费或判定不了一律走本地标题
+        if (passFreeModels && (await freeTitleModel(event.model))) return
 
         // 标题取自会话本身，不从请求里的提示词反推
         const messages = await ctx.session.context({ sessionID: event.sessionID }).catch(() => undefined)
