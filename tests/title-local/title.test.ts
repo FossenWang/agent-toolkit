@@ -128,4 +128,118 @@ describe("title-local", () => {
     expect(event.result).toBeUndefined()
     expect("result" in event).toBe(false)
   })
+
+  test("session.context 抛错时不写标题，也不抛异常", async () => {
+    const { run } = await setup({ contextThrows: true })
+    const event: { sessionID: string; result?: string } = { sessionID }
+
+    await run(event)
+
+    expect(event.result).toBeUndefined()
+    expect("result" in event).toBe(false)
+  })
+
+  test("hook 在任何路径下都不抛异常", async () => {
+    const cases = [
+      { messages: [{ type: "user", text: "ok" }] },
+      { getThrows: true, messages: [{ type: "user", text: "ok" }] },
+      { contextThrows: true },
+      { messages: [{ type: "user" }] },
+    ]
+    for (const options of cases) {
+      const { run } = await setup(options)
+      const event: { sessionID: string; result?: string } = { sessionID }
+      let error: unknown
+      try {
+        await run(event)
+      } catch (caught) {
+        error = caught
+      }
+      expect(error).toBeUndefined()
+    }
+  })
+
+  test("存量时间戳 fallback 标题按未命名处理", async () => {
+    const { run } = await setup({
+      title: "New session - 2026-07-30T18:45:03.662Z",
+      messages: [{ type: "user", text: "legacy fallback title" }],
+    })
+    const event: { sessionID: string; result?: string } = { sessionID }
+
+    await run(event)
+
+    expect(event.result).toBe("legacy fallback title")
+  })
+
+  test("格式不对的 New session 标题仍视为已有标题", async () => {
+    const { run } = await setup({
+      title: "New session - custom",
+      messages: [{ type: "user", text: "new title" }],
+    })
+    const event: { sessionID: string; result?: string } = { sessionID }
+
+    await run(event)
+
+    expect(event.result).toBeUndefined()
+    expect("result" in event).toBe(false)
+  })
+
+  test("CRLF 换行的首行也能正确提取", async () => {
+    const { run } = await setup({
+      messages: [{ type: "user", text: "# heading\r\nsecond line" }],
+    })
+    const event: { sessionID: string; result?: string } = { sessionID }
+
+    await run(event)
+
+    expect(event.result).toBe("heading")
+  })
+
+  test("正好 40 个字符时不加省略号", async () => {
+    const text = "a".repeat(40)
+    const { run } = await setup({
+      messages: [{ type: "user", text }],
+    })
+    const event: { sessionID: string; result?: string } = { sessionID }
+
+    await run(event)
+
+    expect(event.result).toBe(text)
+  })
+
+  test("正好 40 个码点且含 emoji 时不截断", async () => {
+    const text = `${"a".repeat(38)}😀b`
+    const { run } = await setup({
+      messages: [{ type: "user", text }],
+    })
+    const event: { sessionID: string; result?: string } = { sessionID }
+
+    await run(event)
+
+    expect(event.result).toBe(text)
+  })
+
+  test("拉丁文超长时在空格处断词", async () => {
+    const text = Array(10).fill("word").join(" ")
+    const { run } = await setup({
+      messages: [{ type: "user", text }],
+    })
+    const event: { sessionID: string; result?: string } = { sessionID }
+
+    await run(event)
+
+    expect(event.result).toBe(`${Array(7).fill("word").join(" ")}…`)
+  })
+
+  test("硬截后去掉尾部标点", async () => {
+    const text = `${"a".repeat(38)}. ${"b".repeat(10)}`
+    const { run } = await setup({
+      messages: [{ type: "user", text }],
+    })
+    const event: { sessionID: string; result?: string } = { sessionID }
+
+    await run(event)
+
+    expect(event.result).toBe(`${"a".repeat(38)}…`)
+  })
 })

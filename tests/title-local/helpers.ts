@@ -11,6 +11,8 @@ export type FakeOptions = {
   title?: string | null
   /** session.get 是否抛错，模拟查不到会话 */
   getThrows?: boolean
+  /** session.context 是否抛错，模拟读不到消息 */
+  contextThrows?: boolean
   /** session.context 返回的消息 */
   messages?: Message[]
 }
@@ -35,7 +37,10 @@ export const createFake = async (options: FakeOptions = {}): Promise<Fake> => {
         // 没有标题时不要给 title 赋值（undefined 与缺省等价）
         return options.title ? { title: options.title } : {}
       },
-      context: async () => options.messages ?? [],
+      context: async () => {
+        if (options.contextThrows) throw new Error("session context failed")
+        return options.messages ?? []
+      },
     },
   }
 
