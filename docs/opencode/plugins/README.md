@@ -10,9 +10,8 @@
 ## 维护约定
 
 - 一个插件一个目录，目录名就是插件 id；说明文档放 `docs/opencode/plugins/<name>.md`。
-- 插件只通过 `opencode.jsonc` 的 `plugins` 显式引用，不依赖自动发现。
+- 安装与配置写在每个插件的文档里，本页只做索引。加载方式二选一：`opencode.jsonc` 的 `plugins` 引用源码目录（需要传 options 时必须用对象写法），或复制到 `~/.config/opencode/plugins/` 自动发现（无法传参，使用默认值）。不要两种方式同时用。
 - 插件之间不互相 import。
-- 安装与配置写在每个插件的文档里，本页只做索引。
 
 ## 测试
 
@@ -25,8 +24,8 @@ OpenCode 没有官方的插件测试方案：没有 testing 文档，没有 `@op
 - **不改插件源码**：测试直接 import `opencode/plugins/<name>/index.ts` 的默认导出。
 - ctx 类型从插件反推，不要手抄：`type Ctx = Parameters<typeof plugin.setup>[0]`。插件升级 API 时测试会编译报错，而不是悄悄失真。
 - fake ctx 只实现用到的字段：
-  - `title-local`：`session.hook` 记录回调后手动触发，`session.get` / `session.context` 返回构造数据；
-  - `clean-tmp`：`event.subscribe` 用异步生成器，`storage` 用内存 Map，文件操作用 `mkdtemp` 的真目录。
+  - `title-local`：`session.hook` 记录回调后手动触发，`session.get` / `session.context` / `model.list` 返回构造数据，并传入 `options`；`enabled: false` 时 `setup` 不注册 hook；
+  - `clean-tmp`：`event.subscribe` 用异步生成器，`storage` 用内存 Map，文件操作用 `mkdtemp` 的真目录，并传入 `options`。
 - 单文件插件测不到内部函数，这是有意的取舍：`titleOf` 这类逻辑通过 hook 回调间接验证，不为测试加导出。
 - 框架用 `bun:test`：插件运行时是 bun；社区里 `bun:test` 与 `vitest` 各占一半。
 - 发布前测**装好的包**，不只测工作区里的副本（官方唯一的明确要求）：临时 `opencode.jsonc` 指向插件目录，用 `opencode plugin list` 和 `/api/plugin` 确认 `active`，再跑一次真实会话。

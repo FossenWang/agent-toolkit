@@ -30,7 +30,10 @@
 
 合入统一走 `merge-branch.yml`，不要本地合并后直推。它保证三件事：合入前检查可快进、测试跑在真正要推送的提交上、`main` 的来源受控。
 
+触发工作流前先确认分支已推到远端：`git ls-remote origin refs/heads/<branch>` 应等于 `git rev-parse HEAD`。推送超时或被管道吞掉退出码时不能当作成功；远端分支还是旧提交时，工作流会因为分支与目标同树而“成功”，但实际没有合入任何提交。
+
 ```sh
+git ls-remote origin refs/heads/feature/x && git rev-parse HEAD
 gh workflow run merge-branch.yml --ref main \
   -f branch=feature/x -f target=develop
 ```
