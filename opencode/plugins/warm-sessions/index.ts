@@ -24,6 +24,8 @@ type TitleMark = typeof WARM_MARK | typeof STOP_MARK
 const SCAN_LIMIT = 100
 /** timer 晚触发一点不算缓存已死；只有明显超过寿命才停。 */
 const TIMER_GRACE_MS = 5_000
+/** 连续 cache_miss 容忍次数；provider 偶发回收会误伤，连续的 miss ping 本身已重建缓存。 */
+const MISS_TOLERANCE = 1
 let opSeq = 0
 const nextOpId = () => ++opSeq
 
@@ -84,6 +86,8 @@ type SessionState = {
   lastRequestModel?: ModelRef
   /** 响应体是否正在流式返回（Step.Started → Step.Streamed）；tool 相位不单独建模。 */
   requestStreaming: boolean
+  /** 连续 ping 缓存未命中次数；仅内存，不持久化。 */
+  missStreak: number
   /** 已停止保温（原因只进日志）；仅用于推导标题标记。 */
   stopped: boolean
 }
@@ -656,6 +660,7 @@ function stateOf(stored: StoredState, anchors: RequestAnchors): SessionState {
     lastRequestAt: anchors.lastRequestAt,
     lastRequestModel: anchors.lastRequestModel,
     requestStreaming: anchors.requestStreaming,
+    missStreak: 0,
     stopped: false,
   }
 }
@@ -669,6 +674,7 @@ function dropEvidence(session: WarmSession): void {
   state.lastRequestAt = undefined
   state.lastRequestModel = undefined
   state.requestStreaming = false
+  state.missStreak = 0
 }
 
 // ------------------------------------------------------------------ I/O
@@ -912,6 +918,7 @@ function deactivate(session: WarmSession, reason: "off" | "archived", at: number
     state.lastRequestAt = undefined
     state.stopped = false
     state.requestStreaming = false
+    state.missStreak = 0
     yield* logInfo("disable", { reason, at })
   })
 }
@@ -1027,6 +1034,7 @@ function onStepStarted(event: EventOf<"step.started">): WarmEffect<void> {
       session.state.requestStreaming = false
       session.state.lastRequestAt = undefined
       session.state.lastRequestModel = undefined
+      session.state.missStreak = 0
       session.state.stopped = true
       yield* clearTimer(queue)
       yield* syncTitle(session)
@@ -1036,6 +1044,7 @@ function onStepStarted(event: EventOf<"step.started">): WarmEffect<void> {
     session.state.lastRequestModel = model
     session.state.stopped = false
     session.state.requestStreaming = true
+    session.state.missStreak = 0
     yield* clearTimer(queue)
     yield* syncTitle(session)
   })
@@ -1056,6 +1065,7 @@ function onStepStreamed(event: EventOf<"step.streamed">): WarmEffect<void> {
     }
     state.requestAnchorAt = at
     state.requestAnchorModel = state.lastRequestModel
+    state.missStreak = 0
     state.stopped = false
     yield* armNext(session, at)
     yield* syncTitle(session)
@@ -1139,6 +1149,7 @@ function onTimerFired(event: EventOf<"timer.fired">): WarmEffect<void, unknown> 
     if (state.pingModel !== undefined && !sameModel(state.pingModel, info.model)) {
       state.pingAnchorAt = undefined
       state.pingModel = undefined
+      state.missStreak = 0
     }
     if (!session.settings.allow) {
       yield* stop(session, "model_disallowed", event.at)
@@ -1193,17 +1204,22 @@ function onPingSucceeded(event: EventOf<"ping.succeeded">): WarmEffect<void, unk
       return
     }
     const result = evaluatePing(event.usage, warm.config.minHitRate)
+    const missed = result.kind === "stop" && result.reason === "cache_miss"
+    if (missed) state.missStreak += 1
+    else if (result.kind === "warm") state.missStreak = 0
+    const tolerated = missed && state.missStreak <= MISS_TOLERANCE
+    const nextAt = Math.max(event.at, state.lastRequestAt ?? event.at) + session.settings.intervalMs
     yield* logInfo("ping_result", {
       ...modelFieldsOf(event.model),
       ...fields,
       verdict: result.kind === "stop" ? result.reason : "warm",
+      missStreak: state.missStreak,
+      ...(tolerated ? { tolerated: true } : {}),
       durationMs: event.durationMs,
-      ...(result.kind === "stop"
-        ? {}
-        : { nextAt: Math.max(event.at, state.lastRequestAt ?? event.at) + session.settings.intervalMs }),
+      ...(result.kind === "stop" && !tolerated ? {} : { nextAt }),
     })
-    if (result.kind === "stop") {
-      yield* stop(session, result.reason, event.at, result.log)
+    if (result.kind === "stop" && !tolerated) {
+      yield* stop(session, result.reason, event.at, missed ? { ...result.log, missStreak: state.missStreak } : result.log)
       yield* syncTitle(session)
       return
     }

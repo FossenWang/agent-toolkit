@@ -219,7 +219,7 @@ describe("warm-sessions", () => {
     )
   })
 
-  test("ping read=0 停止", async () => {
+  test("连续两次 ping read=0 后停止", async () => {
     const created = Date.now()
     await withFake(
       {
@@ -232,12 +232,13 @@ describe("warm-sessions", () => {
         await fake.command()
         await waitFor(() => fake.generated >= 1)
         await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
-        expect(fake.generated).toBe(1)
+        await Bun.sleep(100)
+        expect(fake.generated).toBe(2)
       },
     )
   })
 
-  test("ping write>read 停止", async () => {
+  test("连续两次 ping write>read 后停止", async () => {
     const created = Date.now()
     await withFake(
       {
@@ -250,7 +251,8 @@ describe("warm-sessions", () => {
         await fake.command()
         await waitFor(() => fake.generated >= 1)
         await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
-        expect(fake.generated).toBe(1)
+        await Bun.sleep(100)
+        expect(fake.generated).toBe(2)
       },
     )
   })
@@ -1304,24 +1306,57 @@ describe("warm-sessions", () => {
     })
   })
 
-  test("部分 miss 低于 minHitRate 停止", async () => {
+  test("首次 cache_miss 容忍并继续排期，连续第二次 miss 停止", async () => {
+    const created = Date.now()
     await withFake(
       {
-        messages: [assistant(Date.now())],
-        interval: "40ms",
+        messages: [assistant(created)],
+        interval: "150ms",
         duration: "1h",
         usage: { input: 300, output: 1, reasoning: 0, cache: { read: 700, write: 0 } },
       },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
-
-        await stepStarted(fake)
-        await stepStreamed(fake)
-        await stepEnded(fake, { input: 100, output: 1, reasoning: 0, cache: { read: 1000, write: 0 } })
-
         await waitFor(() => fake.generated >= 1)
+        await waitFor(async () => typeof (await stored(fake))?.pingAnchorAt === "number")
+        expect(fake.updates.some((update) => update.title === "💤 Test")).toBe(false)
+        expect(fake.title).toBe("☀️ Test")
+
+        await waitFor(() => fake.generated >= 2)
         await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
+        await Bun.sleep(200)
+        expect(fake.generated).toBe(2)
+      },
+    )
+  })
+
+  test("中间命中清零连续 miss 计数", async () => {
+    const liveUsage = { input: 300, output: 1, reasoning: 0, cache: { read: 700, write: 0 } }
+    await withFake(
+      {
+        messages: [assistant(Date.now())],
+        interval: "120ms",
+        duration: "1h",
+        usage: liveUsage,
+      },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.generated >= 1)
+
+        liveUsage.input = 100
+        liveUsage.cache.read = 1000
+        await waitFor(() => fake.generated >= 2)
+
+        liveUsage.input = 300
+        liveUsage.cache.read = 700
+        await waitFor(() => fake.generated >= 3)
+        await waitFor(() => fake.logs.filter(({ message }) => message[0] === "ping_result").length >= 3)
+        expect(fake.updates.some((update) => update.title === "💤 Test")).toBe(false)
+
+        await waitFor(() => fake.generated >= 4)
+        await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
+        await Bun.sleep(200)
+        expect(fake.generated).toBe(4)
       },
     )
   })

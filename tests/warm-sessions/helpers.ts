@@ -145,9 +145,10 @@ export const createFake = async (options: FakeOptions = {}) => {
         generated += 1
         if (options.generateDelayMs) yield* Effect.sleep(options.generateDelayMs)
         if (options.generateThrows) return yield* Effect.fail(new Error("provider error"))
+        const usage = options.usage ?? { input: 100, output: 1, reasoning: 0, cache: { read: 1000, write: 0 } }
         return {
           text: "OK",
-          tokens: options.usage ?? { input: 100, output: 1, reasoning: 0, cache: { read: 1000, write: 0 } },
+          tokens: { ...usage, cache: { ...usage.cache } },
           cost: 0,
         }
       }),

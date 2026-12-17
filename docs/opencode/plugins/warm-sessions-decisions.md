@@ -15,6 +15,7 @@
 - **只处理顶层会话，默认关闭，`/keep-warm` 显式开启**：避免子会话和批量成本，用户显式付费。
 - **请求锚点运行时记录模型，ping 证据同时持久化模型**：请求锚点从 `session.context` 重建，取最后一条有效真实请求并校验其模型；不持久化请求锚点或 usage 明细。ping 不写会话历史，持久化 `pingAnchorAt` 时必须同时保存 `pingModel`（完整 `ModelRef`），用于模型一致性校验、按模型窗口判断过期和 tombstone 清理。
 - **ping 命中率用 ping 自身 usage**：避免用上一发 anchor 做分母造成 stale；`minHitRate=0.8` 仍是暂定值，待真实样本校准。
+- **容忍 1 次连续 `cache_miss`**：实测 provider 会在正常 TTL 之外偶发提前回收缓存（DeepSeek 约 35–40 分钟边界，偶发更早；命中跨 30 分钟可续期）；单次 miss 不能说明保温策略失效。且 miss 的那发 ping 已把完整前缀写回缓存，直接停暖等于丢掉刚重建的缓存。因此首次 miss 把该 ping 的 `at` 当新锚点继续排期，连续第 2 次 miss 才停；中间命中、真实请求或丢弃证据时清零计数。不为单次 miss 调整 interval，也不静默重发额外冷请求。
 - **Streamed 后的失败不需要 usage 也是证据**：响应体已经结束，前缀已被处理；Ended/Failed 的 usage 只用于观测，不参与排期。
 - **compaction 后直接停止，不靠 ping 证明前缀**：compaction 后 ping 仍可能命中旧缓存，数值会误导。
 - **只订阅 `session.compaction.started`，忽略后台 precompute**：precompute 不替换当前前缀，不应停止保温。

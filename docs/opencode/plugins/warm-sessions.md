@@ -112,9 +112,9 @@ timer fiber 到期后只做一次 `warm.emit({ type: "timer.fired", ... })`，�
 
 ### ping 结果
 
-- 成功：用 ping **自己的 usage** 计算命中率 `cache.read / (input + read + write)`；达到 `minHitRate` 就更新 ping 锚点，`persist` + `schedule`。
+- 成功：用 ping **自己的 usage** 计算命中率 `cache.read / (input + read + write)`；达到 `minHitRate` 就更新 ping 锚点，`persist` + `schedule`，并清零连续 miss 计数。
 - 失败：正常失败直接 Stopped(`ping_failed`)，不再排期；如果 ping 的 `at` 早于最新真实请求的 dispatch（`lastRequestAt`），结果作废，不停止，只按新锚点补排一次。
-- 命中率不足：Stopped(`cache_miss`)，默认 `minHitRate = 0.8`；`read == 0` 由同一条覆盖。
+- 命中率不足：默认 `minHitRate = 0.8`，`read == 0` 由同一条覆盖。provider 会偶发提前回收缓存，单次 miss 不代表保温失效；miss 的那发 ping 本身已把完整前缀重新写入缓存。因此**容忍 1 次连续 `cache_miss`**：首次 miss 不清零、不停止，把该 ping 的 `at`/模型写入 ping 证据（`persist`）并继续排期；连续第 2 次 miss 才 Stopped(`cache_miss`)。成功后清零计数；真实请求开始/完成、窗口重置、关闭/丢弃证据时也清零。`total == 0` 仍按 `no_request` 直接停止。
 - ping 的 `generate` 不占会话队列；在途 ping 记为 `SessionQueue.ping` fiber，worker 在 drain 下等它结束，锚点不会因卸载/交接丢失。
 - ping prompt `P` 也计入分母，但实测只有 20~30 tokens，而 system + tools + instructions 固定前缀是几千 tokens，对阈值影响 <1%，不需要单独调整。
 - 停止后不会立刻 ping；等下一条真实请求重新建立锚点。
@@ -177,7 +177,7 @@ move 只涉及 location 资格，不涉及所有权协商：
 | --- | --- |
 | `duration` 窗口结束 | Stopped(`idle`) |
 | compaction | Stopped(`compacted`) |
-| 命中率不足：`read / (input + read + write) < minHitRate`（含 `read == 0`） | Stopped(`cache_miss`)，默认 `0.8`，暂定 |
+| 连续 2 次命中率不足：`read / (input + read + write) < minHitRate`（含 `read == 0`） | 第 1 次容忍并把该 ping 当作新锚点，第 2 次 Stopped(`cache_miss`)，默认 `0.8`，暂定 |
 | ping 请求最终失败（且不是旧锚点结果） | Stopped(`ping_failed`) |
 | 当前模型 `allow:false` | Stopped(`model_disallowed`)，不排期、不 ping |
 | 手动关闭 | Off |
@@ -335,7 +335,7 @@ miss = hit < minHitRate
 - `/keep-warm` 后按 `时间锚点 + 间隔` 排期；开启时已过期或当前模型未允许则命令失败，不发 ping。
 - `allow` 默认 `false`；模型级覆盖全局，当前模型不允许时已开启会话停在 Stopped（💤）。
 - 切到别的模型后下一次 ping 发现证据模型不一致时停止并丢弃旧锚点、保留 `enabled:true`；切走再切回且无真实请求时证据仍有效；重启恢复按最后有效请求与 `pingModel` 匹配当前模型。
-- ping 成功会续上 ping 锚点；零命中或自命中率不足会停止，且不再发 ping。
+- ping 成功会续上 ping 锚点并清零连续 miss 计数；首次 `cache_miss` 容忍并续上新锚点，连续第 2 次命中率不足才停止且不再发 ping；中间命中或真实请求清零计数。
 - compaction 后停止，等下一条真实请求。
 - 重启后从会话事实重新评估；tombstone 能在缓存仍存活时恢复。
 - `/stop-warm` 保留 tombstone；归档等于 Off；删除会清理；startup scan 只清理缺 ping 证据或按 `pingModel` 窗口已过期的 disabled tombstone。
