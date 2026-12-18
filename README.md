@@ -63,7 +63,7 @@ npx skills add ./skills -s '*' -a codex -g
 | --- | --- |
 | `clean-tmp` | 清扫 OpenCode 自己的临时目录，供容器环境使用 |
 | `title-local` | 用首条消息本地生成会话标题，不调用模型、不联网，零花费 |
-| `warm-sessions` | 按会话保温 prompt cache，默认关闭；标题标记 ☀️ / 停止后 💤 |
+| `warm-sessions` | 按会话保温 prompt cache，默认关闭；标题标记 🌞 / 停止后 💤 |
 
 插件的加载方式与配置见各自文档；需要传 options 时必须用 `opencode.jsonc` 的 `plugins` 对象写法显式引用。
 

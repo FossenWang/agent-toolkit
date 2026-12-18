@@ -159,7 +159,7 @@ describe("warm-sessions", () => {
       await waitFor(() => fake.generated >= 1)
       await waitFor(async () => typeof (await stored(fake))?.pingAnchorAt === "number")
       expect((await stored(fake))?.pingModel).toEqual(defaultModel)
-      await waitFor(() => fake.updates.some((update) => update.title === "☀️ Test"))
+      await waitFor(() => fake.updates.some((update) => update.title === "🌞 Test"))
     })
   })
 
@@ -270,8 +270,8 @@ describe("warm-sessions", () => {
 
         await stepStarted(fake)
         await stepStreamed(fake)
-        // 标题在 Streamed 就应翻 ☀️，不等 Ended。
-        await waitFor(() => fake.updates.some((update) => update.title === "☀️ Test"))
+        // 标题在 Streamed 就应翻 🌞，不等 Ended。
+        await waitFor(() => fake.updates.some((update) => update.title === "🌞 Test"))
         await stepEnded(fake, usage)
 
         await waitFor(() => fake.generated >= 1)
@@ -284,7 +284,7 @@ describe("warm-sessions", () => {
       { messages: [assistant(Date.now())], interval: "1h", duration: "1h" },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.updates.some((update) => update.title === "☀️ Test"))
+        await waitFor(() => fake.updates.some((update) => update.title === "🌞 Test"))
 
         const updates = fake.updates.length
         const gets = fake.getCount
@@ -304,13 +304,13 @@ describe("warm-sessions", () => {
     const created = Date.now()
     await withFake({ messages: [assistant(created)], interval: "1h", duration: "2h" }, async (fake) => {
       await fake.command()
-      await waitFor(() => fake.title === "☀️ Test")
+      await waitFor(() => fake.title === "🌞 Test")
 
       await rename(fake, "Renamed")
-      await waitFor(() => fake.title === "☀️ Renamed")
+      await waitFor(() => fake.title === "🌞 Renamed")
 
       await rename(fake, "Again")
-      await waitFor(() => fake.title === "☀️ Again")
+      await waitFor(() => fake.title === "🌞 Again")
     })
   })
 
@@ -318,7 +318,7 @@ describe("warm-sessions", () => {
     const created = Date.now()
     await withFake({ messages: [assistant(created)], interval: "1h", duration: "2h" }, async (fake) => {
       await fake.command()
-      await waitFor(() => fake.title === "☀️ Test")
+      await waitFor(() => fake.title === "🌞 Test")
 
       await compactionStarted(fake)
       await waitFor(() => fake.title === "💤 Test")
@@ -344,8 +344,45 @@ describe("warm-sessions", () => {
     )
   })
 
-  test("fork 子会话剥离继承的标题标记并保留后缀", async () => {
+  test("旧 ☀️ 标记同步为 🌞", async () => {
+    const created = Date.now()
+    await withFake(
+      { messages: [assistant(created)], title: "☀️ Old", interval: "1h", duration: "2h" },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "🌞 Old")
+      },
+    )
+  })
+
+  test("停止保温时剥离旧 ☀️ 标记", async () => {
+    const created = Date.now()
+    await withFake(
+      { messages: [assistant(created)], title: "Test", interval: "1h", duration: "2h" },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.title === "🌞 Test")
+        fake.setTitle("☀️ Old")
+        await fake.command("stop-warm")
+        await waitFor(() => fake.title === "Old")
+      },
+    )
+  })
+
+  test("fork 子会话剥离继承的旧 ☀️ 标记", async () => {
     await withFake({ messages: [], title: "☀️ Parent (fork #1)" }, async (fake) => {
+      await fake.run({
+        id: eventID(),
+        type: "session.forked",
+        data: { sessionID, parentID: "ses_parent" },
+      })
+      await waitFor(() => fake.title === "Parent (fork #1)")
+      expect(fake.updates.length).toBe(1)
+    })
+  })
+
+  test("fork 子会话剥离继承的标题标记并保留后缀", async () => {
+    await withFake({ messages: [], title: "🌞 Parent (fork #1)" }, async (fake) => {
       await fake.run({
         id: eventID(),
         type: "session.forked",
@@ -381,7 +418,7 @@ describe("warm-sessions", () => {
     const created = Date.now()
     const shared = createStorage()
     await withFake(
-      { messages: [assistant(created)], title: "☀️ Test", storage: shared, interval: "1h" },
+      { messages: [assistant(created)], title: "🌞 Test", storage: shared, interval: "1h" },
       async (fake) => {
         await Effect.runPromise(
           shared.set(key, { enabled: true, pingAnchorAt: created, pingModel: defaultModel }),
@@ -398,10 +435,10 @@ describe("warm-sessions", () => {
   test("fork / unarchive 不处理已管理会话和无标记标题", async () => {
     const created = Date.now()
     await withFake(
-      { messages: [assistant(created)], title: "☀️ Test", interval: "1h", duration: "2h" },
+      { messages: [assistant(created)], title: "🌞 Test", interval: "1h", duration: "2h" },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
         const count = fake.updates.length
         await fake.run({
           id: eventID(),
@@ -410,7 +447,7 @@ describe("warm-sessions", () => {
         })
         await fake.run({ id: eventID(), type: "session.unarchived", data: { sessionID } })
         await Bun.sleep(50)
-        expect(fake.title).toBe("☀️ Test")
+        expect(fake.title).toBe("🌞 Test")
         expect(fake.updates.length).toBe(count)
       },
     )
@@ -437,7 +474,7 @@ describe("warm-sessions", () => {
       expect(fake.updates.length).toBe(0)
 
       await rename(fake, "Auto title")
-      await waitFor(() => fake.title === "☀️ Auto title")
+      await waitFor(() => fake.title === "🌞 Auto title")
     })
   })
 
@@ -445,10 +482,10 @@ describe("warm-sessions", () => {
     const created = Date.now()
     await withFake({ messages: [assistant(created)], interval: "1h", duration: "2h" }, async (fake) => {
       await fake.command()
-      await waitFor(() => fake.title === "☀️ Test")
+      await waitFor(() => fake.title === "🌞 Test")
       const count = fake.updates.length
 
-      await rename(fake, "☀️ Test")
+      await rename(fake, "🌞 Test")
       await Bun.sleep(50)
       expect(fake.updates.length).toBe(count)
     })
@@ -458,12 +495,12 @@ describe("warm-sessions", () => {
     const created = Date.now()
     await withFake({ messages: [assistant(created)], interval: "1h", duration: "2h" }, async (fake) => {
       await fake.command()
-      await waitFor(() => fake.title === "☀️ Test")
+      await waitFor(() => fake.title === "🌞 Test")
       const snapshot = await stored(fake)
 
       fake.setTitle("Manual")
       await fake.command()
-      await waitFor(() => fake.title === "☀️ Manual")
+      await waitFor(() => fake.title === "🌞 Manual")
       expect(fake.generated).toBe(0)
       expect(await stored(fake)).toEqual(snapshot)
     })
@@ -475,7 +512,7 @@ describe("warm-sessions", () => {
       { messages: [assistant(created)], title: "🎯 My title", interval: "1h", duration: "2h" },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ 🎯 My title")
+        await waitFor(() => fake.title === "🌞 🎯 My title")
 
         await fake.command("stop-warm")
         await waitFor(() => fake.title === "🎯 My title")
@@ -487,7 +524,7 @@ describe("warm-sessions", () => {
     const created = Date.now()
     await withFake({ messages: [assistant(created)], interval: "1h", duration: "2h" }, async (fake) => {
       await fake.command()
-      await waitFor(() => fake.title === "☀️ Test")
+      await waitFor(() => fake.title === "🌞 Test")
 
       fake.setTitleUpdateError(new Error("write failed"))
       await rename(fake, "Renamed")
@@ -496,7 +533,7 @@ describe("warm-sessions", () => {
 
       fake.setTitleUpdateError(undefined)
       await rename(fake, "Again")
-      await waitFor(() => fake.title === "☀️ Again")
+      await waitFor(() => fake.title === "🌞 Again")
     })
   })
 
@@ -504,7 +541,7 @@ describe("warm-sessions", () => {
     const created = Date.now()
     await withFake({ messages: [assistant(created)], interval: "1h", duration: "2h" }, async (fake) => {
       await fake.command()
-      await waitFor(() => fake.title === "☀️ Test")
+      await waitFor(() => fake.title === "🌞 Test")
       const count = fake.updates.length
 
       fake.setGetError(new Error("read failed"))
@@ -515,7 +552,7 @@ describe("warm-sessions", () => {
 
       fake.setGetError(undefined)
       await rename(fake, "Again")
-      await waitFor(() => fake.title === "☀️ Again")
+      await waitFor(() => fake.title === "🌞 Again")
     })
   })
 
@@ -531,7 +568,7 @@ describe("warm-sessions", () => {
         await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
 
         await stepStarted(fake)
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
 
         await stepFailed(fake)
         await waitFor(() => fake.title === "💤 Test")
@@ -549,7 +586,7 @@ describe("warm-sessions", () => {
       async (fake) => {
         await fake.command()
         await waitFor(async () => (await stored(fake))?.enabled === true)
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
 
         await stepStreamed(fake)
         await waitFor(() => fake.generated >= 1)
@@ -563,7 +600,7 @@ describe("warm-sessions", () => {
       { messages: [openAssistant(created)], interval: "1h", duration: "2h" },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
 
         await stepFailed(fake)
         await waitFor(() => fake.title === "💤 Test")
@@ -579,11 +616,11 @@ describe("warm-sessions", () => {
       { messages: [openAssistant(created, { streamed: created + 10 })], interval: "30ms", duration: "1h" },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
 
         await stepFailed(fake)
         await waitFor(() => fake.generated >= 1)
-        expect(fake.title).toBe("☀️ Test")
+        expect(fake.title).toBe("🌞 Test")
       },
     )
   })
@@ -602,7 +639,7 @@ describe("warm-sessions", () => {
       },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
       },
     )
   })
@@ -618,11 +655,11 @@ describe("warm-sessions", () => {
       },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
 
         await stepFailed(fake)
         await waitFor(() => fake.generated >= 1)
-        expect(fake.title).toBe("☀️ Test")
+        expect(fake.title).toBe("🌞 Test")
       },
     )
   })
@@ -633,7 +670,7 @@ describe("warm-sessions", () => {
       { messages: [openAssistant(created, { completed: created + 10, finish: "stop" })], interval: "1h", duration: "2h" },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
       },
     )
   })
@@ -655,7 +692,7 @@ describe("warm-sessions", () => {
       },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
       },
     )
   })
@@ -666,7 +703,7 @@ describe("warm-sessions", () => {
       { messages: [assistant(created)], interval: "30ms", duration: "1h" },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
         await waitFor(() => fake.generated >= 1)
 
         await fake.run({
@@ -684,7 +721,7 @@ describe("warm-sessions", () => {
         await stepStarted(fake)
         await stepStreamed(fake)
         await stepEnded(fake, usage)
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
         await waitFor(() => fake.generated > count)
       },
     )
@@ -701,7 +738,7 @@ describe("warm-sessions", () => {
       },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
 
         await fake.run({
           id: eventID(),
@@ -726,7 +763,7 @@ describe("warm-sessions", () => {
       },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
 
         await fake.run({
           id: eventID(),
@@ -739,10 +776,10 @@ describe("warm-sessions", () => {
           data: { sessionID, model: defaultModel },
         })
         await Bun.sleep(10)
-        expect(fake.title).toBe("☀️ Test")
+        expect(fake.title).toBe("🌞 Test")
         await waitFor(() => fake.generated >= 1)
         await waitFor(async () => (await stored(fake))?.pingModel?.id === defaultModel.id)
-        expect(fake.title).toBe("☀️ Test")
+        expect(fake.title).toBe("🌞 Test")
       },
     )
   })
@@ -758,7 +795,7 @@ describe("warm-sessions", () => {
       },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
         await stepStarted(fake, Date.now(), { providerID: "provider", id: "m2" })
         await waitFor(() => fake.title === "💤 Test")
         expect(await stored(fake)).toEqual({ enabled: true })
@@ -776,7 +813,7 @@ describe("warm-sessions", () => {
       },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
         await fake.run({
           id: eventID(),
           type: "session.model.selected",
@@ -796,7 +833,7 @@ describe("warm-sessions", () => {
       { messages: [assistant(created)], interval: "60ms", duration: "1h" },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
         fake.setModel({ providerID: "provider", id: "m2" })
         await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
         await Bun.sleep(80)
@@ -912,7 +949,7 @@ describe("warm-sessions", () => {
       },
       async (fake) => {
         await fake.command()
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
 
         await fake.run({
           id: eventID(),
@@ -934,7 +971,7 @@ describe("warm-sessions", () => {
         })
         await stepStarted(fake)
         await stepStreamed(fake)
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
         await waitFor(() => fake.generated >= 1)
       },
     )
@@ -970,7 +1007,7 @@ describe("warm-sessions", () => {
         })
         await stepStarted(fake)
         await stepStreamed(fake)
-        await waitFor(() => fake.title === "☀️ Test")
+        await waitFor(() => fake.title === "🌞 Test")
         await waitFor(() => fake.generated >= 1)
       },
     )
@@ -994,7 +1031,7 @@ describe("warm-sessions", () => {
     const created = Date.now()
     await withFake({ messages: [assistant(created)], interval: "500ms", duration: "1h" }, async (fake) => {
       await fake.command()
-      await waitFor(() => fake.updates.some((update) => update.title === "☀️ Test"))
+      await waitFor(() => fake.updates.some((update) => update.title === "🌞 Test"))
 
       await compactionStarted(fake)
       await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
@@ -1014,7 +1051,7 @@ describe("warm-sessions", () => {
         duration: "1h",
       },
       async (fake) => {
-        await waitFor(() => fake.updates.some((update) => update.title === "☀️ Test"))
+        await waitFor(() => fake.updates.some((update) => update.title === "🌞 Test"))
 
         await fake.command("stop-warm")
         await waitFor(async () => (await stored(fake))?.enabled === false)
@@ -1036,7 +1073,7 @@ describe("warm-sessions", () => {
         models: { "provider/model": { interval: "25m", duration: "2h" } },
       },
       async (fake) => {
-        await waitFor(() => fake.updates.some((update) => update.title === "☀️ Test"))
+        await waitFor(() => fake.updates.some((update) => update.title === "🌞 Test"))
 
         await fake.command("stop-warm")
         await waitFor(async () => (await stored(fake))?.enabled === false)
@@ -1044,7 +1081,7 @@ describe("warm-sessions", () => {
 
         await fake.command("keep-warm")
         await waitFor(async () => (await stored(fake))?.enabled === true)
-        await waitFor(() => fake.updates.some((update) => update.title === "☀️ Test"))
+        await waitFor(() => fake.updates.some((update) => update.title === "🌞 Test"))
       },
     )
   })
@@ -1320,7 +1357,7 @@ describe("warm-sessions", () => {
         await waitFor(() => fake.generated >= 1)
         await waitFor(async () => typeof (await stored(fake))?.pingAnchorAt === "number")
         expect(fake.updates.some((update) => update.title === "💤 Test")).toBe(false)
-        expect(fake.title).toBe("☀️ Test")
+        expect(fake.title).toBe("🌞 Test")
 
         await waitFor(() => fake.generated >= 2)
         await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
@@ -1408,7 +1445,7 @@ describe("warm-sessions", () => {
         await stepFailed(fake)
 
         await waitFor(() => fake.generated >= 1)
-        expect(fake.updates.some((update) => update.title === "☀️ Test")).toBe(true)
+        expect(fake.updates.some((update) => update.title === "🌞 Test")).toBe(true)
       },
     )
   })
@@ -1556,7 +1593,7 @@ describe("warm-sessions", () => {
     try {
       fake = await createFake({
         messages: [assistant(created)],
-        title: "☀️ Test",
+        title: "🌞 Test",
         initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created), pingModel: defaultModel } },
         archived: Date.now(),
       })

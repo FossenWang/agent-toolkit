@@ -35,7 +35,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 | 归档 | 归档等于 Off，去掉标题标记；取消归档保持 Off，不自动恢复，需要重新 `/keep-warm` |
 | fork | 子会话未开启保温，剥离从父会话继承的标题标记 |
 | 删除 | 结束生命周期并清理存储 |
-| 反馈 | 标题标记 ☀️ / 💤，日志留痕；不写合成消息 |
+| 反馈 | 标题标记 🌞 / 💤，日志留痕；不写合成消息 |
 
 ## 核心模型
 
@@ -64,13 +64,13 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 
 | 状态 | 含义 | timer | 标题 |
 | --- | --- | --- | --- |
-| Scheduled | 已开启，缓存被判定存活，已排期 | 有 | ☀️ |
+| Scheduled | 已开启，缓存被判定存活，已排期 | 有 | 🌞 |
 | Stopped | 已开启，但当前模型不允许保温，或缓存无法证明存活 | 无 | 💤 |
 | Off | 未开启，或已关闭/归档 | 无 | 无标记 |
 
 ### 标题标记同步
 
-- 作用域：只处理本实例 `warm.sessions` 里存在的已开启会话；标题不变量为 `mark + base`，只剥离开头自己的 `☀️` / `💤`。
+- 作用域：只处理本实例 `warm.sessions` 里存在的已开启会话；标题不变量为 `mark + base`，只剥离开头自己的 `🌞` / `💤` / 旧标记 `☀️`（旧 `☀️` 在同步或清理时迁移/剥离）。
 - 同步逻辑按“期望值 vs 实际值”比较，`WarmSession.appliedMark` 记录上次成功写入的标记；非强制触发且标记未变时零 I/O。
 - 触发点：状态迁移（activate / restore / step.streamed / step.failed / stop / compaction / off / 归档）非强制同步；`/keep-warm` 对已开启会话和 `session.renamed` 强制同步。
 - `session.renamed` 只对本实例已管理的会话投递 `title.changed`，不 `ensureQueue`、不复活冷会话。
@@ -124,7 +124,7 @@ timer fiber 到期后只做一次 `warm.emit({ type: "timer.fired", ... })`，�
 运行期按 step 事件迁移，不再使用 `context` hook：
 
 - `Step.Started`：`started` 是 dispatch 时刻，payload 的 `model` 是实际请求模型；allow 判断和请求锚点模型都用它，不用当前选择模型。立即成为有效锚点（`lastRequestAt = started`，`requestStreaming = true`，`stopped = false`），取消当前 timer 并同步标题。它可能在首个输出时发，也可能在失败结算时和 `Step.Failed` 成对补发；后者会很快清除这个乐观锚点。
-- `Step.Streamed`：响应体结束，请求完成。`requestStreaming = false`，`requestAnchorAt = lastRequestAt`，按 `lastRequestAt + interval` 排下一发，并把标题切到 ☀️。请求准入的 `allow` 只在 `Step.Started` 判断；restore 时不允许的模型不会保留进行中请求锚点。tool 相位不单独建模，长工具期间到期即可 ping。
+- `Step.Streamed`：响应体结束，请求完成。`requestStreaming = false`，`requestAnchorAt = lastRequestAt`，按 `lastRequestAt + interval` 排下一发，并把标题切到 🌞。请求准入的 `allow` 只在 `Step.Started` 判断；restore 时不允许的模型不会保留进行中请求锚点。tool 相位不单独建模，长工具期间到期即可 ping。
 - `Step.Ended`：只提供 usage；不参与锚点、排期或标题。
 - `Step.Failed`：
   - 见过 `Streamed`：请求已经完成，失败发生在 tool 相位，不改变保温状态；
