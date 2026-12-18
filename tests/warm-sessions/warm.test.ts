@@ -344,43 +344,6 @@ describe("warm-sessions", () => {
     )
   })
 
-  test("旧 ☀️ 标记同步为 🌞", async () => {
-    const created = Date.now()
-    await withFake(
-      { messages: [assistant(created)], title: "☀️ Old", interval: "1h", duration: "2h" },
-      async (fake) => {
-        await fake.command()
-        await waitFor(() => fake.title === "🌞 Old")
-      },
-    )
-  })
-
-  test("停止保温时剥离旧 ☀️ 标记", async () => {
-    const created = Date.now()
-    await withFake(
-      { messages: [assistant(created)], title: "Test", interval: "1h", duration: "2h" },
-      async (fake) => {
-        await fake.command()
-        await waitFor(() => fake.title === "🌞 Test")
-        fake.setTitle("☀️ Old")
-        await fake.command("stop-warm")
-        await waitFor(() => fake.title === "Old")
-      },
-    )
-  })
-
-  test("fork 子会话剥离继承的旧 ☀️ 标记", async () => {
-    await withFake({ messages: [], title: "☀️ Parent (fork #1)" }, async (fake) => {
-      await fake.run({
-        id: eventID(),
-        type: "session.forked",
-        data: { sessionID, parentID: "ses_parent" },
-      })
-      await waitFor(() => fake.title === "Parent (fork #1)")
-      expect(fake.updates.length).toBe(1)
-    })
-  })
-
   test("fork 子会话剥离继承的标题标记并保留后缀", async () => {
     await withFake({ messages: [], title: "🌞 Parent (fork #1)" }, async (fake) => {
       await fake.run({

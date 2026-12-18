@@ -18,12 +18,9 @@ const DEFAULTS = {
 
 const SESSION_PREFIX = "session:"
 const WARM_MARK = "🌞"
-/** 旧版太阳标记（U+2600 有文本字形，新版 Rune UI 会画成单色）；只用于识别和迁移。 */
-const LEGACY_WARM_MARK = "☀️"
 const STOP_MARK = "💤"
-const MARKS = /^(?:🌞|☀️|💤)\s*/
+const MARKS = /^(?:🌞|💤)\s*/
 type TitleMark = typeof WARM_MARK | typeof STOP_MARK
-type ExistingMark = TitleMark | typeof LEGACY_WARM_MARK
 const SCAN_LIMIT = 100
 /** timer 晚触发一点不算缓存已死；只有明显超过寿命才停。 */
 const TIMER_GRACE_MS = 5_000
@@ -686,9 +683,9 @@ function dropEvidence(session: WarmSession): void {
 const markOf = (state: SessionState): TitleMark | undefined =>
   !state.enabled ? undefined : state.stopped ? STOP_MARK : WARM_MARK
 
-const markIn = (title: string): ExistingMark | undefined => {
+const markIn = (title: string): TitleMark | undefined => {
   const found = title.match(MARKS)?.[0].trim()
-  return found === WARM_MARK || found === STOP_MARK || found === LEGACY_WARM_MARK ? found : undefined
+  return found === WARM_MARK || found === STOP_MARK ? found : undefined
 }
 
 /** 与上游 session-title-fallback 同规则：未命名或精确的 timestamp fallback 阶段不主动写标题。 */

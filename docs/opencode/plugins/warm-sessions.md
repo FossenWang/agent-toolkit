@@ -70,7 +70,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 
 ### 标题标记同步
 
-- 作用域：只处理本实例 `warm.sessions` 里存在的已开启会话；标题不变量为 `mark + base`，只剥离开头自己的 `🌞` / `💤` / 旧标记 `☀️`（旧 `☀️` 在同步或清理时迁移/剥离）。
+- 作用域：只处理本实例 `warm.sessions` 里存在的已开启会话；标题不变量为 `mark + base`，只剥离开头自己的 `🌞` / `💤`。
 - 同步逻辑按“期望值 vs 实际值”比较，`WarmSession.appliedMark` 记录上次成功写入的标记；非强制触发且标记未变时零 I/O。
 - 触发点：状态迁移（activate / restore / step.streamed / step.failed / stop / compaction / off / 归档）非强制同步；`/keep-warm` 对已开启会话和 `session.renamed` 强制同步。
 - `session.renamed` 只对本实例已管理的会话投递 `title.changed`，不 `ensureQueue`、不复活冷会话。

@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `clean-tmp` | 清扫 OpenCode 自己的临时目录 | [clean-tmp.md](clean-tmp.md) |
 | `title-local` | 用首条消息本地生成会话标题，不调用模型 | [title-local.md](title-local.md) |
-| `warm-sessions` | 按会话保温 prompt cache，默认关闭；标题标记 🌞 / 停止后 💤（兼容旧 ☀️） | [主文档](warm-sessions.md)；[实现细节](warm-sessions-internals.md)；[决策](warm-sessions-decisions.md)；[验证](warm-sessions-verification.md) |
+| `warm-sessions` | 按会话保温 prompt cache，默认关闭；标题标记 🌞 / 停止后 💤 | [主文档](warm-sessions.md)；[实现细节](warm-sessions-internals.md)；[决策](warm-sessions-decisions.md)；[验证](warm-sessions-verification.md) |
 
 ## 维护约定
 
