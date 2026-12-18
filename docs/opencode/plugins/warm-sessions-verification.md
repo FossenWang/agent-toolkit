@@ -135,6 +135,20 @@ off 后标题：warm-real-deepseek（标记移除）
 
 本轮自动测试：`bun test tests/warm-sessions` 85 通过，`bun run typecheck`、`bun run typecheck:tsc` 通过。
 
+### 2026-12-18 隔离真机验证（2.6.3 + 17f6a6b）
+
+临时 `HOME` / `XDG` / `opencode.jsonc` + 独立服务端口，使用本仓最新插件源码（`17f6a6b`，标题标记只认 `🌞`）和真实 `opencode-go` 模型；临时配置 `interval=8s`、`duration=30s`，`deepseek-v4.1-flash` 为 `allow:true`，`glm-5.3` 为 `allow:false`。测试完成后已停止并删除临时环境。
+
+| 场景 | 结果 |
+| --- | --- |
+| 开启与 ping | `/keep-warm` 后标题 `🌞 warm-real-2.6.3`；8 秒后 ping，`verdict=warm hitRate≈0.979 / 0.9998`，存储写入 `pingAnchorAt` 与完整 `pingModel`（含 `variant:"default"`） |
+| 停止与清理 | `/stop-warm` 后标题恢复 `warm-real-2.6.3`，存储写入 `enabled:false` tombstone 并保留 ping 证据 |
+| 重启恢复 | `opencode service restart` 后重新触发该 location，旧锚点过期先 `stop reason=idle`；随后真实请求恢复标题 `🌞`，8 秒后 ping `verdict=warm hitRate≈0.992` |
+| model 切换 | 切到不允许的 `glm-5.3`，下一次 timer `stop reason=model_changed`，标题 `💤`；切回 `deepseek-v4.1-flash` 并发送真实请求后恢复 `🌞`，随后 ping 命中 |
+| compaction | `session.compact` 后 `stop reason=compacted`，标题 `💤`；随后真实请求恢复 `🌞`，8 秒后 ping `verdict=warm hitRate≈0.992` |
+
+日志未见 `handler_failed` / `write_failed`；本轮自动测试：`bun test tests/warm-sessions/warm.test.ts` 90 通过，`bun run typecheck` 通过。
+
 ### 仍未验证
 
 - `native` compaction：当前 `opencode-go` 模型路由不支持 provider 级压缩（本地仅有 `xai-responses` 路线实现 compact），没有可用 provider 凭据，留给支持的环境验证
