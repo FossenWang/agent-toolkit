@@ -13,7 +13,7 @@
 
 ## skill
 
-源码在 `skills/`，用子目录分组；说明文档在 [docs/skills](docs/skills/README.md)。
+源码在 `skills/`，用子目录分组；说明文档在 `docs/skills/`，编写与维护约定见 [skill-format.md](docs/skills/skill-format.md)。
 
 | skill | 用途 |
 | --- | --- |
@@ -47,7 +47,7 @@ npx skills add ./skills -s '*' -a codex -g
 
 ## OpenCode agent
 
-源码在 `opencode/agents/`，说明文档在 [docs/opencode/agents](docs/opencode/agents/README.md)。
+源码在 `opencode/agents/`，开发与注意事项见 [developing.md](docs/opencode/agents/developing.md)。
 
 | agent | 用途 |
 | --- | --- |
@@ -57,7 +57,7 @@ npx skills add ./skills -s '*' -a codex -g
 
 ## OpenCode 插件
 
-源码在 `opencode/plugins/<name>/`，目录名就是插件 id；说明文档在 [docs/opencode/plugins](docs/opencode/plugins/README.md)。
+源码在 `opencode/plugins/<name>/`，目录名就是插件 id；开发与测试见 [developing.md](docs/opencode/plugins/developing.md)、[testing.md](docs/opencode/plugins/testing.md)。
 
 | 插件 | 用途 |
 | --- | --- |

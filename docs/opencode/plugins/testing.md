@@ -1,19 +1,4 @@
-# OpenCode 插件
-
-源码在 `opencode/plugins/<name>/`，目录名就是插件 id；本目录放说明文档。其他 harness 的插件文档放到 `docs/<harness>/plugins/`。
-
-| 插件 | 用途 | 说明 |
-| --- | --- | --- |
-| `clean-tmp` | 清扫 OpenCode 自己的临时目录 | [clean-tmp.md](clean-tmp.md) |
-| `title-local` | 用首条消息本地生成会话标题，不调用模型 | [title-local.md](title-local.md) |
-
-## 维护约定
-
-- 一个插件一个目录，目录名就是插件 id；说明文档放 `docs/opencode/plugins/<name>.md`。
-- 安装与配置写在每个插件的文档里，本页只做索引。加载方式二选一：`opencode.jsonc` 的 `plugins` 引用源码目录（需要传 options 时必须用对象写法），或复制到 `~/.config/opencode/plugins/` 自动发现（无法传参，使用默认值）。不要两种方式同时用。
-- 插件之间不互相 import。
-
-## 测试
+# OpenCode 插件测试
 
 OpenCode 没有官方的插件测试方案：没有 testing 文档，没有 `@opencode/plugin/testing`，也没有 `opencode plugin test`。社区通行做法是把插件的默认导出当普通对象，写一个 fake ctx 再调 `setup`，断言副作用。
 

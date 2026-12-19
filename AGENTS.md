@@ -33,10 +33,10 @@
 - 插件测试：`bun test tests/<suite>`；类型检查：`bun run typecheck`。
 
 ## 仓库索引
-- `skills/`：skill 源码，用子目录分组；改 skill 前先读 `docs/skills/skill-format.md`；索引与维护约定见 `docs/skills/README.md`。
+- `skills/`：skill 源码，用子目录分组；写作与维护约定见 `docs/skills/skill-format.md`。
 - `opencode/`
-  - `agents/`：OpenCode agent 源码；文档与维护约定见 `docs/opencode/agents/README.md`。
-  - `plugins/`：OpenCode 插件源码；文档与维护约定见 `docs/opencode/plugins/README.md`。
+  - `agents/`：OpenCode agent 源码；文档与维护约定见 `docs/opencode/agents/developing.md`。
+  - `plugins/`：OpenCode 插件源码；文档与维护约定见 `docs/opencode/plugins/developing.md`。
 - `tests/`：bats 与插件测试，约定见 `docs/tests.md`。
 - `docs/git-workflow.md` 记录分支模型、Actions 合并流程与发版规则，处理 git 相关事务时必须遵守该文档的约定。
 - `local/`：不入库的本地目录。
