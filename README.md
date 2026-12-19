@@ -51,7 +51,7 @@ npx skills add ./skills -s '*' -a codex -g
 
 | agent | 用途 |
 | --- | --- |
-| `prudence` | 谨言慎行：先核实再下结论，事实与推断分开，最小改动并验证；可作主 agent 或子 agent |
+| `prudence` | 谨言慎行，别名慎行者；可作主 agent 或子 agent |
 
 `opencode/agents/` 是源码目录，OpenCode 不会自动加载；复制到 `~/.config/opencode/agents/` 或项目的 `.opencode/agents/` 后生效，详见 [prudence.md](docs/opencode/agents/prudence.md)。
 

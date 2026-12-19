@@ -11,6 +11,7 @@
 - 有自定义正文时会跳过模型 overlay（`packages/core/src/plugin/optimize.ts` 按模型加载的 `packages/core/src/plugin/system-prompt/*.txt`），不会补上对应模型的通信、验证、破坏性操作等规则。
 - 动态 instructions 仍然注入（AGENTS.md、环境信息、Code Mode catalog、skills、MCP 等），不需要在正文里重复。
 - 基础提示里的并行工具调用行（`SessionSystemPrompt.PARALLEL_TOOLS_LINE`）在 Code Mode 下会被精确匹配并替换成批量调用说明；正文里翻译或改写这句不会触发替换，会缺少 Code Mode 的批量调用指引。
+- 自定义正文只是一段更靠前的 system prompt，不能弥补模型能力或稳定替代机制（权限、skill、隔离）；它的差异化价值在于明确偏好、边界和补回被替换掉的基础指引，不要把通用能力或对齐流程重复固定进正文。实测结论见 [prudence.md](prudence.md)。
 
 ## 维护约定
 
