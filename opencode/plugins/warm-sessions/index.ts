@@ -980,21 +980,8 @@ function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unkn
       enabled: true,
       ...(ping === undefined ? {} : { pingAnchorAt: ping.at, pingModel: ping.model }),
     }
-    const state = stateOf(stored, anchors)
-    const verdict = evaluateWarmth(state, startedAt, settings, 0)
-    if (verdict.kind === "stop") {
-      yield* logInfo("enable_refused", {
-        reason: verdict.reason,
-        requestAnchorAt: state.lastRequestAt ?? state.requestAnchorAt,
-        pingAnchorAt: state.pingAnchorAt,
-        intervalMs: settings.intervalMs,
-        intervalSource: settings.intervalSource,
-      })
-      yield* settleDisabled(sessionID, ping)
-      return yield* Effect.fail(new Error("缓存证据已过期，请先在该会话发一条消息，再开启保温"))
-    }
-
     yield* writeStored(sessionID, stored)
+    // 缓存证据不足不拒绝开启：activateSession 的 resume 会把会话留在 Stopped（💤），等下一条真实请求恢复。
     yield* activateSession(sessionID, stored, info, anchors, startedAt, 0)
   })
 }
@@ -1212,7 +1199,7 @@ function onPingSucceeded(event: EventOf<"ping.succeeded">): WarmEffect<void, unk
     yield* logInfo("ping_result", {
       ...modelFieldsOf(event.model),
       ...fields,
-      verdict: result.kind === "stop" ? result.reason : "warm",
+      result: result.kind === "stop" ? result.reason : "warm",
       missStreak: state.missStreak,
       ...(tolerated ? { tolerated: true } : {}),
       durationMs: event.durationMs,

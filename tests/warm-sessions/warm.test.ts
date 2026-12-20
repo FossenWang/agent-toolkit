@@ -135,10 +135,16 @@ const compactionStarted = (fake: Fake) =>
   })
 
 describe("warm-sessions", () => {
-  test("空会话开启被拒绝，不发 ping", async () => {
+  test("空会话开启进入 Stopped，不发 ping，下一条真实请求恢复", async () => {
     await withFake({ messages: [] }, async (fake) => {
-      await expect(fake.command()).rejects.toThrow("缓存证据已过期")
-      await waitFor(async () => (await stored(fake))?.enabled === false)
+      await fake.command()
+      await waitFor(async () => (await stored(fake))?.enabled === true)
+      await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
+      expect(fake.generated).toBe(0)
+
+      await stepStarted(fake)
+      await stepStreamed(fake)
+      await waitFor(() => fake.updates.some((update) => update.title === "🌞 Test"))
       expect(fake.generated).toBe(0)
     })
   })
@@ -191,10 +197,12 @@ describe("warm-sessions", () => {
     expect(warm.config.allow).toBe(false)
   })
 
-  test("开启时已经过期则命令失败，不 ping", async () => {
+  test("开启时已经过期则直接进入 Stopped，不 ping", async () => {
     const created = Date.now() - 10_000
     await withFake({ messages: [assistant(created)], interval: "30ms", duration: "1h" }, async (fake) => {
-      await expect(fake.command()).rejects.toThrow("缓存证据已过期")
+      await fake.command()
+      await waitFor(async () => (await stored(fake))?.enabled === true)
+      await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
       await Bun.sleep(100)
       expect(fake.generated).toBe(0)
     })
@@ -1049,7 +1057,7 @@ describe("warm-sessions", () => {
     )
   })
 
-  test("off 后超窗重新开启失败并保留 ping 锚点", async () => {
+  test("off 后超窗重新开启进入 Stopped 并保留 ping 锚点", async () => {
     const now = Date.now()
     const shared = createStorage({
       [key]: { enabled: false, pingAnchorAt: anchorOf(now - 5 * 60_000), pingModel: defaultModel },
@@ -1062,9 +1070,11 @@ describe("warm-sessions", () => {
         models: { "provider/model": { interval: "25m", duration: "2h" } },
       },
       async (fake) => {
-        await expect(fake.command("keep-warm")).rejects.toThrow("缓存证据已过期")
-        expect((await stored(fake))?.enabled).toBe(false)
+        await fake.command("keep-warm")
+        await waitFor(async () => (await stored(fake))?.enabled === true)
         expect((await stored(fake))?.pingAnchorAt).toBe(now - 5 * 60_000)
+        await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
+        expect(fake.generated).toBe(0)
       },
     )
   })

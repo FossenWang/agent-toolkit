@@ -121,7 +121,7 @@ type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 - 所有日志带 `plugin: "warm-sessions"` annotation，handler 内再加 `sessionID`；
 - 逐事件日志用 `logDebug`，`Info` 保留 enable / off / stop / 交接 / 错误；ping 用 Info。
 - `ping`：开始时记 `providerID` / `modelID` / `intervalMs` / `durationMs` / `intervalSource` / `requestAnchorAt` / `pingAnchorAt` / `lastRequestAt` / `sinceLastRequestMs`。
-- `ping_result` / `ping_failed`：带同样的 model 字段，以及 `input` / `output` / `reasoning` / `cacheRead` / `cacheWrite` / `total` / `hitRate` / `minHitRate` / `verdict` / `durationMs`；成功时带 `nextAt`。锚点已旧时记 `ping_stale`。`durationMs` 在 ping 完成/失败时计算并随事件携带，不包含 handler 队列等待时间。
+- `ping_result` / `ping_failed`：带同样的 model 字段，以及 `input` / `output` / `reasoning` / `cacheRead` / `cacheWrite` / `total` / `hitRate` / `minHitRate` / `result` / `durationMs`；成功时带 `nextAt`。锚点已旧时记 `ping_stale`。`durationMs` 在 ping 完成/失败时计算并随事件携带，不包含 handler 队列等待时间。
 - `ping_skipped`：`reason` 为 `timer_stale` / `streaming` / `in_flight` / `location_changed`。
 - `stop`：带 `reason`、`requestAnchorAt`、`pingAnchorAt`。
 - 真实请求的命中率不另记日志：直接读会话消息里的 assistant tokens。
@@ -134,7 +134,7 @@ type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 | 用户意图 / 终态 | `enabled`、删除、归档 | 在 handler 里 `yield*` 写透；失败回给命令 |
 | 派生证据 | ping 的 `pingAnchorAt` + `pingModel`、标题 | 在同一个 handler 里 `yield*`；失败只记日志 |
 
-`intent.enable` handler 先用 `session.context` 与 tombstone 的 ping 证据（`pingAnchorAt` + `pingModel`，`pingModel` 必须匹配当前模型）判定；当前模型请求锚点来自最后一条有效真实请求；判 warm 才写 `enabled:true` 并创建 runtime，过期/无锚点/模型不匹配则保留或清理 tombstone 并让命令失败。ping 产生的锚点与模型在对应 handler 内写完再继续排期。所有写都由每会话队列串行化，不再有独立的写链。
+`intent.enable` handler 先用 `session.context` 与 tombstone 的 ping 证据（`pingAnchorAt` + `pingModel`，`pingModel` 必须匹配当前模型）取锚点；模型允许就写 `enabled:true` 并创建 runtime，证据过期、无锚点或模型不匹配由 `resume` 留在 Stopped，命令不失败。ping 产生的锚点与模型在对应 handler 内写完再继续排期。所有写都由每会话队列串行化，不再有独立的写链。
 
 命令驱动的写透失败会回传给命令，不静默成功：`intent.enable` 写盘失败、`intent.disable` 的读取或落盘失败都会让 `/stop-warm` 报错，运行时保持原状。归档、删除这类事实驱动路径仍只记日志，因为运行时必须继续收尾。
 

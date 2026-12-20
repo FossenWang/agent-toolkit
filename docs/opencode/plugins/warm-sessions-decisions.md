@@ -67,7 +67,7 @@
 - **标题按期望值同步**：mark 由 `enabled` + `stopped` 推导；状态迁移外，`session.renamed` 也触发一次比较式同步，标记未变时靠 `appliedMark` 零 I/O。未命名 / fallback 阶段不写，等 rename 事件补标记。
 - **未管理会话直接清理标题残留**：fork 子会话、取消归档会话和 restore 发现的归档会话剥离前导标记；`session.forked` / `session.unarchived` 在适配器直接处理，不进队列。取消归档同时修正残留的 `enabled:true`，保持 Off 语义。
 - **关闭不按时间删锚点**：`/stop-warm` / 归档只写 `{enabled:false, pingAnchorAt, pingModel}`；是否还能复用由 enable 时的当前窗口判定，不在关闭时丢证据。
-- **enable 先判定再写 enabled:true**：无请求锚点或已过期时命令失败，保留 tombstone，避免盘上 enabled:true、运行时却已 stop。
+- **enable 直接写 enabled:true 再交给 resume**：证据过期、无锚点或超窗时命令成功并进入 Stopped（💤），等下一条真实请求恢复；只有归档和模型不允许才让命令失败。不在命令里用 `evaluateWarmth` 预判拒绝，避免同一事实在命令和恢复两条路径给出不同结果。
 - **持久化存 `enabled` + ping 证据（`pingAnchorAt` + `pingModel`）**：不存当前会话 model、usage 明细、停止原因或版本字段；派生写失败只记日志。没有 `pingModel` 等价于没有 `pingAnchorAt`，旧记录在启动时丢弃/清理，不按最大 interval 猜测。
 - **disabled tombstone 只在启动扫描按缓存过期清理**：无 ping 证据（含缺 `pingModel`）或 `now >= pingAnchorAt + resolveWindow(pingModel).intervalMs` 直接删除；未过期就保留。清理不读 session/context，不比较当前模型或 `model-switched`，不引入字段、常驻定时器或周期扫描。
 - **模型切换事件不立即销毁证据**：`session.model.selected` 只刷新运行时 `settings` 窗口；实测切到别的模型再切回且中间无真实请求时，原模型缓存仍有效。下一次 `onTimerFired` 用最新 `info.model` 对照证据模型，模型不一致才停止、丢弃锚点并持久化；这样只有发 ping 时的模型判断才决定证据是否有效。

@@ -30,7 +30,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 | 关闭 | `/stop-warm`；保留 tombstone，见[持久化](warm-sessions-internals.md#持久化) |
 | 默认 | 关闭；未开启的会话不参与任何保温判断 |
 | 范围 | 只处理顶层会话，subagent 不参与 |
-| 空会话 | 没有真实请求锚点，`/keep-warm` 被拒绝；先发一条消息再开启 |
+| 空会话 | 没有真实请求锚点，`/keep-warm` 进入 Stopped（💤）；下一条真实请求恢复保温 |
 | 模型资格 | `allow` 控制模型是否允许保温，默认 `false`；不允许的模型拒绝 `/keep-warm` |
 | 归档 | 归档等于 Off，去掉标题标记；取消归档保持 Off，不自动恢复，需要重新 `/keep-warm` |
 | fork | 子会话未开启保温，剥离从父会话继承的标题标记 |
@@ -97,7 +97,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 3. 读 `session.context` 得到当前模型真实锚点和最新 completed compaction。先找最后一条有效真实请求；它属于当前模型才作为请求锚点，不属于则没有当前模型的有效请求锚点。ping 证据与当前模型不匹配则丢弃。恢复时 assistant 只要有 tokens 就可以作为请求锚点，不要求它成功结束；aborted 也可能带真实 tokens，全 0 tokens 才跳过。
 4. 恢复直接应用状态（`applyFacts` + `resume`），不经过事件队列；恢复不是事件。
 5. `resume` 使用 5s grace：超过间隔但在 5s 内仍判 warm，排到时间锚点 + 间隔（可能已过去，下一 tick 立即触发）；超出 grace 才进入 Stopped。
-6. `/keep-warm` 用 `emitIntent` 投 `intent.enable` 并等待结果；handler 校验父会话、归档、location 和当前模型 `allow`，读取 `session.context` 与 tombstone 的 ping 证据（`pingModel` 必须匹配当前模型），先用当前窗口 `evaluateWarmth` 判定；模型允许且判 warm 才写 `enabled:true` 并 `activateSession`，否则保留已有状态并让命令失败。
+6. `/keep-warm` 用 `emitIntent` 投 `intent.enable` 并等待结果；handler 校验父会话、归档、location 和当前模型 `allow`，读取 `session.context` 与 tombstone 的 ping 证据（`pingModel` 必须匹配当前模型）；资格通过就写 `enabled:true` 并 `activateSession`，由 `resume` 判 warm 排期；证据过期、无锚点或超窗则留在 Stopped（💤），命令不失败。
 
 开启命令不伪造锚点、不立即 ping。
 
@@ -332,7 +332,7 @@ miss = hit < minHitRate
 
 ## 验收标准
 
-- `/keep-warm` 后按 `时间锚点 + 间隔` 排期；开启时已过期或当前模型未允许则命令失败，不发 ping。
+- `/keep-warm` 后按 `时间锚点 + 间隔` 排期；开启时证据已过期、无锚点或超窗则进入 Stopped（💤），不发 ping，等下一条真实请求恢复；当前模型未允许或会话已归档则命令失败。
 - `allow` 默认 `false`；模型级覆盖全局，当前模型不允许时已开启会话停在 Stopped（💤）。
 - 切到别的模型后下一次 ping 发现证据模型不一致时停止并丢弃旧锚点、保留 `enabled:true`；切走再切回且无真实请求时证据仍有效；重启恢复按最后有效请求与 `pingModel` 匹配当前模型。
 - ping 成功会续上 ping 锚点并清零连续 miss 计数；首次 `cache_miss` 容忍并续上新锚点，连续第 2 次命中率不足才停止且不再发 ping；中间命中或真实请求清零计数。
