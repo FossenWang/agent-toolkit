@@ -150,6 +150,8 @@ type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 | 切模型 | `model.changed` handler：只刷新运行时模型与窗口；下一次 timer 用最新 `session.get` 判断证据模型 |
 | `/keep-warm` | `warm.ensureQueue` → `emitIntent` 投 `intent.enable` 并等待 → handler：校验模型 `allow` → 写盘 → `createSession` → `applyFacts` → `resume` |
 | `/stop-warm` | `warm.ensureQueue` → `emitIntent` 投 `intent.disable` 并等待 → handler：落盘 → `deactivate` + `closeSession` |
+| `/archive-warm` | 命令侧直接校验会话存在且未归档 → `session.update({ archived: true })`，不经过会话队列；后续清理由 `session.archived` 事件走 `onArchived` |
+| `/unarchive-warm` | 命令侧直接校验会话存在且已归档 → `session.update({ archived: false })`，不经过会话队列；后续清理由 `session.unarchived` 适配器走 `handleUnarchived` |
 | move | 各实例适配器 `warm.ensureQueue`；`session.moved` handler：非目标实例关闭自己的运行时，目标实例 `restoreSession` |
 | `/stop-warm` | 命令 `warm.ensureQueue`；`intent.disable` handler：落盘（失败则命令失败、运行时保持原状）→ `deactivate` + `closeSession` |
 | 归档 | 适配器 `warm.ensureQueue`；handler：落盘 → `deactivate` + `closeSession` |
@@ -305,6 +307,7 @@ session:<sessionID> -> {
 - `/stop-warm` 保留 tombstone：`enabled:false`，ping 证据（`pingAnchorAt` + `pingModel`）保留。再次开启时可以复用最后一次 ping 锚点；如果缓存已冷、模型变更或缺少模型，锚点失效。
 - `/stop-warm` 的读取或落盘失败会让命令失败，内存里的保温状态保持不变；不会出现“界面已关闭、重启后又恢复”的情况。
 - 归档同样写 `enabled:false`；restore 发现已归档会话也会写 disabled 并剥离标题标记；取消归档不自动恢复保温，发现残留 `enabled:true` 时补写 disabled tombstone。
+- `/archive-warm` 不经过会话队列，只校验并调用 `session.update({ archived: true })`，不重复做清理；归档失败时命令失败，保温状态保持原状，避免只停保温却没归档；后续停保温、去标记由 `session.archived` 事件复用 `onArchived`。`/unarchive-warm` 同样不经过队列，只调用 `session.update({ archived: false })`，后续由 `session.unarchived` 适配器复用 `handleUnarchived` 保持 Off 并清理残留；两个命令分别拒绝已归档 / 未归档状态，draining 时直接失败。
 - 请求锚点不持久化，从 `session.context` 重建：取最后一条有效真实请求并记录其模型；它匹配当前模型才算有效；若它还在流式，再向前找同模型最近确认锚点。
 - 不持久化当前会话 model、stop reason、窗口锚点、统计字段、事件日志。当前模型从 session / 选择事件读取；`pingModel` 只是缓存证据的归属模型，用于配置窗口查找、模型一致性校验和 tombstone 清理；模型身份统一为 `providerID/id/variant`（`variant` 缺省 `default`）。
 - ping 证据校验：`pingModel` 必须与当前模型 `sameModel`。没有 `pingModel` 的旧记录等价于没有 ping 锚点：restore 时丢弃并写回清理后的快照；disabled 清理时直接删除 key。`model-switched` 时间戳不再作为缓存失效依据（实测切走再切回且无真实请求时 provider 缓存仍有效）。

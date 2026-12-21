@@ -34,7 +34,7 @@
 - **不引入队列 `closing` 状态**：关闭会话只撤销所有权，不再从队列侧丢弃内部事件；外部事实在适配器准入处停止。同一实例内同一 session 仍只保留一条 FIFO；off→enable 不会拆成两个消费者。
 - **关闭后已入队事件要处理完**：timer / ping / intent 和在关闭前已经入队的事实继续按 FIFO 执行；worker 等队列空、在途 ping 结束且没有 runtime 后才删除队列。
 - **命令先注册、再订阅**：handoff 期间命令列表不断档；调用由 `Plugin.awaitActivation` 保证在 restore 之后执行。
-- **intent 用 `reply` Deferred 结果通道，命令只发事件**：所有操作走同一条队列，命令侧不直接改状态。
+- **intent 用 `reply` Deferred 结果通道，命令只发事件**：涉及保温运行时的操作走同一条队列，命令侧不直接改状态。`/archive-warm` / `/unarchive-warm` 不碰运行时，只校验并调用 `session.update({ archived })`，直接执行、不入队列，清理交给事件 handler。
 
 ### reload 与新实例交接
 
@@ -66,6 +66,7 @@
 - **命令在 drain 开始时 dispose transform**：cleanup 窗口内不再有新命令；已开始执行的命令由 drain 等待并结算。
 - **标题按期望值同步**：mark 由 `enabled` + `stopped` 推导；状态迁移外，`session.renamed` 也触发一次比较式同步，标记未变时靠 `appliedMark` 零 I/O。未命名 / fallback 阶段不写，等 rename 事件补标记。
 - **未管理会话直接清理标题残留**：fork 子会话、取消归档会话和 restore 发现的归档会话剥离前导标记；`session.forked` / `session.unarchived` 在适配器直接处理，不进队列。取消归档同时修正残留的 `enabled:true`，保持 Off 语义。
+- **临时在插件里提供归档命令**：Desktop/Web/TUI 的 Hide 不产生 `session.archived`，所以插件临时注册 `/archive-warm` 和 `/unarchive-warm`（避开内置 `session.archive`）。命令只做校验并直接调用 `session.update({ archived })`，不入会话队列；后续清理复用现有 `session.archived` / `session.unarchived` 事件 handler，不重复实现；归档失败时保持原状，取消归档保持 Off，不自动恢复。
 - **关闭不按时间删锚点**：`/stop-warm` / 归档只写 `{enabled:false, pingAnchorAt, pingModel}`；是否还能复用由 enable 时的当前窗口判定，不在关闭时丢证据。
 - **enable 直接写 enabled:true 再交给 resume**：证据过期、无锚点或超窗时命令成功并进入 Stopped（💤），等下一条真实请求恢复；只有归档和模型不允许才让命令失败。不在命令里用 `evaluateWarmth` 预判拒绝，避免同一事实在命令和恢复两条路径给出不同结果。
 - **持久化存 `enabled` + ping 证据（`pingAnchorAt` + `pingModel`）**：不存当前会话 model、usage 明细、停止原因或版本字段；派生写失败只记日志。没有 `pingModel` 等价于没有 `pingAnchorAt`，旧记录在启动时丢弃/清理，不按最大 interval 猜测。

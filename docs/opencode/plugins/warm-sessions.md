@@ -32,7 +32,8 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 | 范围 | 只处理顶层会话，subagent 不参与 |
 | 空会话 | 没有真实请求锚点，`/keep-warm` 进入 Stopped（💤）；下一条真实请求恢复保温 |
 | 模型资格 | `allow` 控制模型是否允许保温，默认 `false`；不允许的模型拒绝 `/keep-warm` |
-| 归档 | 归档等于 Off，去掉标题标记；取消归档保持 Off，不自动恢复，需要重新 `/keep-warm` |
+| 归档 | `/archive-warm` 临时提供：校验后调用 `session.update({ archived: true })`，由 `session.archived` 事件停保温、去掉标题标记；Desktop 的 Hide 不产生归档。已归档 / 归档失败时命令报错 |
+| 取消归档 | `/unarchive-warm` 临时提供：调用 `session.update({ archived: false })`，由 `session.unarchived` 事件保持 Off、剥离标题标记；不自动恢复保温，需要重新 `/keep-warm` |
 | fork | 子会话未开启保温，剥离从父会话继承的标题标记 |
 | 删除 | 结束生命周期并清理存储 |
 | 反馈 | 标题标记 🌞 / 💤，日志留痕；不写合成消息 |

@@ -153,6 +153,7 @@ off 后标题：warm-real-deepseek（标记移除）
 
 - `native` compaction：当前 `opencode-go` 模型路由不支持 provider 级压缩（本地仅有 `xai-responses` 路线实现 compact），没有可用 provider 凭据，留给支持的环境验证
 - 两个 server 共享 data dir 时的双 ping（明确不支持）
+- `/archive-warm` / `/unarchive-warm` 尚未做真机验证：已从 OpenCode 源码确认 `session.update({ archived })` 发布 `session.archived` / `session.unarchived` 事件并触发现有 handler；命令、错误路径与清理已由单元测试覆盖
 - 命中率 miss 的更多样本
 
 探针源码不保留；下一次需要时按当时的问题重新实现。

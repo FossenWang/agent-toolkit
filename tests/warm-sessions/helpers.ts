@@ -106,11 +106,12 @@ export const createFake = async (options: FakeOptions = {}) => {
   const disposeStarted = new Promise<void>((resolve) => {
     markDisposed = resolve
   })
-  const updates: { sessionID: string; title?: string }[] = []
+  const updates: { sessionID: string; title?: string; archived?: boolean }[] = []
   let generated = 0
   let gets = 0
   let sessionGetError = options.getError
   let titleUpdateError: unknown
+  let sessionUpdateError: unknown
   let title = options.title === undefined ? "Test" : (options.title ?? undefined)
 
   let sessionLocation = options.sessionLocation ?? options.location ?? "/project"
@@ -123,7 +124,7 @@ export const createFake = async (options: FakeOptions = {}) => {
       created: DateTime.makeUnsafe(0),
       updated: DateTime.makeUnsafe(0),
       ...(options.busy === undefined ? {} : { busy: options.busy }),
-      ...(options.archived === undefined ? {} : { archived: options.archived }),
+      archived: options.archived,
     },
     location: { directory: sessionLocation },
     model: sessionModel,
@@ -152,11 +153,21 @@ export const createFake = async (options: FakeOptions = {}) => {
           cost: 0,
         }
       }),
-    update: (input: { sessionID: string; title?: string }) => {
-      if (titleUpdateError !== undefined) return Effect.fail(titleUpdateError)
+    update: (input: { sessionID: string; title?: string; archived?: boolean }) => {
+      if (input.title !== undefined && titleUpdateError !== undefined) return Effect.fail(titleUpdateError)
+      if (input.archived !== undefined && sessionUpdateError !== undefined) return Effect.fail(sessionUpdateError)
       return Effect.sync(() => {
+        const wasArchived = info.time.archived != null
         updates.push(input)
         if (input.title !== undefined) title = input.title
+        if (input.archived !== undefined) info.time.archived = input.archived ? Date.now() : undefined
+        if (input.archived !== undefined && input.archived !== wasArchived) {
+          Queue.offerUnsafe(events, {
+            id: `${input.archived ? "session.archived" : "session.unarchived"}:${input.sessionID}:${Date.now()}`,
+            type: input.archived ? "session.archived" : "session.unarchived",
+            data: { sessionID: input.sessionID },
+          })
+        }
       })
     },
   }
@@ -288,6 +299,9 @@ export const createFake = async (options: FakeOptions = {}) => {
     },
     setTitleUpdateError: (error: unknown) => {
       titleUpdateError = error
+    },
+    setSessionUpdateError: (error: unknown) => {
+      sessionUpdateError = error
     },
     get title() {
       return title

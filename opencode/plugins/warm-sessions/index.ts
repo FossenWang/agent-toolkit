@@ -1009,6 +1009,26 @@ function runIntentDisable(event: EventOf<"intent.disable">): WarmEffect<void, un
   })
 }
 
+function archiveSession(sessionID: string): WarmEffect<void, unknown> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const info = yield* warm.ctx.session.get({ sessionID: sid(sessionID) })
+    if (info.time.archived != null) return yield* Effect.fail(new Error("会话已归档"))
+    // 不碰保温运行时，只负责归档；停保温、去标记等清理由 session.archived 事件复用现有 onArchived。
+    yield* warm.ctx.session.update({ sessionID: sid(sessionID), archived: true })
+  })
+}
+
+function unarchiveSession(sessionID: string): WarmEffect<void, unknown> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const info = yield* warm.ctx.session.get({ sessionID: sid(sessionID) })
+    if (info.time.archived == null) return yield* Effect.fail(new Error("会话未归档"))
+    // 不碰保温运行时，只负责取消归档；保持 Off 和清理残留由 session.unarchived 适配器复用现有 handleUnarchived。
+    yield* warm.ctx.session.update({ sessionID: sid(sessionID), archived: false })
+  })
+}
+
 function onStepStarted(event: EventOf<"step.started">): WarmEffect<void> {
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
@@ -1700,6 +1720,15 @@ function runIntent(sessionID: string, payload: IntentPayload): WarmEffect<void, 
   })
 }
 
+/** 不经过会话队列的命令：只做会话事实校验和 session.update，清理由对应事件 handler 负责。 */
+function runDirect(effect: WarmEffect<void, unknown>): WarmEffect<void, unknown> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    if (warm.draining) return yield* Effect.fail(new Error("实例已关闭"))
+    yield* effect
+  })
+}
+
 export const setup = (
   ctx: Plugin.Context,
   onInstance?: (warm: WarmPlugin) => void,
@@ -1726,6 +1755,8 @@ function* activateFlow() {
 
   const executeIntent = (sessionID: string, payload: IntentPayload) =>
     runIntent(sessionID, payload).pipe(Effect.provideService(WarmRuntime, warm))
+  const executeDirect = (effect: WarmEffect<void, unknown>) =>
+    runDirect(effect).pipe(Effect.provideService(WarmRuntime, warm))
   const command = yield* warm.ctx.command.transform((editor) => {
     editor.add({
       name: "keep-warm",
@@ -1736,6 +1767,16 @@ function* activateFlow() {
       name: "stop-warm",
       description: "停止当前会话的保温",
       execute: (input) => executeIntent(input.sessionID, { type: "intent.disable" }),
+    })
+    editor.add({
+      name: "archive-warm",
+      description: "归档当前会话并停止保温",
+      execute: (input) => executeDirect(archiveSession(input.sessionID)),
+    })
+    editor.add({
+      name: "unarchive-warm",
+      description: "取消归档当前会话（不恢复保温）",
+      execute: (input) => executeDirect(unarchiveSession(input.sessionID)),
     })
   })
   warm.commandDispose = command.dispose

@@ -1578,6 +1578,81 @@ describe("warm-sessions", () => {
     }
   })
 
+  test("archive-warm 先归档再停止保温并剥离标题标记", async () => {
+    const created = Date.now()
+    await withFake({ messages: [assistant(created)], interval: "1h", duration: "2h" }, async (fake) => {
+      await fake.command()
+      await waitFor(() => fake.title === "🌞 Test")
+
+      await fake.command("archive-warm")
+      expect(fake.updates.some((update) => update.archived === true)).toBe(true)
+      await waitFor(() => fake.title === "Test")
+      await waitFor(async () => (await stored(fake))?.enabled === false)
+      await waitFor(() => !fake.warm.sessions.has(sessionID))
+    })
+  })
+
+  test("archive-warm 归档失败时不停止保温", async () => {
+    const created = Date.now()
+    await withFake({ messages: [assistant(created)], interval: "1h", duration: "2h" }, async (fake) => {
+      await fake.command()
+      await waitFor(() => fake.title === "🌞 Test")
+      fake.setSessionUpdateError(new Error("archive failed"))
+
+      await expect(fake.command("archive-warm")).rejects.toThrow("archive failed")
+      expect((await stored(fake))?.enabled).toBe(true)
+      expect(fake.warm.sessions.has(sessionID)).toBe(true)
+      expect(fake.title).toBe("🌞 Test")
+    })
+  })
+
+  test("archive-warm 拒绝已归档会话", async () => {
+    await withFake({ messages: [], archived: Date.now() }, async (fake) => {
+      await expect(fake.command("archive-warm")).rejects.toThrow("会话已归档")
+      expect(fake.updates.some((update) => update.archived !== undefined)).toBe(false)
+    })
+  })
+
+  test("unarchive-warm 取消归档并保持 Off、剥离标记", async () => {
+    const created = Date.now()
+    const shared = createStorage()
+    await withFake(
+      { messages: [assistant(created)], title: "💤 Parent", archived: created, storage: shared, interval: "1h" },
+      async (fake) => {
+        await Effect.runPromise(
+          shared.set(key, { enabled: true, pingAnchorAt: created, pingModel: defaultModel }),
+        )
+
+        await fake.command("unarchive-warm")
+        expect(fake.updates.some((update) => update.archived === false)).toBe(true)
+        await waitFor(() => fake.title === "Parent")
+        await waitFor(async () => (await stored(fake))?.enabled === false)
+        const record = (await stored(fake)) as { enabled?: boolean; pingAnchorAt?: number }
+        expect(record?.enabled).toBe(false)
+        expect(record?.pingAnchorAt).toBe(created)
+        expect(fake.generated).toBe(0)
+      },
+    )
+  })
+
+  test("unarchive-warm 归档更新失败时保持原状", async () => {
+    const created = Date.now()
+    await withFake({ messages: [], title: "💤 Parent", archived: created }, async (fake) => {
+      fake.setSessionUpdateError(new Error("unarchive failed"))
+
+      await expect(fake.command("unarchive-warm")).rejects.toThrow("unarchive failed")
+      expect(fake.title).toBe("💤 Parent")
+      expect(fake.updates.some((update) => update.archived !== undefined)).toBe(false)
+    })
+  })
+
+  test("unarchive-warm 拒绝未归档会话", async () => {
+    await withFake({ messages: [], title: "Test" }, async (fake) => {
+      await expect(fake.command("unarchive-warm")).rejects.toThrow("会话未归档")
+      expect(fake.updates.some((update) => update.archived !== undefined)).toBe(false)
+    })
+  })
+
   test("session.get 抛非 404 错误时保留存储记录", async () => {
     const created = Date.now()
     let fake: Awaited<ReturnType<typeof createFake>> | undefined
