@@ -2,7 +2,7 @@
 
 类型：自建。
 
-用 `npx skills` 查找、评估、安装 agent skill，覆盖发现、推荐质量判断、非交互安装、大仓库安装和安装后确认。由用户手动调用（`disable-model-invocation: true`）：CLI 不解析 skill 之间的依赖，这个 skill 负责在安装前把依赖理清。
+用 `npx skills` 查找、评估、安装 agent skill，覆盖发现、推荐质量判断、非交互安装、大仓库安装和安装后确认。允许模型按 description 自动调用（用户常忘记手动点名）：CLI 不解析 skill 之间的依赖，这个 skill 负责在安装前把依赖理清。
 
 ## 目录内容
 

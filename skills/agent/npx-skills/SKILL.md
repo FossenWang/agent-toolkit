@@ -1,7 +1,6 @@
 ---
 name: npx-skills
 description: "Find, evaluate, and install agent skills with the `npx skills` CLI. Use when the user asks to find a skill for a task, search for skills, install or add a skill from a GitHub repository or local path, or check which skills are installed. Covers discovery, recommendation-quality checks, non-interactive installation, large or slow repositories, and verification."
-disable-model-invocation: true
 ---
 
 # npx-skills
