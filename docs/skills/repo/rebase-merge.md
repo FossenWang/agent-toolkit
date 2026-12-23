@@ -32,7 +32,7 @@ bun run test         # bats + 插件测试
 ## 目录
 
 ```text
-skills/workflow/rebase-merge/
+skills/repo/rebase-merge/
 ├── SKILL.md
 └── scripts/
     ├── preflight.sh

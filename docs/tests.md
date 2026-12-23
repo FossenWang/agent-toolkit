@@ -7,7 +7,7 @@
 | 路径 | 用途 |
 | --- | --- |
 | `run.sh` | bats 入口：处理环境变量与并行度 |
-| `rebase-merge/` | `skills/workflow/rebase-merge` 的 bats 套件 |
+| `rebase-merge/` | `skills/repo/rebase-merge` 的 bats 套件 |
 | `title-local/` | `opencode/plugins/title-local` 的 bun 测试 |
 | `clean-tmp/` | `opencode/plugins/clean-tmp` 的 bun 测试 |
 | `warm-sessions/` | `opencode/plugins/warm-sessions` 的 bun 测试 |

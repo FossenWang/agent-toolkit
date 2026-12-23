@@ -1,8 +1,8 @@
-# mattpocock
+# grilling
 
-按来源归组：收录 `mattpocock/skills` 里用得上的一组 skill，不按用途再分类。
+`grilling` 从 `mattpocock/skills` 分叉、由本仓库维护，归在 `talk/`。同源上游 skill 里，`grill-me`、`grill-with-docs`、`domain-modeling` 计划之后按本仓库自己的改动分叉；其余外链 skill 仍按上游安装，不转存内容。
 
-这是本仓库唯一按来源划分的目录。原因是这些 skill 互相调用，拆散登记会让上下文不完整：`grilling` 单独装能跑，但常用入口是 `grill-me` / `grill-with-docs`，而 `grill-with-docs` 又依赖 `domain-modeling`，少了这些，「拷问 → 产出文档 → 收敛术语」这条链路就断了。
+上游这组 skill 互相调用：`grilling` 单独装能跑，但常用入口是 `grill-me` / `grill-with-docs`，而 `grill-with-docs` 又依赖 `domain-modeling`——「拷问 → 产出文档 → 收敛术语」是一条链路。
 
 ## 这组 skill 怎么用
 
@@ -56,7 +56,7 @@ npx skills add mattpocock/skills -s writing-for-agents -s retro -s handoff -s wa
 
 仓库：<https://github.com/mattpocock/skills>
 
-可用的 skill、各自说明与上游变更都以该仓库为准；本仓库只维护 `grilling` 这一个分叉，其余按外链安装，不转存内容。
+可用的 skill、各自说明与上游变更都以该仓库为准；目前本仓库只维护 `grilling` 这一个分叉，其余按外链安装，不转存内容。
 
 ## License
 

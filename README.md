@@ -23,7 +23,7 @@
 | `npx-skills` | 用 `npx skills` 安装 skill，并解析其依赖 |
 | `git-commit` | 按 Conventional Commits 从 diff 生成提交信息 |
 | `rebase-merge` | 功能分支 rebase 到主线后快进合入 |
-| `grilling` | 反复追问，压测方案与决策；常配合 mattpocock 其他 skill 使用，安装见 [mattpocock.md](docs/skills/mattpocock.md) |
+| `grilling` | 反复追问，压测方案与决策；分叉来源与安装见 [grilling.md](docs/skills/talk/grilling.md) |
 
 这些 skill 都装到全局。先看有哪些：
 

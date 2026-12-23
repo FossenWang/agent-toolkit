@@ -269,7 +269,7 @@ agent：按第二个方向写。
 
 ## SKILL.md 中文翻译
 
-> [英文版是原文](/skills/agent/align-scope/SKILL.md)；这里是中文参考，不用于分发。
+> [英文版是原文](/skills/talk/align-scope/SKILL.md)；这里是中文参考，不用于分发。
 
 description: 动手前先对齐范围，等用户明确说开始。用户要求对齐，或在讨论、评审、诊断、请求一件范围还没定的任务时使用。
 

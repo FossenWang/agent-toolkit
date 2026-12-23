@@ -3,7 +3,7 @@
 # The suite is black-box: every case builds a real Git sandbox and invokes the
 # scripts the same way a user would. No Git commands are mocked.
 
-SKILL_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../skills/workflow/rebase-merge" && pwd)
+SKILL_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../skills/repo/rebase-merge" && pwd)
 PREFLIGHT="$SKILL_DIR/scripts/preflight.sh"
 FAST_FLOW="$SKILL_DIR/scripts/fast-flow.sh"
 
