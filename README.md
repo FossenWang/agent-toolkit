@@ -23,7 +23,7 @@
 | `more-ideas` | 没灵感、卡住时用启发式角度抛出能激活思考的想法，不做选项清单、不替用户定方案；手动调用 |
 | `list-options` | 待定选择列出可行方案同标准对比；有明显最优直接指出，确实各有代价才权衡；手动调用 |
 | `npx-skills` | 用 `npx skills` 安装 skill，并解析其依赖 |
-| `git-commit` | 按 Conventional Commits 从 diff 生成提交信息 |
+| `commit` | 按 Conventional Commits 从 diff 生成提交信息 |
 | `rebase-merge` | 功能分支 rebase 到主线后快进合入 |
 | `grilling` | 反复追问，压测方案与决策；分叉来源与安装见 [grilling.md](docs/skills/talk/grilling.md) |
 

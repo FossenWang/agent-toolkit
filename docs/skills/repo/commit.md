@@ -1,4 +1,4 @@
-# git-commit
+# commit
 
 按 Conventional Commits 写提交信息。分叉自
 [github/awesome-copilot › skills/git-commit](https://github.com/github/awesome-copilot/tree/a8940549dcf7258a2cdaa0b7fc9a9ac7fceec466/skills/git-commit)。
@@ -18,6 +18,7 @@
 - 冲突处理改成显式暂存已解决文件，不依赖 Git 2.56；暂存前用 `git diff --check` 检查残留冲突标记，binary / delete / rename 等结构冲突交给用户。
 - 不采用上游的 `git add --resolved` + Git 2.56 分支、porcelain v2 判定矩阵，也不解析本地化的 `git status` 文案。
 - 正文只写判断与约束；模型已掌握的通用 Git 命令不列，固定策略或安全边界的命令/参数保留。
+- 再精简：删除 Message Format、Types、Breaking Changes 等 Conventional Commits 常识细节，只保留方案名、仓库规则优先与工作流/安全边界；测试确认模型仍能正确处理格式与破坏性变更。
 - Footer 只保留 `Token: value` 一种写法。
 - Safety Rules 由五条压成三条。
 

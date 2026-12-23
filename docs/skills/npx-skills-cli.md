@@ -38,7 +38,7 @@ npx skills add FossenWang/agent-toolkit --list
 
 ```sh
 npx skills add FossenWang/agent-toolkit -s '<name>' -a codex -g
-npx skills add FossenWang/agent-toolkit -s agents-draft -s git-commit -a codex -g
+npx skills add FossenWang/agent-toolkit -s agents-draft -s commit -a codex -g
 ```
 
 本机从源码装全部 skill：
