@@ -3,6 +3,7 @@ import os from "node:os"
 import path from "node:path"
 import { Cause, DateTime, Effect, Exit, Logger, Queue, References, Scope, Stream } from "effect"
 import { setup, type WarmPlugin } from "../../opencode/plugins/warm-sessions/index.ts"
+import type { ButtonState, Snapshot } from "../../opencode/plugins/warm-sessions/rpc.ts"
 
 export type Ctx = Parameters<typeof setup>[0]
 
@@ -102,6 +103,8 @@ export const createFake = async (options: FakeOptions = {}) => {
   process.env.XDG_DATA_HOME = dataHome
   const events = Effect.runSync(Queue.unbounded<QueuedEvent, Cause.Done>())
   const commands = new Map<string, (input: any) => Effect.Effect<void, unknown>>()
+  const rpcDefinitions = new Map<string, { definition: any; handlers: Record<string, Function> }>()
+  const rpcEmits: { name: string; data: any }[] = []
   let markDisposed!: () => void
   /** drain 开始时会 dispose 命令；用它代替轮询等待。 */
   const disposeStarted = new Promise<void>((resolve) => {
@@ -201,6 +204,26 @@ export const createFake = async (options: FakeOptions = {}) => {
     event: {
       subscribe: (_input?: { types?: ReadonlyArray<string> }) => Stream.fromQueue(events),
     },
+    rpc: Object.assign(
+      (_definition: any) => {
+        throw new Error("fake rpc client not implemented")
+      },
+      {
+        register: (definition: any, handlers: Record<string, Function>) =>
+          Effect.sync(() => {
+            rpcDefinitions.set(definition.id, { definition, handlers })
+            return {
+              dispose: Effect.void,
+              events: {
+                emit: (name: string, data: any) =>
+                  Effect.sync(() => {
+                    rpcEmits.push({ name, data })
+                  }),
+              },
+            }
+          }),
+      },
+    ),
   }
 
   const logs: { message: readonly unknown[]; annotations: Record<string, unknown> }[] = []
@@ -252,12 +275,34 @@ export const createFake = async (options: FakeOptions = {}) => {
     if (Exit.isFailure(exit)) throw Cause.squash(exit.cause)
   }
 
+  function rpcCall(method: "snapshot", input?: Record<string, unknown>): Promise<Snapshot>
+  function rpcCall(method: "status", input?: Record<string, unknown>): Promise<ButtonState>
+  function rpcCall(method: "enable" | "disable", input?: Record<string, unknown>): Promise<Record<string, never>>
+  async function rpcCall(method: string, input: Record<string, unknown> = { sessionID: "ses_test" }): Promise<unknown> {
+    const entry = rpcDefinitions.get("warm-sessions")
+    if (!entry) throw new Error("warm-sessions rpc not registered")
+    const handler = entry.handlers[method]
+    if (!handler) throw new Error(`rpc method not registered: ${method}`)
+    const exit = await Effect.runPromiseExit(
+      handler(input, {
+        error: (type: string, message: string, data?: unknown) => ({ type, message, data }),
+      }).pipe(
+        Effect.provide(logLayer),
+        Effect.provideService(References.MinimumLogLevel, "Debug"),
+      ),
+    )
+    if (Exit.isFailure(exit)) throw Cause.squash(exit.cause)
+    return exit.value
+  }
+
   return {
     storage,
     updates,
     events,
     logs,
     command,
+    rpcCall,
+    rpcEmits,
     run,
     disposeStarted,
     get warm() {

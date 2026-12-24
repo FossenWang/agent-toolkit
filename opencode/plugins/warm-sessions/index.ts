@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto"
 import { Plugin } from "@opencode/plugin/effect"
+import type { RpcRegistration } from "@opencode/plugin/effect/rpc"
 import { Cause, Context, DateTime, Deferred, Effect, Fiber, Queue, Schema, Scope, Stream } from "effect"
+import { WarmRpc, type ButtonState as WarmButtonState, type Snapshot as WarmSnapshot } from "./rpc.ts"
 
 // warm-sessions：按会话保温 prompt cache。
 // 设计前提：同一 data dir 只有一个 server 进程。插件实例 = (进程, location)。
@@ -76,6 +78,20 @@ type WarmSettings = WarmWindow & {
 
 type WarmthResult = { kind: "warm"; at: number } | { kind: "stop"; reason: "no_request" | "idle" | "expired" }
 
+type PingSummary = {
+  at: number
+  result: "warm" | "no_request" | "cache_miss" | "failed"
+  hitRate?: number
+  durationMs: number
+  missStreak?: number
+  error?: string
+}
+
+type HitRate = {
+  latest?: number
+  cumulative?: number
+}
+
 type SessionState = {
   enabled: boolean
   /** 最后一次成功 ping 的时间锚点；持久化。 */
@@ -96,6 +112,15 @@ type SessionState = {
   missStreak: number
   /** 已停止保温（原因只进日志）；仅用于推导标题标记。 */
   stopped: boolean
+  /** 最近一次停止原因；仅内存，不持久化。 */
+  stopReason?: StopReason
+  /** 最近一次 ping 结果摘要；仅内存，不持久化。 */
+  lastPing?: PingSummary
+  /** 当前 context 的命中率摘要；仅内存，不持久化。 */
+  hitRate?: HitRate
+  /** 当前 context 命中率累计分子/分母；仅内存，用于增量更新。 */
+  hitRateReadSum: number
+  hitRateTotalSum: number
 }
 
 /** 事件 handler 类型；WarmRuntime 由插件边界注入，不在函数间透传。 */
@@ -158,7 +183,7 @@ type SessionQueue = {
   id: string
   events: Queue.Queue<Event, Cause.Done>
   worker: Fiber.Fiber<void>
-  timer?: { fiber: Fiber.Fiber<void>; id: number }
+  timer?: { fiber: Fiber.Fiber<void>; id: number; at: number }
   /** 最近一次 ping；已结束的 fiber 也留着，pollUnsafe 判断是否在跑。 */
   ping: Fiber.Fiber<void>
   /** 当前有效 ping 结果的身份；失效后清空。 */
@@ -173,6 +198,7 @@ export class WarmRuntime extends Context.Service<WarmRuntime, WarmPlugin>()(
 type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 
 type SessionInfo = Effect.Success<ReturnType<Plugin.Context["session"]["get"]>>
+type ContextMessage = Effect.Success<ReturnType<Plugin.Context["session"]["context"]>>[number]
 type SessionID = Parameters<Plugin.Context["session"]["get"]>[0]["sessionID"]
 type TokenUsageInfo = Effect.Success<ReturnType<Plugin.Context["session"]["generate"]>>["tokens"]
 
@@ -211,6 +237,8 @@ export class WarmPlugin {
   takeoverEffect?: Effect.Effect<void, never, WarmRuntime>
   /** 命令 transform 的 dispose，drain 开始时先执行。 */
   commandDispose?: Effect.Effect<void>
+  /** warm-sessions RPC 注册句柄；用于推送 changed 事件。 */
+  rpc?: RpcRegistration<typeof WarmRpc>
   subscription?: Fiber.Fiber<void>
 
   constructor(ctx: Plugin.Context, queueScope: Scope.Scope) {
@@ -374,9 +402,43 @@ function runQueueWorker(queue: SessionQueue): WarmEffect<void> {
   })
 }
 
+const NOTIFY_EVENTS = new Set<EventType>([
+  "intent.enable",
+  "intent.disable",
+  "session.archived",
+  "session.deleted",
+  "session.moved",
+  "model.changed",
+  "step.started",
+  "step.streamed",
+  "step.ended",
+  "step.failed",
+  "compaction.started",
+  "timer.fired",
+  "ping.succeeded",
+  "ping.failed",
+])
+
+/** 推送保温按钮需要的轻量状态；完整 snapshot 只在面板打开时拉取。 */
+function notifyChanged(sessionID: string): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const rpc = warm.rpc
+    if (rpc === undefined) return
+    const button = yield* buttonStateOf(sessionID).pipe(
+      Effect.catchCause(() => Effect.succeed<WarmButtonState>({ sessionID, phase: "off" })),
+    )
+    yield* rpc.events.emit("changed", button).pipe(
+      Effect.catchCause((cause) =>
+        logInfo("rpc_emit_failed", { sessionID, error: String(Cause.squash(cause)) }),
+      ),
+    )
+  })
+}
+
 function handleEvent(event: Event): WarmEffect<void> {
   const handler = handlers[event.type] as Handler<Event>
-  return Effect.suspend(() => handler(event)).pipe(
+  const handled = Effect.suspend(() => handler(event)).pipe(
     Effect.catchCause((cause) =>
       logInfo("handler_failed", {
         id: event.id,
@@ -386,6 +448,9 @@ function handleEvent(event: Event): WarmEffect<void> {
     ),
     Effect.annotateLogs({ sessionID: event.sessionId }),
   )
+  return NOTIFY_EVENTS.has(event.type)
+    ? handled.pipe(Effect.andThen(notifyChanged(event.sessionId)))
+    : handled
 }
 
 // ------------------------------------------------------------------ 实例目录
@@ -524,6 +589,56 @@ const snapshotOf = (state: SessionState): StoredState => {
 const usageTotal = (usage: TokenUsageInfo): number =>
   usage.input + usage.cache.read + usage.cache.write
 
+/** 当前 context 的命中率摘要：最近一条有效 assistant 消息 + 全部有效 assistant 消息累计。 */
+function computeHitRate(messages: readonly ContextMessage[]): {
+  hitRate?: HitRate
+  readSum: number
+  totalSum: number
+} {
+  let latest: number | undefined
+  let readSum = 0
+  let totalSum = 0
+  for (const message of messages) {
+    if (message.type !== "assistant" || message.tokens == null) continue
+    const total = usageTotal(message.tokens)
+    if (total <= 0) continue
+    latest = message.tokens.cache.read / total
+    readSum += message.tokens.cache.read
+    totalSum += total
+  }
+  const hitRate: HitRate = {
+    ...(latest === undefined ? {} : { latest }),
+    ...(totalSum === 0 ? {} : { cumulative: readSum / totalSum }),
+  }
+  return {
+    ...(latest === undefined && totalSum === 0 ? {} : { hitRate }),
+    readSum,
+    totalSum,
+  }
+}
+
+/** 当前 context 中有效 assistant 请求的逐条摘要（趋势与悬停明细用）。 */
+function computeRequests(messages: readonly ContextMessage[]): Array<WarmSnapshot["requests"][number]> {
+  const requests: Array<WarmSnapshot["requests"][number]> = []
+  messages.forEach((message, index) => {
+    if (message.type !== "assistant" || message.tokens == null) return
+    const total = usageTotal(message.tokens)
+    if (total <= 0) return
+    requests.push({
+      index,
+      ...(message.id === undefined ? {} : { id: message.id }),
+      at: DateTime.toEpochMillis(message.time.created),
+      input: message.tokens.input,
+      cacheRead: message.tokens.cache.read,
+      cacheWrite: message.tokens.cache.write,
+      output: message.tokens.output,
+      total,
+      hitRate: message.tokens.cache.read / total,
+    })
+  })
+  return requests
+}
+
 const modelVariant = (model: ModelRef) => model.variant ?? "default"
 
 const sameModel = (left: ModelRef | undefined, right: ModelRef | undefined): boolean =>
@@ -656,7 +771,11 @@ function closeSession(session: WarmSession): WarmEffect<void> {
 type RequestAnchors = Pick<
   SessionState,
   "requestAnchorAt" | "requestAnchorModel" | "lastRequestAt" | "lastRequestModel" | "requestStreaming"
->
+> & {
+  hitRate?: HitRate
+  hitRateReadSum?: number
+  hitRateTotalSum?: number
+}
 
 function stateOf(stored: StoredState, anchors: RequestAnchors): SessionState {
   return {
@@ -670,6 +789,11 @@ function stateOf(stored: StoredState, anchors: RequestAnchors): SessionState {
     requestStreaming: anchors.requestStreaming,
     missStreak: 0,
     stopped: false,
+    stopReason: undefined,
+    lastPing: undefined,
+    hitRate: anchors.hitRate,
+    hitRateReadSum: anchors.hitRateReadSum ?? 0,
+    hitRateTotalSum: anchors.hitRateTotalSum ?? 0,
   }
 }
 
@@ -826,7 +950,7 @@ function setTimer(session: WarmSession, at: number): WarmEffect<void> {
     )
     yield* clearTimer(queue)
     const forked = yield* fiber.pipe(Effect.forkDetach)
-    queue.timer = { fiber: forked, id }
+    queue.timer = { fiber: forked, id, at }
   })
 }
 
@@ -880,6 +1004,7 @@ function stop(
     const queue = warm.queues.get(session.id)
     if (queue !== undefined) queue.pingId = undefined
     session.state.stopped = true
+    session.state.stopReason = reason
     session.state.requestStreaming = false
     yield* clearTimer(queue)
     yield* logInfo("stop", {
@@ -925,6 +1050,7 @@ function deactivate(session: WarmSession, reason: "off" | "archived", at: number
     state.enabled = false
     state.lastRequestAt = undefined
     state.stopped = false
+    state.stopReason = undefined
     state.requestStreaming = false
     state.missStreak = 0
     yield* logInfo("disable", { reason, at })
@@ -1051,6 +1177,7 @@ function onStepStarted(event: EventOf<"step.started">): WarmEffect<void> {
       session.state.lastRequestModel = undefined
       session.state.missStreak = 0
       session.state.stopped = true
+      session.state.stopReason = "model_disallowed"
       yield* clearTimer(queue)
       yield* syncTitle(session)
       return
@@ -1058,6 +1185,7 @@ function onStepStarted(event: EventOf<"step.started">): WarmEffect<void> {
     session.state.lastRequestAt = event.at
     session.state.lastRequestModel = model
     session.state.stopped = false
+    session.state.stopReason = undefined
     session.state.requestStreaming = true
     session.state.missStreak = 0
     yield* clearTimer(queue)
@@ -1082,8 +1210,26 @@ function onStepStreamed(event: EventOf<"step.streamed">): WarmEffect<void> {
     state.requestAnchorModel = state.lastRequestModel
     state.missStreak = 0
     state.stopped = false
+    state.stopReason = undefined
     yield* armNext(session, at)
     yield* syncTitle(session)
+  })
+}
+
+function onStepEnded(event: EventOf<"step.ended">): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const session = warm.sessions.get(event.sessionId)
+    if (session === undefined) return
+    const total = usageTotal(event.usage)
+    if (total <= 0) return
+    const state = session.state
+    state.hitRateReadSum += event.usage.cache.read
+    state.hitRateTotalSum += total
+    state.hitRate = {
+      latest: event.usage.cache.read / total,
+      cumulative: state.hitRateReadSum / state.hitRateTotalSum,
+    }
   })
 }
 
@@ -1100,6 +1246,7 @@ function onStepFailed(event: EventOf<"step.failed">): WarmEffect<void> {
     state.lastRequestAt = state.requestAnchorAt
     state.lastRequestModel = state.requestAnchorModel
     state.stopped = false
+    state.stopReason = undefined
     state.requestStreaming = false
     const settings =
       state.lastRequestModel === undefined ? session.settings : warm.resolveWindow(state.lastRequestModel)
@@ -1115,6 +1262,9 @@ function onCompactionStarted(event: EventOf<"compaction.started">): WarmEffect<v
     if (session === undefined) return
     yield* stop(session, "compacted", event.at)
     dropEvidence(session)
+    session.state.hitRate = undefined
+    session.state.hitRateReadSum = 0
+    session.state.hitRateTotalSum = 0
     yield* syncTitle(session)
   })
 }
@@ -1222,6 +1372,13 @@ function onPingSucceeded(event: EventOf<"ping.succeeded">): WarmEffect<void, unk
     const missed = result.kind === "stop" && result.reason === "cache_miss"
     if (missed) state.missStreak += 1
     else if (result.kind === "warm") state.missStreak = 0
+    state.lastPing = {
+      at: event.at,
+      result: result.kind === "stop" ? result.reason : "warm",
+      hitRate: fields.hitRate,
+      durationMs: event.durationMs,
+      missStreak: state.missStreak,
+    }
     const tolerated = missed && state.missStreak <= MISS_TOLERANCE
     const nextAt = Math.max(event.at, state.lastRequestAt ?? event.at) + session.settings.intervalMs
     yield* logInfo("ping_result", {
@@ -1243,6 +1400,7 @@ function onPingSucceeded(event: EventOf<"ping.succeeded">): WarmEffect<void, unk
       state.pingModel = event.model
     }
     state.stopped = false
+    state.stopReason = undefined
     if (queue !== undefined) queue.pingId = undefined
     yield* persist(session)
     yield* armNext(session, Math.max(event.at, state.lastRequestAt ?? event.at))
@@ -1270,6 +1428,13 @@ function onPingFailed(event: EventOf<"ping.failed">): WarmEffect<void> {
       error: event.error,
       durationMs: event.durationMs,
     })
+    session.state.lastPing = {
+      at: event.at,
+      result: "failed",
+      durationMs: event.durationMs,
+      missStreak: session.state.missStreak,
+      ...(event.error === undefined ? {} : { error: event.error }),
+    }
     yield* stop(session, "ping_failed", event.at, { error: event.error })
     yield* syncTitle(session)
   })
@@ -1311,8 +1476,7 @@ const handlers: HandlerTable = {
   "step.started": onStepStarted,
   "step.streamed": onStepStreamed,
   "drain": () => Effect.void,
-  // Streamed 已确定锚点和排期；Ended 只提供 usage，不参与保温状态。
-  "step.ended": () => Effect.void,
+  "step.ended": onStepEnded,
   "step.failed": onStepFailed,
   "compaction.started": onCompactionStarted,
   "timer.fired": onTimerFired,
@@ -1329,6 +1493,13 @@ function readRequestAnchors(sessionID: string, model: ModelRef | undefined): War
   return Effect.gen(function* () {
     const warm = yield* WarmRuntime
     const messages = yield* warm.ctx.session.context({ sessionID: sid(sessionID) })
+    const hit = computeHitRate(messages)
+    const withHitRate = (anchors: RequestAnchors): RequestAnchors => ({
+      ...anchors,
+      ...(hit.hitRate === undefined ? {} : { hitRate: hit.hitRate }),
+      hitRateReadSum: hit.readSum,
+      hitRateTotalSum: hit.totalSum,
+    })
 
     const find = (start: number, fallback: boolean, settledOnly = false) => {
       for (let index = start; index >= 0; index -= 1) {
@@ -1351,7 +1522,7 @@ function readRequestAnchors(sessionID: string, model: ModelRef | undefined): War
     }
 
     const latest = find(messages.length - 1, false)
-    if (latest === undefined || !sameModel(model, latest.model)) return { requestStreaming: false }
+    if (latest === undefined || !sameModel(model, latest.model)) return withHitRate({ requestStreaming: false })
 
     const last = {
       lastRequestAt: latest.at,
@@ -1359,27 +1530,29 @@ function readRequestAnchors(sessionID: string, model: ModelRef | undefined): War
       requestStreaming: latest.streaming,
     }
     if (!latest.streaming) {
-      return {
+      return withHitRate({
         requestAnchorAt: latest.at,
         requestAnchorModel: latest.model,
         ...last,
-      }
+      })
     }
 
     const confirmed = find(latest.index - 1, true, true)
-    if (confirmed === undefined) return last
-    return {
+    if (confirmed === undefined) return withHitRate(last)
+    return withHitRate({
       requestAnchorAt: confirmed.at,
       requestAnchorModel: confirmed.model,
       ...last,
-    }
+    })
   })
 }
 
 /** 读锚点失败只记日志；调用方按“没有锚点”处理。 */
 function readRequestAnchorsSafe(sessionID: string, model: ModelRef | undefined): WarmEffect<RequestAnchors> {
   return readRequestAnchors(sessionID, model).pipe(
-    Effect.catchCause(() => Effect.succeed({ requestStreaming: false })),
+    Effect.catchCause(() =>
+      Effect.succeed({ requestStreaming: false, hitRateReadSum: 0, hitRateTotalSum: 0 }),
+    ),
   )
 }
 
@@ -1547,6 +1720,79 @@ function onSessionCreated(event: EventOf<"session.created">): WarmEffect<void, u
   })
 }
 
+/** RPC snapshot：运行时状态优先；Off 会话读 tombstone 的 ping 证据并按当前模型解析配置。 */
+function buildSnapshot(sessionID: string): WarmEffect<WarmSnapshot, unknown> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const session = warm.sessions.get(sessionID)
+    const stored = session === undefined ? yield* readStoredSafe(sessionID) : undefined
+    const info = yield* warm.ctx.session.get({ sessionID: sid(sessionID) })
+    const settings = session?.settings ?? warm.resolveWindow(info.model)
+    const state = session?.state
+    const enabled = state?.enabled ?? false
+    const phase: "off" | "scheduled" | "stopped" = !enabled
+      ? "off"
+      : state?.stopped
+        ? "stopped"
+        : "scheduled"
+    const requestAnchorAt = state?.requestAnchorAt
+    const pingAnchorAt = state?.pingAnchorAt ?? stored?.pingAnchorAt
+    const nextPingAt = phase === "scheduled" ? warm.queues.get(sessionID)?.timer?.at : undefined
+    const expiresAt = requestAnchorAt === undefined ? undefined : requestAnchorAt + settings.durationMs
+    const messages = yield* warm.ctx.session.context({ sessionID: sid(sessionID) })
+    const hit =
+      state !== undefined
+        ? { hitRate: state.hitRate, readSum: state.hitRateReadSum, totalSum: state.hitRateTotalSum }
+        : computeHitRate(messages)
+    const requests = computeRequests(messages)
+    return {
+      sessionID,
+      enabled,
+      phase,
+      ...(state?.stopReason === undefined ? {} : { stopReason: state.stopReason }),
+      ...(info.model === undefined ? {} : { model: info.model }),
+      intervalMs: settings.intervalMs,
+      durationMs: settings.durationMs,
+      intervalSource: settings.intervalSource,
+      ...(requestAnchorAt === undefined ? {} : { requestAnchorAt }),
+      ...(pingAnchorAt === undefined ? {} : { pingAnchorAt }),
+      ...(nextPingAt === undefined ? {} : { nextPingAt }),
+      ...(expiresAt === undefined ? {} : { expiresAt }),
+      missStreak: state?.missStreak ?? 0,
+      ...(hit.hitRate === undefined ? {} : { hitRate: hit.hitRate }),
+      ...(state?.lastPing === undefined ? {} : { lastPing: state.lastPing }),
+      requests,
+    }
+  })
+}
+
+/** 保温按钮需要的轻量状态：phase + 命中率。 */
+function buttonStateOf(sessionID: string): WarmEffect<WarmButtonState, unknown> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    const session = warm.sessions.get(sessionID)
+    if (session !== undefined) {
+      const state = session.state
+      const phase: WarmButtonState["phase"] = !state.enabled
+        ? "off"
+        : state.stopped
+          ? "stopped"
+          : "scheduled"
+      return {
+        sessionID,
+        phase,
+        ...(state.hitRate === undefined ? {} : { hitRate: state.hitRate }),
+      }
+    }
+    const hit = computeHitRate(yield* warm.ctx.session.context({ sessionID: sid(sessionID) }))
+    return {
+      sessionID,
+      phase: "off",
+      ...(hit.hitRate === undefined ? {} : { hitRate: hit.hitRate }),
+    }
+  })
+}
+
 /** 归档：落盘终态，关闭运行时。 */
 function onArchived(event: EventOf<"session.archived">): WarmEffect<void> {
   return Effect.gen(function* () {
@@ -1703,6 +1949,7 @@ function dispatchBusEvent(event: BusEvent): WarmEffect<void, unknown> {
     }
     if (event.type === "session.unarchived") {
       yield* handleUnarchived(event.data.sessionID)
+      yield* notifyChanged(event.data.sessionID)
       return
     }
     if (event.type === "session.renamed") {
@@ -1794,6 +2041,46 @@ function* activateFlow() {
     runIntent(sessionID, payload).pipe(Effect.provideService(WarmRuntime, warm))
   const executeDirect = (effect: WarmEffect<void, unknown>) =>
     runDirect(effect).pipe(Effect.provideService(WarmRuntime, warm))
+
+  const rpc = yield* warm.ctx.rpc
+    .register(WarmRpc, {
+      status: ({ sessionID }, context) =>
+        buttonStateOf(sessionID).pipe(
+          Effect.provideService(WarmRuntime, warm),
+          Effect.catch((error) => {
+            const message = error instanceof Error ? error.message : String(error)
+            return Effect.fail(context.error("failed", message, { message }))
+          }),
+        ),
+      snapshot: ({ sessionID }, context) =>
+        buildSnapshot(sessionID).pipe(
+          Effect.provideService(WarmRuntime, warm),
+          Effect.catch((error) => {
+            const message = error instanceof Error ? error.message : String(error)
+            return Effect.fail(context.error("failed", message, { message }))
+          }),
+        ),
+      enable: ({ sessionID }, context) =>
+        runIntent(sessionID, { type: "intent.enable" }).pipe(
+          Effect.provideService(WarmRuntime, warm),
+          Effect.as({}),
+          Effect.catch((error) => {
+            const message = error instanceof Error ? error.message : String(error)
+            return Effect.fail(context.error("failed", message, { message }))
+          }),
+        ),
+      disable: ({ sessionID }, context) =>
+        runIntent(sessionID, { type: "intent.disable" }).pipe(
+          Effect.provideService(WarmRuntime, warm),
+          Effect.as({}),
+          Effect.catch((error) => {
+            const message = error instanceof Error ? error.message : String(error)
+            return Effect.fail(context.error("failed", message, { message }))
+          }),
+        ),
+    })
+    .pipe(Effect.orDie)
+  warm.rpc = rpc
   const command = yield* warm.ctx.command.transform((editor) => {
     editor.add({
       name: "keep-warm",

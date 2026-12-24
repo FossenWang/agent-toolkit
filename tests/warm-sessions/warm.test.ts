@@ -2185,4 +2185,120 @@ describe("warm-sessions", () => {
       await newFake?.cleanup()
     }
   })
+
+  test("RPC snapshot 返回 off 配置和 tombstone 证据", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [assistant(created)],
+        initial: { [key]: { enabled: false, pingAnchorAt: anchorOf(created), pingModel: defaultModel } },
+        interval: "30m",
+        duration: "12h",
+      },
+      async (fake) => {
+        const snap = await fake.rpcCall("snapshot")
+        expect(snap).toMatchObject({
+          sessionID,
+          enabled: false,
+          phase: "off",
+          intervalMs: 30 * 60_000,
+          durationMs: 12 * 3_600_000,
+          intervalSource: "global",
+          pingAnchorAt: created,
+          missStreak: 0,
+        })
+        expect(snap.hitRate?.latest).toBeCloseTo(1000 / 1101)
+        expect(snap.hitRate?.cumulative).toBeCloseTo(1000 / 1101)
+        expect(snap.nextPingAt).toBeUndefined()
+        expect(snap.lastPing).toBeUndefined()
+      },
+    )
+  })
+
+  test("RPC snapshot 返回逐条请求摘要（messages 下标、id、tokens、命中率）", async () => {
+    const created = Date.now()
+    const later = created + 1000
+    const messages = [
+      { id: "msg_user", type: "user", time: { created: DateTime.makeUnsafe(created - 500) }, content: [] },
+      assistant(created),
+      assistant(later, { input: 100, output: 2, reasoning: 0, cache: { read: 2000, write: 0 } }),
+    ]
+    await withFake({ messages }, async (fake) => {
+      const snap = await fake.rpcCall("snapshot")
+      expect(snap.requests).toHaveLength(2)
+      expect(snap.requests[0]).toMatchObject({
+        index: 1,
+        id: `msg_${created}`,
+        at: created,
+        input: 100,
+        cacheRead: 1000,
+        output: 1,
+        total: 1100,
+      })
+      expect(snap.requests[0]!.hitRate).toBeCloseTo(1000 / 1100)
+      expect(snap.requests[1]).toMatchObject({
+        index: 2,
+        id: `msg_${later}`,
+        cacheRead: 2000,
+        total: 2100,
+      })
+      expect(snap.requests[1]!.hitRate).toBeCloseTo(2000 / 2100)
+    })
+  })
+
+  test("RPC snapshot 反映 scheduled、nextPingAt 和最近 ping，并推送 changed", async () => {
+    const created = Date.now()
+    await withFake({ messages: [assistant(created)], interval: "30ms", duration: "1h" }, async (fake) => {
+      await fake.command()
+      await waitFor(async () => (await fake.rpcCall("snapshot")).lastPing?.result === "warm")
+
+      const snap = await fake.rpcCall("snapshot")
+      expect(snap.enabled).toBe(true)
+      expect(snap.phase).toBe("scheduled")
+      expect(snap.stopReason).toBeUndefined()
+      expect(typeof snap.nextPingAt).toBe("number")
+      expect(snap.expiresAt).toBe(created + 3_600_000)
+      expect(snap.lastPing?.hitRate).toBeCloseTo(1000 / 1101)
+      expect(snap.lastPing?.missStreak).toBe(0)
+      const change = fake.rpcEmits.find((e) => e.name === "changed" && e.data.sessionID === sessionID)
+      expect(change?.data.phase).toBe("scheduled")
+      expect(change?.data.hitRate?.latest).toBeCloseTo(1000 / 1101)
+      const status = await fake.rpcCall("status")
+      expect(status.phase).toBe("scheduled")
+      expect(status.hitRate?.latest).toBeCloseTo(1000 / 1101)
+    })
+  })
+
+  test("RPC snapshot 提供 stopReason，compaction 后进入 stopped", async () => {
+    const created = Date.now()
+    await withFake({ messages: [assistant(created)], interval: "1h", duration: "2h" }, async (fake) => {
+      await fake.command()
+      await waitFor(() => fake.title === "🌞 Test")
+
+      await compactionStarted(fake)
+      await waitFor(async () => (await fake.rpcCall("snapshot")).phase === "stopped")
+
+      const snap = await fake.rpcCall("snapshot")
+      expect(snap.enabled).toBe(true)
+      expect(snap.stopReason).toBe("compacted")
+      expect(snap.nextPingAt).toBeUndefined()
+    })
+  })
+
+  test("RPC enable/disable 复用命令语义并推送 changed", async () => {
+    await withFake({ messages: [], allow: true }, async (fake) => {
+      await fake.rpcCall("enable")
+      await waitFor(async () => (await fake.rpcCall("snapshot")).enabled === true)
+      let snap = await fake.rpcCall("snapshot")
+      expect(snap.phase).toBe("stopped")
+      expect(snap.stopReason).toBe("no_request")
+
+      await fake.rpcCall("disable")
+      await waitFor(async () => (await fake.rpcCall("snapshot")).phase === "off")
+      snap = await fake.rpcCall("snapshot")
+      expect(snap.enabled).toBe(false)
+      expect(snap.stopReason).toBeUndefined()
+      expect(fake.rpcEmits.filter((e) => e.name === "changed").length).toBeGreaterThanOrEqual(2)
+    })
+  })
 })
