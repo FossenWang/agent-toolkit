@@ -149,6 +149,11 @@ off 后标题：warm-real-deepseek（标记移除）
 
 日志未见 `handler_failed` / `write_failed`；本轮自动测试：`bun test tests/warm-sessions/warm.test.ts` 90 通过，`bun run typecheck` 通过。
 
+### 2026-12-24 GUI 插件测试方法
+
+- **mock host 单测**：`tests/warm-sessions/gui.test.ts`。只 mock `@opencode/plugin` / `@opencode/ui` / `ctx` 服务 / `view` / `task.spawn`，真实执行 `init.js`；覆盖入口环、面板结构、明细展开/锁定/解锁/收起、滑条 `SideWidth()`、RPC 动作与本地时间。`bun test tests/warm-sessions/gui.test.ts` 9 项通过、`bun run typecheck` 通过。
+- **Web 无头冒烟**：`local/scripts/warm-web-smoke.py` 用 Playwright persistent context（profile `local/web-smoke/profile`，常驻 Sidebar 布局与插件信任），配对后从侧边栏打开真实会话，验证 Rune Web（wasm）下的真实渲染与交互。全部检查通过：新卡片式最近 ping / 计划 / 模型配置、小号明细按钮与说明、明细默认收起/点击锁定/悬停不切换/空白解锁/收起展开、深色模式、应用内选区复制可用；无插件错误。截图与 `results.json` 在 `local/web-smoke/shots/`（不提交）。注意首次连接需刷新一次并允许插件信任；`?theme=dark` 无效，深色需走 Settings，且会话打开时 `?settings` 要先回 Home。
+
 ### 仍未验证
 
 - `native` compaction：当前 `opencode-go` 模型路由不支持 provider 级压缩（本地仅有 `xai-responses` 路线实现 compact），没有可用 provider 凭据，留给支持的环境验证

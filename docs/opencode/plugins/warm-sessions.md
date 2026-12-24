@@ -38,6 +38,17 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 | 删除 | 结束生命周期并清理存储 |
 | 反馈 | 标题标记 🌞 / 💤，日志留痕；不写合成消息 |
 
+## Server RPC
+
+`rpc.ts` 定义 `warm-sessions` RPC，作为 GUI / TUI 的唯一数据源（按 location 注册）：
+
+- `status({ sessionID })`：保温面板入口所需的轻量状态：`phase` 与 `hitRate`；`changed` 事件也推送同样的结构。
+- `snapshot({ sessionID })`：面板打开时按需拉取的单会话完整快照，含 `enabled`、`phase`（`off` / `scheduled` / `stopped`）、`stopReason`、模型与窗口配置、`requestAnchorAt` / `pingAnchorAt` / `nextPingAt` / `expiresAt`、`missStreak`、`hitRate`（`latest` / `cumulative`）、最近 ping 摘要、`requests`（当前 context 中有效 assistant 请求的逐条摘要：`index` 为 `messages[n]` 下标，含 `id` / `at` / `input` / `cacheRead` / `cacheWrite` / `output` / `total` / `hitRate`，用于趋势与悬停明细）。Off 会话读 tombstone 的 ping 证据并按当前模型解析配置。
+- `enable({ sessionID })` / `disable({ sessionID })`：复用 `intent.enable` / `intent.disable` 的队列语义，失败通过声明的 `failed` 错误返回。
+- `changed({ sessionID, phase, hitRate? })`：状态或命中率变化时推送轻量入口数据，UI 不需要为每次事件拉完整 snapshot；事件 live-only。
+- `stopReason`、最近 ping 摘要、命中率摘要仅内存，不持久化；`nextPingAt` 取当前 timer 的目标时刻；`requests` 在拉取 snapshot 时由 `session.context` 计算。
+- GUI part（`plugin.toml` + `init.js`）：`session.header` **保温面板入口** 用固定缺口环显示累计缓存命中率，中心固定为标题标记（实心太阳 / 月牙+z / 空心太阳），颜色随状态切换（保温色蜜桃橙 `#ea6a12`，暂停色浅色 `#3b6ea5` / 深色 `#6a9bd2`，未开启中立灰），点击切换侧边 `保温` panel。Panel 顶部是标准 **保温开关**（`保温 [switch] 状态文字`，开启 / 关闭只切换 `scheduled` / `stopped` 与 `off`，不再用“停止”），状态为“保温中 / 已暂停 / 未开启”，暂停原因（如“缓存已过期”）用括号小字跟在“已暂停”后；下方展示累计缓存命中率、Token 统计（缓存读取 / 未命中输入 / 输出）、命中率趋势（固定 4px 柱 + 2px 间距，滑条浏览全部请求，悬停显示请求 #、`messages[n]`、短 message id、本地时间与 tokens 明细）、最近 ping、计划（下次 ping / 窗口到期显示本地固定时间点 `MM-DD HH:MM:SS`，不显示倒计时）与模型配置。通过 `Server.RpcAsync` 调用本 RPC，声明 `server-rpc` capability。
+
 ## 核心模型
 
 保温对象是**当前前缀缓存**，不是请求。请求只是缓存写入的载体。

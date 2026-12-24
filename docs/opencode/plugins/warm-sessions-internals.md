@@ -140,6 +140,13 @@ type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 
 命令驱动的写透失败会回传给命令，不静默成功：`intent.enable` 写盘失败、`intent.disable` 的读取或落盘失败都会让 `/stop-warm` 报错，运行时保持原状。归档、删除这类事实驱动路径仍只记日志，因为运行时必须继续收尾。
 
+### RPC
+
+- `activateFlow` 内注册 `WarmRpc`（`rpc.ts`），注册句柄存 `warm.rpc`；RPC 随插件 scope 一起释放。
+- `snapshot` 由运行时状态 + `session.get` 的模型 + Off 会话的 tombstone 拼出；`nextPingAt` 取 `SessionQueue.timer.at`；`stopReason` / `lastPing` / `hitRate` 是 `SessionState` 的仅内存字段。`hitRate` 在 restore/enable 时从 context 初始化，之后由 `step.ended` 的 usage 增量更新，compaction 时清空；`status` 和 `changed` 只读这份内存状态，不读 context。`requests` 由 snapshot 现读 `session.context` 计算，每条有效 assistant 请求带 `messages[n]` 下标、id、时间、tokens 与命中率；只在面板拉取 snapshot 时发生。
+- `enable` / `disable` 直接复用 `runIntent`；handler 把命令失败转成声明的 `failed` 错误。
+- `changed` 在 `handleEvent` 的状态相关事件后统一推送，payload 是按钮所需的轻量状态（`sessionID` / `phase` / `hitRate`）；`session.unarchived` 在适配器直接清理后单独推送。事件 live-only，不重放。GUI 只在面板可见时拉完整 `snapshot`。
+
 卸载时 `drain` 会等本实例队列剩余事件和在途 ping；drain 后队列为空且没有 runtime，晚到事件因无队列而丢弃。事实 handler 拿不到 session 就 no-op，命令入口在 `draining` 时直接失败。
 
 ### 会话与队列的生命周期
