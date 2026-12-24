@@ -4,13 +4,13 @@
 
 ## 目标
 
-按会话手动开启保温：在缓存即将失效前发一次最小真实请求（ping），让当前会话的前缀缓存继续存活。默认关闭，只有显式执行 `/keep-warm` 的顶层会话参与。
+按会话手动开启保温：在缓存即将失效前发一次最小真实请求（ping），让当前会话的前缀缓存继续存活。默认关闭，只有显式执行 `/keep-warm` 的顶层会话参与；开启 `warmOnCreate` 后，新建的顶层会话在 `session.created` 时自动开启。
 
 ## 与官方 warming 的关系
 
 官方 warming 是全局配置、自动生效，核心是一个每会话循环。warm-sessions 的差异只有两点：
 
-- 保温必须由用户按会话显式开启；
+- 保温仍按会话控制，默认需要用户显式开启；配置 `warmOnCreate` 后只自动开启新建的顶层会话；
 - 需要跨重启恢复，且只恢复用户明确开启的会话。
 
 其余语义尽量沿用官方 warming：
@@ -26,12 +26,12 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 
 | 项 | 行为 |
 | --- | --- |
-| 开启 | `/keep-warm`，幂等；只对当前顶层会话生效 |
+| 开启 | `/keep-warm`，幂等；只对当前顶层会话生效。`warmOnCreate` 开启时，新建顶层会话在创建时自动开启 |
 | 关闭 | `/stop-warm`；保留 tombstone，见[持久化](warm-sessions-internals.md#持久化) |
 | 默认 | 关闭；未开启的会话不参与任何保温判断 |
 | 范围 | 只处理顶层会话，subagent 不参与 |
-| 空会话 | 没有真实请求锚点，`/keep-warm` 进入 Stopped（💤）；下一条真实请求恢复保温 |
-| 模型资格 | `allow` 控制模型是否允许保温，默认 `false`；不允许的模型拒绝 `/keep-warm` |
+| 空会话 | 没有真实请求锚点，`/keep-warm` 进入 Stopped（💤）；`warmOnCreate` 自动开启的空会话也停在 Stopped，不排期，等首条真实请求再开始保温 |
+| 模型资格 | `allow` 控制模型是否允许保温，默认 `false`；不允许的模型拒绝 `/keep-warm`，`warmOnCreate` 也不开启 |
 | 归档 | `/archive-warm` 临时提供：校验后调用 `session.update({ archived: true })`，由 `session.archived` 事件停保温、去掉标题标记；Desktop 的 Hide 不产生归档。已归档 / 归档失败时命令报错 |
 | 取消归档 | `/unarchive-warm` 临时提供：调用 `session.update({ archived: false })`，由 `session.unarchived` 事件保持 Off、剥离标题标记；不自动恢复保温，需要重新 `/keep-warm` |
 | fork | 子会话未开启保温，剥离从父会话继承的标题标记 |
@@ -73,7 +73,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 
 - 作用域：只处理本实例 `warm.sessions` 里存在的已开启会话；标题不变量为 `mark + base`，只剥离开头自己的 `🌞` / `💤`。
 - 同步逻辑按“期望值 vs 实际值”比较，`WarmSession.appliedMark` 记录上次成功写入的标记；非强制触发且标记未变时零 I/O。
-- 触发点：状态迁移（activate / restore / step.streamed / step.failed / stop / compaction / off / 归档）非强制同步；`/keep-warm` 对已开启会话和 `session.renamed` 强制同步。
+- 触发点：状态迁移（activate / restore / auto_enable / step.streamed / step.failed / stop / compaction / off / 归档）非强制同步；`/keep-warm` 对已开启会话和 `session.renamed` 强制同步。
 - `session.renamed` 只对本实例已管理的会话投递 `title.changed`，不 `ensureQueue`、不复活冷会话。
 - 未命名或精确 timestamp fallback 标题（`New session - <created ISO>` / `Child session - ...`）阶段不主动写标题；自动命名完成后由 rename 事件补标记，避免打断标题生成。
 - 未管理会话的标题残留：`session.forked` 子会话、`session.unarchived` 会话和 restore 发现的已归档会话直接剥离前导标记，保留其余文字和 `(fork #N)` 后缀；这些清理不进会话队列。取消归档发现存储仍为 `enabled:true` 时补写 disabled tombstone。
@@ -99,6 +99,7 @@ MVP 不实现官方 warming 的 TTL 自动间隔、模型目录自动推导，�
 4. 恢复直接应用状态（`applyFacts` + `resume`），不经过事件队列；恢复不是事件。
 5. `resume` 使用 5s grace：超过间隔但在 5s 内仍判 warm，排到时间锚点 + 间隔（可能已过去，下一 tick 立即触发）；超出 grace 才进入 Stopped。
 6. `/keep-warm` 用 `emitIntent` 投 `intent.enable` 并等待结果；handler 校验父会话、归档、location 和当前模型 `allow`，读取 `session.context` 与 tombstone 的 ping 证据（`pingModel` 必须匹配当前模型）；资格通过就写 `enabled:true` 并 `activateSession`，由 `resume` 判 warm 排期；证据过期、无锚点或超窗则留在 Stopped（💤），命令不失败。
+7. `session.created`：`warmOnCreate` 开启时，handler 校验无 parentID、location 匹配、未归档、当前模型 `allow`，然后写现有 `{enabled:true}` 并 `activateSession`（空锚点 → Stopped，不排期、不 ping）；首个真实请求沿用 `Step.*` 路径恢复排期。重启前还没收到请求也成立：`enabled:true` 记录会被 restore 成无锚点的 Stopped 运行时。子会话、其他 location、`allow:false` 不开启；`/stop-warm` 与归档照旧写 `{enabled:false}`。
 
 开启命令不伪造锚点、不立即 ping。
 
@@ -258,7 +259,7 @@ miss = hit < minHitRate
 
 ## 配置
 
-全局默认值和模型级覆盖都放在插件 options 里。`allow` 默认 `false`，未配置的模型没有保温资格：
+全局默认值和模型级覆盖都放在插件 options 里。`allow` 默认 `false`，未配置的模型没有保温资格；`warmOnCreate` 默认 `false`：
 
 ```jsonc
 {
@@ -269,6 +270,7 @@ miss = hit < minHitRate
       "package": "/home/opencode/.config/opencode/plugins/warm-sessions",
       "options": {
         "allow": false,
+        "warmOnCreate": false,
         "interval": "8 minutes",
         "duration": "180 minutes",
         "minHitRate": 0.8,
@@ -296,10 +298,11 @@ miss = hit < minHitRate
 | --- | --- | --- |
 | `prompt` | 官方 keep-alive prompt | ping 使用的提示词，仅全局配置 |
 | `allow` | `false` | 模型是否允许保温；不是会话状态的 `enabled` |
+| `warmOnCreate` | `false` | 新建的顶层会话在 `session.created` 时自动开启保温；只对创建时模型 `allow:true` 且同 location 的会话生效，可被模型级配置覆盖 |
 | `interval` | `8m` | ping 间隔 |
 | `duration` | `180m` | 保温窗口，从最近一次真实请求算 |
 | `minHitRate` | `0.8` | ping 自身缓存命中率阈值；日志样本（命中 ≥0.9145、miss ≤0.0221）校准后保留 |
-| `models` | `{}` | `providerID/modelID` -> `{ allow?, interval?, duration? }`，覆盖全局策略 |
+| `models` | `{}` | `providerID/modelID` -> `{ allow?, warmOnCreate?, interval?, duration? }`，覆盖全局策略 |
 
 - 读取时机：enable、restore、timer 触发和模型切换时，用 `session.get().model` 或选择事件里的模型直接查插件配置，不访问模型列表；
 - 模型级未写的字段回退到全局配置，再回退到默认值；

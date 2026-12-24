@@ -59,6 +59,7 @@ type Event = {
 
 ```text
 intent.enable / intent.disable                     // 操作：payload 带 reply Deferred
+session.created                                     // session.created：warmOnCreate 自动开启新会话
 session.archived / session.deleted / session.moved // 生命周期：操作
 title.changed      // session.renamed 适配器 -> 强制标题同步（仅已管理会话）
 model.changed      // session.model.selected 适配器 -> 只刷新运行时窗口（仅已管理会话，payload 带新模型）
@@ -79,6 +80,7 @@ ping.succeeded / ping.failed
 - `session.renamed` 只对 `warm.sessions` 已存在的会话投递 `title.changed`，不创建队列。
 - `session.forked` / `session.unarchived` 在适配器直接处理，不进 `pending`、不进队列、不新增内部事件：目标会话不在 `warm.sessions` 时剥离标题残留；未归档还会在存储为 `enabled:true` 时补写 disabled tombstone。
 - `warm.emit` 负责补齐 `at` 和 `id`，id 只用于日志和排障，不做去重。
+- `session.created` 与其它生命周期事件同路：适配器 `warm.ensureQueue` 后入队；handler `onSessionCreated` 在 `warmOnCreate` 开启时校验顶层、同 location、未归档、创建时模型 `allow` 与 `warmOnCreate`（全局或模型级覆盖），写 `{enabled:true}` 并 `activateSession`（无锚点 → Stopped）。
 - setup 期间 `warm.emit` 写入实例的 `pending`；`warm.flushPending` 之后才进入队列。
 - 会话关闭后，已经入队的内部事件（timer / ping / intent）和已排队事实继续处理；只有之后到达的外部事实在适配器入口被拒绝。
 
@@ -150,6 +152,7 @@ type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmRuntime>
 | 切模型 | `model.changed` handler：只刷新运行时模型与窗口；下一次 timer 用最新 `session.get` 判断证据模型 |
 | `/keep-warm` | `warm.ensureQueue` → `emitIntent` 投 `intent.enable` 并等待 → handler：校验模型 `allow` → 写盘 → `createSession` → `applyFacts` → `resume` |
 | `/stop-warm` | `warm.ensureQueue` → `emitIntent` 投 `intent.disable` 并等待 → handler：落盘 → `deactivate` + `closeSession` |
+| 新会话（`warmOnCreate`） | 适配器 `warm.ensureQueue` → handler：校验顶层、location、归档、创建时模型 `allow` → 写 `{enabled:true}` → `activateSession`（无锚点 → Stopped，不排期） |
 | `/archive-warm` | 命令侧直接校验会话存在且未归档 → `session.update({ archived: true })`，不经过会话队列；后续清理由 `session.archived` 事件走 `onArchived` |
 | `/unarchive-warm` | 命令侧直接校验会话存在且已归档 → `session.update({ archived: false })`，不经过会话队列；后续清理由 `session.unarchived` 适配器走 `handleUnarchived` |
 | move | 各实例适配器 `warm.ensureQueue`；`session.moved` handler：非目标实例关闭自己的运行时，目标实例 `restoreSession` |

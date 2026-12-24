@@ -118,6 +118,13 @@ const stepFailed = (fake: Fake, tokens?: typeof usage) =>
     },
   })
 
+const sessionCreated = (fake: Fake) =>
+  fake.run({
+    id: eventID(),
+    type: "session.created",
+    data: { sessionID },
+  })
+
 const rename = async (fake: Fake, title: string) => {
   fake.setTitle(title)
   await fake.run({
@@ -885,6 +892,117 @@ describe("warm-sessions", () => {
         await Bun.sleep(50)
         expect(fake.generated).toBe(0)
         expect(await stored(fake)).toBeUndefined()
+      },
+    )
+  })
+
+  test("默认 warmOnCreate 关闭，session.created 不自动开启", async () => {
+    await withFake({ messages: [] }, async (fake) => {
+      await sessionCreated(fake)
+      await Bun.sleep(50)
+      expect(await stored(fake)).toBeUndefined()
+      expect(fake.warm.sessions.has(sessionID)).toBe(false)
+    })
+  })
+
+  test("warmOnCreate 在 session.created 时自动开启，首个请求后恢复排期", async () => {
+    await withFake(
+      { messages: [], warmOnCreate: true, interval: "30ms", duration: "1h" },
+      async (fake) => {
+        await sessionCreated(fake)
+        await waitFor(async () => (await stored(fake))?.enabled === true)
+        expect(fake.warm.sessions.has(sessionID)).toBe(true)
+        await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
+        await Bun.sleep(100)
+        expect(fake.generated).toBe(0)
+
+        await stepStarted(fake)
+        await stepStreamed(fake)
+        await waitFor(() => fake.generated >= 1)
+      },
+    )
+  })
+
+  test("warmOnCreate 跳过子会话、不同 location 和不允许的模型", async () => {
+    await withFake({ messages: [], warmOnCreate: true, parentID: "ses_parent" }, async (fake) => {
+      await sessionCreated(fake)
+      await Bun.sleep(50)
+      expect(await stored(fake)).toBeUndefined()
+    })
+    await withFake({ messages: [], warmOnCreate: true, sessionLocation: "/other" }, async (fake) => {
+      await sessionCreated(fake)
+      await Bun.sleep(50)
+      expect(await stored(fake)).toBeUndefined()
+    })
+    await withFake({ messages: [], warmOnCreate: true, allow: false }, async (fake) => {
+      await sessionCreated(fake)
+      await Bun.sleep(50)
+      expect(await stored(fake)).toBeUndefined()
+    })
+  })
+
+  test("模型级 warmOnCreate 覆盖全局配置", async () => {
+    await withFake(
+      { messages: [], warmOnCreate: false, models: { "provider/model": { warmOnCreate: true } } },
+      async (fake) => {
+        await sessionCreated(fake)
+        await waitFor(async () => (await stored(fake))?.enabled === true)
+      },
+    )
+    await withFake(
+      { messages: [], warmOnCreate: true, models: { "provider/model": { warmOnCreate: false } } },
+      async (fake) => {
+        await sessionCreated(fake)
+        await Bun.sleep(50)
+        expect(await stored(fake)).toBeUndefined()
+      },
+    )
+  })
+
+  test("warmOnCreate 开启的空会话可 /stop-warm，且不会恢复", async () => {
+    await withFake(
+      { messages: [], warmOnCreate: true, interval: "20ms", duration: "1h" },
+      async (fake) => {
+        await sessionCreated(fake)
+        await waitFor(async () => (await stored(fake))?.enabled === true)
+        await fake.command("stop-warm")
+        expect(await stored(fake)).toEqual({ enabled: false })
+        expect(fake.warm.sessions.has(sessionID)).toBe(false)
+        await Bun.sleep(60)
+        expect(fake.generated).toBe(0)
+        expect(fake.warm.sessions.has(sessionID)).toBe(false)
+      },
+    )
+  })
+
+  test("warmOnCreate 写入的 enabled 记录重启后保留，首个请求恢复排期", async () => {
+    const shared = createStorage()
+    const first = await createFake({
+      storage: shared,
+      messages: [],
+      warmOnCreate: true,
+      interval: "30ms",
+      duration: "1h",
+    })
+    try {
+      await sessionCreated(first)
+      await waitFor(async () => {
+        const record = (await Effect.runPromise(shared.get(key))) as { enabled?: boolean } | undefined
+        return record?.enabled === true
+      })
+    } finally {
+      await first.cleanup()
+    }
+
+    await withFake(
+      { storage: shared, messages: [], interval: "30ms", duration: "1h" },
+      async (fake) => {
+        await waitFor(() => fake.warm.sessions.has(sessionID))
+        await Bun.sleep(80)
+        expect(fake.generated).toBe(0)
+        await stepStarted(fake)
+        await stepStreamed(fake)
+        await waitFor(() => fake.generated >= 1)
       },
     )
   })

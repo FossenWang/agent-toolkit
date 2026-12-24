@@ -18,6 +18,7 @@ export type FakeOptions = {
   usage?: Usage
   title?: string | null
   allow?: boolean
+  warmOnCreate?: boolean
   interval?: string
   duration?: string
   getThrows?: boolean
@@ -175,6 +176,7 @@ export const createFake = async (options: FakeOptions = {}) => {
   const fake = {
     options: {
       allow: options.allow ?? true,
+      ...(options.warmOnCreate === undefined ? {} : { warmOnCreate: options.warmOnCreate }),
       ...(options.interval === undefined ? {} : { interval: options.interval }),
       ...(options.duration === undefined ? {} : { duration: options.duration }),
       ...(options.models === undefined ? {} : { models: options.models }),

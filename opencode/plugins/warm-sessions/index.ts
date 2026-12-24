@@ -10,6 +10,7 @@ import { Cause, Context, DateTime, Deferred, Effect, Fiber, Queue, Schema, Scope
 const DEFAULTS = {
   prompt: "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK",
   allow: false,
+  warmOnCreate: false,
   intervalMs: 8 * 60_000,
   durationMs: 180 * 60_000,
   /** 部分 miss 比例阈值；日志 ping 样本呈双峰（命中 ≥0.91、miss ≤0.03），保留 0.8，两侧余量都足够。 */
@@ -33,10 +34,11 @@ const nextOpId = () => ++opSeq
 
 type WarmWindow = { durationMs: number; intervalMs: number }
 
-type WarmModelConfig = Partial<WarmWindow> & { allow?: boolean }
+type WarmModelConfig = Partial<WarmWindow> & { allow?: boolean; warmOnCreate?: boolean }
 
 type WarmConfig = WarmWindow & {
   allow: boolean
+  warmOnCreate: boolean
   prompt: string
   minHitRate: number
   /** `providerID/modelID` -> 覆盖全局策略。 */
@@ -66,7 +68,11 @@ type PingResult = { kind: "warm" } | { kind: "stop"; reason: "no_request" | "cac
 
 type IntervalSource = "model" | "global"
 
-type WarmSettings = WarmWindow & { allow: boolean; intervalSource: IntervalSource }
+type WarmSettings = WarmWindow & {
+  allow: boolean
+  warmOnCreate: boolean
+  intervalSource: IntervalSource
+}
 
 type WarmthResult = { kind: "warm"; at: number } | { kind: "stop"; reason: "no_request" | "idle" | "expired" }
 
@@ -101,6 +107,7 @@ type EventReply = Deferred.Deferred<void, unknown>
 type EventPayload =
   | { type: "intent.enable"; reply: EventReply }
   | { type: "intent.disable"; reply: EventReply }
+  | { type: "session.created" }
   | { type: "session.archived" }
   | { type: "session.deleted" }
   | { type: "title.changed" }
@@ -229,10 +236,11 @@ export class WarmPlugin {
   resolveWindow(model: ModelRef | undefined): WarmSettings {
     const local = model === undefined ? undefined : this.config.models[`${model.providerID}/${model.id}`]
     const allow = local?.allow ?? this.config.allow
+    const warmOnCreate = local?.warmOnCreate ?? this.config.warmOnCreate
     const intervalMs = local?.intervalMs ?? this.config.intervalMs
     const durationMs = local?.durationMs ?? this.config.durationMs
     const intervalSource: IntervalSource = local?.intervalMs === undefined ? "global" : "model"
-    return { allow, intervalMs, durationMs, intervalSource }
+    return { allow, warmOnCreate, intervalMs, durationMs, intervalSource }
   }
 
   /** 幂等创建会话队列；不看 `sessions`，没有 WarmSession 也能接收事件。drain 后拒绝新建。 */
@@ -1294,6 +1302,7 @@ function onModelChanged(event: EventOf<"model.changed">): WarmEffect<void> {
 const handlers: HandlerTable = {
   "intent.enable": onIntentEnable,
   "intent.disable": onIntentDisable,
+  "session.created": onSessionCreated,
   "session.archived": onArchived,
   "session.deleted": onDeleted,
   "session.moved": onMoved,
@@ -1515,6 +1524,29 @@ function restore(): WarmEffect<void, unknown> {
   })
 }
 
+/** 新会话自动开启保温：只写现有 enabled 记录，无请求锚点时停在 Stopped。 */
+function onSessionCreated(event: EventOf<"session.created">): WarmEffect<void, unknown> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmRuntime
+    if (warm.draining) return
+    const sessionID = event.sessionId
+    if (warm.sessions.has(sessionID)) return
+    if ((yield* readStoredSafe(sessionID)) !== undefined) return
+
+    const info = yield* warm.ctx.session.get({ sessionID: sid(sessionID) })
+    if (info.parentID) return
+    if (!warm.sameLocation(info)) return
+    if (info.time.archived != null) return
+    const settings = warm.resolveWindow(info.model)
+    if (!settings.allow || !settings.warmOnCreate) return
+
+    const stored: StoredState = { enabled: true }
+    yield* writeStored(sessionID, stored)
+    yield* activateSession(sessionID, stored, info, { requestStreaming: false }, event.at, 0)
+    yield* logInfo("auto_enable", modelFieldsOf(info.model))
+  })
+}
+
 /** 归档：落盘终态，关闭运行时。 */
 function onArchived(event: EventOf<"session.archived">): WarmEffect<void> {
   return Effect.gen(function* () {
@@ -1593,6 +1625,7 @@ const DurationOption = Schema.Union([
 
 const ModelOptions = Schema.Struct({
   allow: Schema.optional(Schema.Boolean),
+  warmOnCreate: Schema.optional(Schema.Boolean),
   interval: Schema.optional(DurationOption),
   duration: Schema.optional(DurationOption),
 })
@@ -1600,6 +1633,7 @@ const ModelOptions = Schema.Struct({
 const Options = Schema.Struct({
   prompt: Schema.optional(Schema.String.check(Schema.isNonEmpty())),
   allow: Schema.optional(Schema.Boolean),
+  warmOnCreate: Schema.optional(Schema.Boolean),
   interval: Schema.optional(DurationOption),
   duration: Schema.optional(DurationOption),
   minHitRate: Schema.optional(Schema.Number.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(1))),
@@ -1621,6 +1655,7 @@ function readConfig(options: Readonly<Record<string, unknown>> | undefined): War
     const durationMs = toMs(value.duration)
     models[key] = {
       ...(value.allow === undefined ? {} : { allow: value.allow }),
+      ...(value.warmOnCreate === undefined ? {} : { warmOnCreate: value.warmOnCreate }),
       ...(intervalMs === undefined ? {} : { intervalMs }),
       ...(durationMs === undefined ? {} : { durationMs }),
     }
@@ -1629,6 +1664,7 @@ function readConfig(options: Readonly<Record<string, unknown>> | undefined): War
   return {
     prompt: raw.prompt ?? DEFAULTS.prompt,
     allow: raw.allow ?? DEFAULTS.allow,
+    warmOnCreate: raw.warmOnCreate ?? DEFAULTS.warmOnCreate,
     intervalMs: toMs(raw.interval) ?? DEFAULTS.intervalMs,
     durationMs: toMs(raw.duration) ?? DEFAULTS.durationMs,
     minHitRate: raw.minHitRate ?? DEFAULTS.minHitRate,
@@ -1638,11 +1674,12 @@ function readConfig(options: Readonly<Record<string, unknown>> | undefined): War
 
 // ------------------------------------------------------------------ 插件
 
-const LIFECYCLE_EVENTS = new Set(["session.archived", "session.deleted", "session.moved"])
+const LIFECYCLE_EVENTS = new Set(["session.created", "session.archived", "session.deleted", "session.moved"])
 
 const SIMPLE_EVENTS: Record<string, EventPayload> = {
   "session.step.streamed": { type: "step.streamed" },
   "session.compaction.started": { type: "compaction.started" },
+  "session.created": { type: "session.created" },
   "session.archived": { type: "session.archived" },
   "session.moved": { type: "session.moved" },
   "session.deleted": { type: "session.deleted" },
@@ -1786,7 +1823,7 @@ function* activateFlow() {
     .subscribe({
       types: [
         "session.step.started", "session.step.streamed", "session.step.ended", "session.step.failed",
-        "session.compaction.started", "session.archived", "session.deleted", "session.moved",
+        "session.compaction.started", "session.created", "session.archived", "session.deleted", "session.moved",
         "session.renamed", "session.model.selected", "session.forked", "session.unarchived",
       ],
     })

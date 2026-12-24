@@ -12,7 +12,8 @@
 
 - **保温对象是缓存，不是成功请求**：`Step.Started.started`（dispatch）即视为有效锚点，不要求 usage；失败请求可能补发 `Step.Started + Step.Failed`，配对事件很快到达，`Step.Failed` 会立即清除这次乐观锚点。`Step.Streamed` 作为请求体结束的确认。恢复时从 `session.context` 倒序找最近有效请求和最近确认锚点：有 usage 或成功完成（成功请求无 usage 也有效）的是确认锚点，失败且无 usage 的跳过；乐观锚点失败后回退到确认锚点。
 - **失败按是否见过 `Streamed` 分流**：见过就是请求已完成后的 tool 相位失败，不改变保温状态；没见过就清除本次 `Step.Started` 的乐观锚点，回退到最近确认的 `requestAnchorAt` 重新评估，没有确认锚点则按 `no_request` 停止。
-- **只处理顶层会话，默认关闭，`/keep-warm` 显式开启**：避免子会话和批量成本，用户显式付费。
+- **只处理顶层会话，默认关闭，`/keep-warm` 显式开启，可选 `warmOnCreate` 自动开启新会话**：避免子会话和批量成本，用户显式付费。
+- **新会话自动开启直接写现有 `enabled:true`**：`warmOnCreate`（默认 `false`）在 `session.created` 对顶层、同 location、创建时模型 `allow:true` 且 `warmOnCreate:true` 的新会话写 `{enabled:true}` 并走现有 `activateSession`；无请求锚点自然停在 Stopped，首条真实请求由现有 `Step.*` 路径恢复，重启前未请求也由 enabled 记录恢复。不新增候选字段、内存集合或时间 cutoff；已开启会话的 `/stop-warm`、归档仍写 `{enabled:false}`，不会因自动开启而复活。放弃：持久化候选标记、内存候选 Set、全局 cutoff、把所有无记录会话当候选。
 - **请求锚点运行时记录模型，ping 证据同时持久化模型**：请求锚点从 `session.context` 重建，取最后一条有效真实请求并校验其模型；不持久化请求锚点或 usage 明细。ping 不写会话历史，持久化 `pingAnchorAt` 时必须同时保存 `pingModel`（完整 `ModelRef`），用于模型一致性校验、按模型窗口判断过期和 tombstone 清理。
 - **ping 命中率用 ping 自身 usage**：避免用上一发 anchor 做分母造成 stale；`minHitRate=0.8` 已用日志 `ping_result` 样本校准：413 条 deepseek 样本中 401 次命中最低 0.9145、12 次 miss 最高 0.0221，没有 0.1–0.9 之间的部分命中样本；0.8 两侧余量充足，保留默认值。
 - **容忍 1 次连续 `cache_miss`**：实测 provider 会在正常 TTL 之外偶发提前回收缓存（DeepSeek 约 35–40 分钟边界，偶发更早；命中跨 30 分钟可续期）；单次 miss 不能说明保温策略失效。且 miss 的那发 ping 已把完整前缀写回缓存，直接停暖等于丢掉刚重建的缓存。因此首次 miss 把该 ping 的 `at` 当新锚点继续排期，连续第 2 次 miss 才停；中间命中、真实请求或丢弃证据时清零计数。不为单次 miss 调整 interval，也不静默重发额外冷请求。
