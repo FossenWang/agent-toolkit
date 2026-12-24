@@ -2,7 +2,7 @@
 
 OpenCode 没有官方的插件测试方案：没有 testing 文档，没有 `@opencode/plugin/testing`，也没有 `opencode plugin test`。社区通行做法是把插件的默认导出当普通对象，写一个 fake ctx 再调 `setup`，断言副作用。
 
-- 测试放仓库根的 `tests/<plugin>/`，不放插件目录；插件目录保持单文件，测试随仓库分发，不随插件拆走。
+- 测试放仓库根的 `tests/<plugin>/`，不放插件目录；测试随仓库分发，不随插件拆走。
 - 依赖装在仓库根（`package.json`），不在插件目录建房 `package.json`；跑法见 [docs/tests.md](../../tests.md)：
   - `bun run test:plugins` 或 `bun test tests/`（全部）
   - `bun run test`（bats + 插件测试）
@@ -11,7 +11,7 @@ OpenCode 没有官方的插件测试方案：没有 testing 文档，没有 `@op
 - fake ctx 只实现用到的字段：
   - `title-local`：`session.hook` 记录回调后手动触发，`session.get` / `session.context` / `model.list` 返回构造数据，并传入 `options`；`enabled: false` 时 `setup` 不注册 hook；
   - `clean-tmp`：`event.subscribe` 用异步生成器，`storage` 用内存 Map，文件操作用 `mkdtemp` 的真目录，并传入 `options`。
-- 单文件插件测不到内部函数，这是有意的取舍：`titleOf` 这类逻辑通过 hook 回调间接验证，不为测试加导出。
+- 插件内部函数测不到，这是有意的取舍：`titleOf` 这类逻辑通过 hook 回调间接验证，不为测试加导出。
 - 框架用 `bun:test`：插件运行时是 bun；社区里 `bun:test` 与 `vitest` 各占一半。
 - 发布前测**装好的包**，不只测工作区里的副本（官方唯一的明确要求）：临时 `opencode.jsonc` 指向插件目录，用 `opencode plugin list` 和 `/api/plugin` 确认 `active`，再跑一次真实会话。
 - 真机验证步骤（发消息看标题、造旧文件看是否删除）写在各自的插件文档里，与自动化测试分开。
