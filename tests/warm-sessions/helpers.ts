@@ -2,8 +2,9 @@ import { promises as fs } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { Cause, DateTime, Effect, Exit, Logger, Queue, References, Scope, Stream } from "effect"
-import { setup, type WarmPlugin } from "../../opencode/plugins/warm-sessions/index.ts"
-import type { ButtonState, Snapshot } from "../../opencode/plugins/warm-sessions/rpc.ts"
+import { setup } from "../../opencode/plugins/warm-sessions/server/index.ts"
+import type { WarmPlugin } from "../../opencode/plugins/warm-sessions/server/plugin.ts"
+import type { ButtonState, Snapshot } from "../../opencode/plugins/warm-sessions/server/rpc.ts"
 
 export type Ctx = Parameters<typeof setup>[0]
 
@@ -236,9 +237,9 @@ export const createFake = async (options: FakeOptions = {}) => {
   const logLayer = Logger.layer(loggers, { mergeWithExisting: false })
 
   const scope = Effect.runSync(Scope.make())
-  let warm: WarmPlugin | undefined
+  let warmPlugin: WarmPlugin | undefined
   const runnable = setup(fake as unknown as Ctx, (instance) => {
-    warm = instance
+    warmPlugin = instance
   }).pipe(
     Effect.provideService(Scope.Scope, scope),
     Effect.provide(logLayer),
@@ -305,9 +306,13 @@ export const createFake = async (options: FakeOptions = {}) => {
     rpcEmits,
     run,
     disposeStarted,
+    get warmPlugin() {
+      if (warmPlugin === undefined) throw new Error("warm plugin not initialized")
+      return warmPlugin
+    },
     get warm() {
-      if (warm === undefined) throw new Error("warm instance not initialized")
-      return warm
+      if (warmPlugin === undefined) throw new Error("warm plugin not initialized")
+      return warmPlugin.core
     },
     cleanup: async () => {
       if (cleaned) return

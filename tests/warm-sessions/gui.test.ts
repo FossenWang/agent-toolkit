@@ -41,10 +41,9 @@ const makeUi = () => {
   }
 }
 
-// 只加载一次 init.js，拿到 defineWindow 注册的回调；之后每个用例用独立 fake ctx 调用。
+// 只加载一次插件 GUI 入口，拿到 defineWindow 注册的回调；之后每个用例用独立 fake ctx 调用。
 const here = path.dirname(fileURLToPath(import.meta.url))
-const initPath = path.resolve(here, "../../opencode/plugins/warm-sessions/init.js")
-const initSource = readFileSync(initPath, "utf8")
+const guiDir = path.resolve(here, "../../opencode/plugins/warm-sessions/gui")
 const ui = makeUi()
 
 let setupCallback: ((ctx: any) => void) | undefined
@@ -55,20 +54,34 @@ const plugin = {
   },
 }
 
-const moduleRecord: { exports: any } = { exports: {} }
-const load = new Function("require", "module", "exports", initSource)
-load(
-  (id: string) => {
+const moduleCache = new Map<string, { exports: any }>()
+const loadedGuiModules = new Set<string>()
+const loadModule = (file: string): any => {
+  const cached = moduleCache.get(file)
+  if (cached) return cached.exports
+  const record: { exports: any } = { exports: {} }
+  moduleCache.set(file, record)
+  loadedGuiModules.add(path.basename(file))
+  const source = readFileSync(file, "utf8")
+  const localRequire = (id: string): any => {
     if (id === "@opencode/plugin") return plugin
     if (id === "@opencode/ui") return ui
-    throw new Error(`unexpected require in init.js: ${id}`)
-  },
-  moduleRecord,
-  moduleRecord.exports,
-)
+    if (id.startsWith(".")) {
+      const resolved = path.resolve(path.dirname(file), id.endsWith(".js") ? id : `${id}.js`)
+      return loadModule(resolved)
+    }
+    throw new Error(`unexpected require in ${path.basename(file)}: ${id}`)
+  }
+  const run = new Function("require", "module", "exports", source)
+  run(localRequire, record, record.exports)
+  return record.exports
+}
+
+loadModule(path.join(guiDir, "init.js"))
 
 if (!setupCallback) throw new Error("init.js did not call defineWindow")
 const setupGui = setupCallback
+const guiLoaded = (name: string) => loadedGuiModules.has(name)
 
 // ---- 节点查询工具 ----
 
@@ -156,6 +169,9 @@ type HarnessOptions = {
   snapshot?: Record<string, any>
   action?: any
   utcOffset?: number
+  system?: boolean
+  i18nDate?: string | null
+  rpc?: (method: string, params: any, opts: any) => any
 }
 
 type Harness = ReturnType<typeof createHarness>
@@ -178,6 +194,7 @@ const createHarness = (options: HarnessOptions = {}) => {
   let statusResponse = ok(options.status ?? makeStatus(session?.id ?? SESSION.id))
   let snapshotResponse = ok(options.snapshot ?? makeSnapshot(session?.id ?? SESSION.id))
   let actionResponse = options.action ?? ok({})
+  let rpcOverride = options.rpc ?? null
 
   const rpcCalls: { id: string; method: string; params: any; opts: any }[] = []
   const toasts = { success: [] as any[][], error: [] as any[][] }
@@ -189,12 +206,14 @@ const createHarness = (options: HarnessOptions = {}) => {
   const slots: any[] = []
   const panels: any[] = []
   const commands: any[] = []
+  const memoCalls: { key: string; version: string }[] = []
   let signalVersion = 0
 
   const services: Record<string, any> = {
     Server: {
       RpcAsync: async (id: string, method: string, params: any, opts: any) => {
         rpcCalls.push({ id, method, params, opts })
+        if (rpcOverride) return await rpcOverride(method, params, opts)
         if (method === "status") return statusResponse
         if (method === "snapshot") return snapshotResponse
         if (method === "enable" || method === "disable") return actionResponse
@@ -240,7 +259,7 @@ const createHarness = (options: HarnessOptions = {}) => {
       },
     },
     I18n: {
-      Date: () => "+00:00",
+      Date: () => (typeof options.i18nDate === "string" ? options.i18nDate : "+00:00"),
     },
     System: {
       UtcOffset: (_ms: number) => utcOffset,
@@ -249,6 +268,8 @@ const createHarness = (options: HarnessOptions = {}) => {
       },
     },
   }
+  if (options.system === false) services.System = null
+  if (options.i18nDate === null) services.I18n = null
 
   const ctx = {
     CreateSignal: () => ({
@@ -258,9 +279,8 @@ const createHarness = (options: HarnessOptions = {}) => {
       Version: () => signalVersion,
     }),
     GetService: (name: string) => {
-      const service = services[name]
-      if (!service) throw new Error(`unknown service: ${name}`)
-      return service
+      if (!(name in services)) throw new Error(`unknown service: ${name}`)
+      return services[name]
     },
     AddSlot: (spec: any) => {
       slots.push(spec)
@@ -288,7 +308,10 @@ const createHarness = (options: HarnessOptions = {}) => {
   const view = (dark = false) => ({
     dark,
     reducedMotion: false,
-    Memo: (_key: string, _version: string, build: () => UINode) => build(),
+    Memo: (key: string, version: string, build: () => UINode) => {
+      memoCalls.push({ key, version })
+      return build()
+    },
     Handler: <T>(fn: T) => fn,
   })
 
@@ -328,6 +351,7 @@ const createHarness = (options: HarnessOptions = {}) => {
     toasts,
     layoutCalls,
     copied,
+    memoCalls,
     flush,
     renderHeader,
     renderPanel,
@@ -361,6 +385,9 @@ const createHarness = (options: HarnessOptions = {}) => {
     setUtcOffset: (next: number) => {
       utcOffset = next
     },
+    setRpcOverride: (fn: ((method: string, params: any, opts: any) => any) | null) => {
+      rpcOverride = fn
+    },
   }
 }
 
@@ -387,6 +414,28 @@ const toggleText = (root: UINode) =>
   String(mustByKey(root, "warm-detail-toggle").props.label ?? mustByKey(root, "warm-detail-toggle").props.text ?? "")
 
 describe("warm-sessions GUI (init.js)", () => {
+
+  test("按需加载：首次面板渲染前不加载 panel/trend/widgets", async () => {
+    await withHarness({}, async (h) => {
+      await h.flush()
+      expect(guiLoaded("init.js")).toBe(true)
+      expect(guiLoaded("state.js")).toBe(true)
+      expect(guiLoaded("format.js")).toBe(true)
+      expect(guiLoaded("header.js")).toBe(true)
+      expect(guiLoaded("theme.js")).toBe(true)
+      expect(guiLoaded("panel.js")).toBe(false)
+      expect(guiLoaded("trend.js")).toBe(false)
+      expect(guiLoaded("widgets.js")).toBe(false)
+
+      h.renderHeader(false)
+      expect(guiLoaded("panel.js")).toBe(false)
+
+      h.renderPanel(false)
+      expect(guiLoaded("panel.js")).toBe(true)
+      expect(guiLoaded("trend.js")).toBe(true)
+      expect(guiLoaded("widgets.js")).toBe(true)
+    })
+  })
   test("注册 slot、panel 与 command", async () => {
     await withHarness({}, async (h) => {
       await h.flush()
@@ -793,4 +842,218 @@ describe("warm-sessions GUI (init.js)", () => {
       expect(info.heading).toContain("08:34:05")
     })
   })
+
+  test("RPC 包络兼容 data.output，snapshot 失败在面板显示错误", async () => {
+    const wrapped = (data: unknown) => ({ ok: true, json: { data: { output: data } } })
+    await withHarness(
+      {
+        rpc: (method) => (method === "status" ? wrapped(makeStatus(SESSION.id)) : wrapped(makeSnapshot(SESSION.id))),
+      },
+      async (h) => {
+        await h.flush()
+        const header = h.renderHeader(false)
+        expect(mustByKey(header, "warm-header").props.label).toContain("50.00%")
+        const root = h.renderPanel(false)
+        expect(markdownSources(root).some((x) => x.includes("50.00%"))).toBe(true)
+      },
+    )
+
+    await withHarness(
+      {
+        rpc: (method) =>
+          method === "snapshot" ? fail("snapshot boom") : ok(makeStatus(SESSION.id)),
+      },
+      async (h) => {
+        await h.flush()
+        let root = h.renderPanel(false)
+        expect(markdownSources(root).some((x) => x.includes("正在读取保温状态"))).toBe(true)
+        await h.flush()
+        root = h.renderPanel(false)
+        expect(markdownSources(root).some((x) => x.includes("snapshot boom"))).toBe(true)
+      },
+    )
+  })
+
+  test("loadStatus 失败不污染状态；rpcError 各分支", async () => {
+    await withHarness(
+      {
+        panelState: "hidden",
+        rpc: (method) =>
+          method === "status" ? fail("status boom") : ok(makeSnapshot(SESSION.id)),
+      },
+      async (h) => {
+        await h.flush()
+        const header = h.renderHeader(false)
+        expect(mustByKey(header, "warm-header").props.label).toBe("保温面板入口")
+        h.renderPanel(false)
+        await h.flush()
+        const root = h.renderPanel(false)
+        expect(markdownSources(root).some((x) => x.includes("50.00%"))).toBe(true)
+      },
+    )
+
+    for (const [action, expected] of [
+      [{ ok: false, error: "transport down" }, "transport down"],
+      [{ ok: false, json: { error: { message: "nested error" } } }, "nested error"],
+      [{ ok: false, json: {} }, "请求失败"],
+    ] as const) {
+      const snapshot = makeSnapshot(SESSION.id, { phase: "scheduled" })
+      const status = makeStatus(SESSION.id, { phase: "scheduled" })
+      await withHarness({ snapshot, status, action }, async (h) => {
+        await h.flush()
+        const root = h.renderPanel(false)
+        mustByKey(root, "warm-switch").props.onPress()
+        await h.flush()
+        expect(h.toasts.error).toEqual([["关闭保温失败", expected]])
+      })
+    }
+  })
+
+  test("Connected 重连与 RoutedChanged 切会话会重新拉取数据", async () => {
+    await withHarness({}, async (h) => {
+      await h.flush()
+      const before = h.rpcCalls.length
+      h.emitConnected(false)
+      await h.flush()
+      expect(h.rpcCalls.length).toBe(before)
+
+      h.emitConnected(true)
+      await h.flush()
+      expect(h.rpcCalls.slice(before).map((c) => c.method)).toEqual(["status", "snapshot"])
+
+      const B = { id: "ses_b", directory: "/other" }
+      const mark = h.rpcCalls.length
+      h.emitRouted(B)
+      await h.flush()
+      const calls = h.rpcCalls.slice(mark)
+      expect(calls).toContainEqual({
+        id: "warm-sessions",
+        method: "status",
+        params: { sessionID: B.id },
+        opts: { directory: B.directory },
+      })
+      expect(calls).toContainEqual({
+        id: "warm-sessions",
+        method: "snapshot",
+        params: { sessionID: B.id },
+        opts: { directory: B.directory },
+      })
+    })
+  })
+
+  test("面板 onFocus / onClose 与命令 open", async () => {
+    await withHarness({}, async (h) => {
+      await h.flush()
+      const before = h.rpcCalls.length
+      h.panel.onFocus({ sessionId: SESSION.id, directory: SESSION.directory })
+      await h.flush()
+      expect(h.rpcCalls.slice(before).map((c) => c.method)).toEqual(["snapshot"])
+
+      let root = h.renderPanel(false)
+      expect(byKey(root, "warm-trend")).toBeDefined()
+      h.panel.onClose()
+      root = h.renderPanel(false)
+      expect(markdownSources(root).some((x) => x.includes("正在读取保温状态"))).toBe(true)
+      await h.flush()
+      root = h.renderPanel(false)
+      expect(byKey(root, "warm-trend")).toBeDefined()
+
+      h.command.run()
+      expect(h.layoutCalls).toContainEqual({ op: "OpenPanel", args: ["warm", { sessionId: SESSION.id }] })
+    })
+
+    await withHarness({ session: null }, async (h) => {
+      await h.flush()
+      expect(h.command.run()).toBe(false)
+      expect(h.layoutCalls).toHaveLength(0)
+    })
+  })
+
+  test("Memo version 包含 session、changed、dark 与 SideWidth", async () => {
+    await withHarness({}, async (h) => {
+      await h.flush()
+      h.memoCalls.length = 0
+      h.renderHeader(false)
+      const headerMemo = h.memoCalls.find((c) => c.key === "warm-header-icon")
+      expect(headerMemo?.version).toMatch(new RegExp(`^${SESSION.id}:\\d+:false$`))
+
+      h.memoCalls.length = 0
+      h.renderPanel(false)
+      const panelMemo = h.memoCalls.find((c) => c.key === "warm-panel")
+      expect(panelMemo?.version).toMatch(new RegExp(`^${SESSION.id}:\\d+:false:340$`))
+
+      h.setSideWidth(400)
+      h.memoCalls.length = 0
+      h.renderPanel(false)
+      const wide = h.memoCalls.find((c) => c.key === "warm-panel")!.version
+      expect(wide.endsWith(":400")).toBe(true)
+
+      h.emitServerEvent("rpc.warm-sessions.changed", { data: { sessionID: SESSION.id, phase: "stopped" } })
+      h.memoCalls.length = 0
+      h.renderPanel(false)
+      const changedVersion = h.memoCalls.find((c) => c.key === "warm-panel")!.version
+      expect(changedVersion).not.toBe(wide)
+
+      h.memoCalls.length = 0
+      h.renderHeader(true)
+      const darkMemo = h.memoCalls.find((c) => c.key === "warm-header-icon")!.version
+      expect(darkMemo).toContain(":true")
+    })
+  })
+
+  test("本地时间回退：I18n 时区与无服务端时区；Token/时长格式化边界", async () => {
+    const baseAt = Date.UTC(2026, 0, 2, 3, 4, 5)
+    const snapshot = makeSnapshot(SESSION.id, { nextPingAt: baseAt })
+    await withHarness({ snapshot, system: false, i18nDate: "+05:30" }, async (h) => {
+      await h.flush()
+      const root = h.renderPanel(false)
+      expect(markdownSources(mustByKey(root, "stat-下次 ping"))).toEqual(["下次 ping", "**01-02 08:34:05**"])
+    })
+
+    const offsetMin = -new Date(baseAt).getTimezoneOffset()
+    const d = new Date(baseAt + offsetMin * 60_000)
+    const pad = (n: number) => String(n).padStart(2, "0")
+    const local = `${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
+    await withHarness({ snapshot, system: false, i18nDate: null }, async (h) => {
+      await h.flush()
+      const root = h.renderPanel(false)
+      expect(markdownSources(mustByKey(root, "stat-下次 ping"))).toEqual(["下次 ping", `**${local}**`])
+    })
+
+    const formatted = makeSnapshot(SESSION.id, {
+      intervalMs: 90_000,
+      durationMs: 7_200_000,
+      requests: [
+        {
+          index: 1,
+          at: baseAt,
+          hitRate: 0.9,
+          total: 1_202_500,
+          cacheRead: 1_200_000,
+          input: 2_400,
+          output: 100,
+          cacheWrite: 0,
+        },
+        {
+          index: 2,
+          at: baseAt + 1000,
+          hitRate: 0.9,
+          total: 1100,
+          cacheRead: 0,
+          input: 100,
+          output: 1000,
+          cacheWrite: 0,
+        },
+      ],
+    })
+    await withHarness({ snapshot: formatted }, async (h) => {
+      await h.flush()
+      const root = h.renderPanel(false)
+      expect(markdownSources(mustByKey(root, "stat-缓存读取"))).toEqual(["缓存读取", "**1.20M**"])
+      expect(markdownSources(mustByKey(root, "stat-未命中输入"))).toEqual(["未命中输入", "**2.5k**"])
+      expect(markdownSources(mustByKey(root, "stat-interval"))).toEqual(["interval", "**1.5 分钟**"])
+      expect(markdownSources(mustByKey(root, "stat-duration"))).toEqual(["duration", "**2 小时**"])
+    })
+  })
+
 })

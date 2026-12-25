@@ -3,6 +3,6 @@ id = "warm-sessions"
 name = "Warm Sessions"
 version = "1.0.0"
 contract = "1.22"
-entry = "init.js"
+entry = "gui/init.js"
 description = "Show a session's cache hit rate and keep-warm status"
 capabilities = ["server-rpc"]

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Cause, DateTime, Deferred, Effect, Exit, Option, Queue, Scope } from "effect"
-import { WarmPlugin, WarmRuntime } from "../../opencode/plugins/warm-sessions/index.ts"
+import { handleEvent } from "../../opencode/plugins/warm-sessions/server/handlers.ts"
+import { WarmCore, WarmCoreService } from "../../opencode/plugins/warm-sessions/server/core.ts"
 import { createFake, createStorage, waitFor, type FakeOptions } from "./helpers.ts"
 
 const sessionID = "ses_test"
@@ -71,10 +72,10 @@ type Fake = Awaited<ReturnType<typeof createFake>>
 
 const createQueueWarm = (overrides: Record<string, unknown> = {}) => {
   const ctx = { options: {}, location: { directory: "/project" }, storage: { remove: () => Effect.void } }
-  const warm = new WarmPlugin(ctx as never, Effect.runSync(Scope.make()))
+  const warm = new WarmCore(ctx as never, Effect.runSync(Scope.make()), handleEvent)
   Object.assign(warm, overrides)
-  const run = <A, E>(effect: Effect.Effect<A, E, WarmRuntime>) =>
-    Effect.runPromise(effect.pipe(Effect.provideService(WarmRuntime, warm as never)))
+  const run = <A, E>(effect: Effect.Effect<A, E, WarmCoreService>) =>
+    Effect.runPromise(effect.pipe(Effect.provideService(WarmCoreService, warm as never)))
   return { warm, run }
 }
 
@@ -2083,7 +2084,7 @@ describe("warm-sessions", () => {
         const reply = yield* Deferred.make<void, unknown>()
         yield* warm.emit({ type: "intent.enable", sessionId: "s1", reply })
         yield* Deferred.await(reply)
-      }).pipe(Effect.provideService(WarmRuntime, warm as never)),
+      }).pipe(Effect.provideService(WarmCoreService, warm as never)),
     )
 
     expect(Exit.isFailure(exit) || (writes.length === 0 && sessions.size === 0)).toBe(true)
