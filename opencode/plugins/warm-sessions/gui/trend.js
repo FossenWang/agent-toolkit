@@ -30,7 +30,8 @@ function createTrend({ current, changed, fmt }) {
     const frac = enabled ? Math.max(0, Math.min(1, win.start / win.maxStart)) : 0;
     // 滚动条样式：滑块宽度按可见窗口占比，颜色比主文字浅，避免像进度条一样抢视觉
     const thumbW = win.total > 0 ? Math.min(inner, Math.max(24, Math.round((inner * win.visible) / win.total))) : inner;
-    const thumbX = enabled ? Math.round(frac * Math.max(0, inner - thumbW)) : 0;
+    const travel = Math.max(0, inner - thumbW);
+    const thumbX = enabled ? Math.round(frac * travel) : 0;
     const thumbColor = dark ? "#6f6f6f" : "#c4c4c4";
     const thumbHover = dark ? "#8a8a8a" : "#a8a8a8";
     const rest = dark ? "#333332" : "#ececeb";
@@ -41,7 +42,10 @@ function createTrend({ current, changed, fmt }) {
         fraction = event.x / event.width;
       }
       if (typeof fraction !== "number" || !Number.isFinite(fraction)) return;
-      const clamped = Math.max(0, Math.min(win.maxStart, Math.round(Math.max(0, Math.min(1, fraction)) * win.maxStart)));
+      // 事件坐标相对整条滑轨；按滑块中心对齐指针，避免拖到 thumb 上时按 thumb 自身坐标的反馈抖动
+      const pointerFrac = Math.max(0, Math.min(1, fraction));
+      const fracOnTrack = travel > 0 ? Math.max(0, Math.min(1, (pointerFrac * inner - thumbW / 2) / travel)) : pointerFrac;
+      const clamped = Math.max(0, Math.min(win.maxStart, Math.round(fracOnTrack * win.maxStart)));
       if (clamped === current.trendStart && current.trendPinned === (clamped < win.maxStart)) return;
       current.trendStart = clamped;
       current.trendPinned = clamped < win.maxStart;
@@ -72,8 +76,6 @@ function createTrend({ current, changed, fmt }) {
           fill: thumbColor,
           hover: thumbHover,
           pin: { top: 5, left: thumbX },
-          onPress: handler,
-          onDrag: handler,
         }),
       ],
     );

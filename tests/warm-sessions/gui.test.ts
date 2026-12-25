@@ -744,6 +744,44 @@ describe("warm-sessions GUI (init.js)", () => {
     })
   })
 
+  test("滑条拖动在 thumb 上不振荡：thumb 不带指针处理器，事件坐标按固定滑轨计算", async () => {
+    const snapshot = makeSnapshot(SESSION.id, { requests: makeRequests(200) })
+    await withHarness({ snapshot, sideWidth: 340 }, async (h) => {
+      await h.flush()
+      const inner = 340 - 28
+      const pointerX = 277
+      let root = h.renderPanel(false)
+      const thumb = mustByKey(root, "slider-thumb")
+      expect(thumb.props.w).toBe(69)
+      expect(thumb.props.pin).toEqual({ top: 5, left: 243 })
+      expect(thumb.props.onDrag).toBeUndefined()
+      expect(thumb.props.onPress).toBeUndefined()
+
+      // 模拟宿主：命中 thumb 时若 thumb 自身有 onDrag，fx 会相对 thumb 宽度（且 thumb 移动后坐标随之变化）；
+      // 没有则交给固定宽度的滑轨容器，fx 相对整条滑轨。
+      const dragAt = (nodeRoot: UINode, x: number) => {
+        const currentThumb = mustByKey(nodeRoot, "slider-thumb")
+        const slider = mustByKey(nodeRoot, "warm-trend-slider")
+        const left = currentThumb.props.pin.left
+        const width = currentThumb.props.w
+        if (typeof currentThumb.props.onDrag === "function" && x >= left && x < left + width) {
+          currentThumb.props.onDrag({ fx: (x - left) / width, phase: "move" })
+        } else {
+          slider.props.onDrag({ fx: x / inner, phase: "move" })
+        }
+        return h.renderPanel(false)
+      }
+
+      const positions: number[] = []
+      for (let i = 0; i < 6; i += 1) {
+        root = dragAt(root, pointerX)
+        positions.push(mustByKey(root, "slider-thumb").props.pin.left)
+      }
+      expect(positions).toEqual([243, 243, 243, 243, 243, 243])
+      expect(markdownSources(root).some((s) => s.includes("请求 157–200 / 共 200"))).toBe(true)
+    })
+  })
+
   test("开关动作：enable/disable RPC，成功静默，失败 Toast.Error", async () => {
     // off 状态下点击开关 => enable 成功
     {
