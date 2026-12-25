@@ -90,13 +90,17 @@ function createTrend({ current, changed, fmt }) {
     for (let i = win.start; i < win.end; i += 1) {
       const request = requests[i];
       const rate = Math.max(0, Math.min(1, request.hitRate));
-      const color = i === total - 1 ? colors.latest : rate < 0.8 ? colors.low : colors.bar;
+      const selected = current.selectedRequest === i;
+      const low = rate < 0.8;
+      const color = selected ? colors.selected : low ? colors.low : colors.bar;
+      const hoverColor = low ? colors.lowHover : colors.hover;
       // 每列 7px（5px 柱 + 2px 间距），整列可悬停/点击
       const bar = ui.box({
         key: `bar-${i}`,
         w: TREND_BAR_W,
         h: Math.max(2, Math.round(TREND_H * rate)),
         fill: color,
+        hover: selected ? color : hoverColor,
         corners: [2, 2, 0, 0],
       });
       const cell = ui.col(
@@ -105,7 +109,7 @@ function createTrend({ current, changed, fmt }) {
           w: TREND_BAR_W + TREND_GAP,
           h: TREND_H,
           justify: "end",
-          hover: dark ? "#ffffff0a" : "#00000008",
+          hover: dark ? "#ffffff26" : "#00000014",
           cursor: "default",
           onHover: view.Handler((event) => {
             const inside = !!(event && event.entered);

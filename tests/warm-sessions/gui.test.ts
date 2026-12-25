@@ -575,13 +575,22 @@ describe("warm-sessions GUI (init.js)", () => {
       expect(firstBar.type).toBe("box")
       expect(firstBar.props.w).toBe(5)
       expect(firstBar.props.corners).toEqual([2, 2, 0, 0])
-      // 最后一根用 latest 色
-      const latest = mustByKey(root, "bar-3")
-      expect(latest.props.fill).toBe("#3f8f62")
+      // 最后一根不再固定深绿，按命中率高/低着色
+      expect(mustByKey(root, "bar-3").props.fill).toBe("#86bd99")
+      expect(mustByKey(root, "bar-1").props.fill).toBe("#86bd99")
+      expect(mustByKey(root, "bar-0").props.fill).toBe("#d5d5d4")
 
       // 深色下柱色切到深色色板
       const darkRoot = h.renderPanel(true)
-      expect(mustByKey(darkRoot, "bar-3").props.fill).toBe("#93cfa8")
+      expect(mustByKey(darkRoot, "bar-3").props.fill).toBe("#64a982")
+      expect(mustByKey(darkRoot, "bar-0").props.fill).toBe("#3b3b3a")
+
+      // hover 时柱色与整列底色都要明显区分
+      expect(mustByKey(root, "bar-3").props.hover).toBe("#5aa67b")
+      expect(mustByKey(root, "bar-0").props.hover).toBe("#a6a6a4")
+      expect(mustByKey(root, "bar-cell-3").props.hover).toBe("#00000014")
+      expect(mustByKey(darkRoot, "bar-3").props.hover).toBe("#b8e8c9")
+      expect(mustByKey(darkRoot, "bar-cell-3").props.hover).toBe("#ffffff26")
 
       // 不变量：row 直接子节点里最多一个 markdown
       const rows = findAll(root, (n) => n.type === "row")
@@ -595,6 +604,27 @@ describe("warm-sessions GUI (init.js)", () => {
       const textNodes = findAll(root, (n) => n.type === "text")
       expect(textNodes.map((n) => n.props.content)).toEqual(["保温", "展开明细"])
       expect(markdownSources(root).length).toBeGreaterThan(0)
+    })
+  })
+
+  test("选中柱用深绿；取消选中后恢复普通色", async () => {
+    await withHarness({}, async (h) => {
+      await h.flush()
+      let root = h.renderPanel(false)
+      expect(mustByKey(root, "bar-1").props.fill).toBe("#86bd99")
+
+      mustByKey(root, "bar-cell-1").props.onPress()
+      root = h.renderPanel(false)
+      expect(mustByKey(root, "bar-1").props.fill).toBe("#3f8f62")
+      expect(mustByKey(root, "bar-1").props.hover).toBe("#3f8f62")
+      expect(mustByKey(root, "bar-3").props.fill).toBe("#86bd99")
+
+      const darkRoot = h.renderPanel(true)
+      expect(mustByKey(darkRoot, "bar-1").props.fill).toBe("#93cfa8")
+
+      mustByKey(root, "bar-cell-1").props.onPress()
+      root = h.renderPanel(false)
+      expect(mustByKey(root, "bar-1").props.fill).toBe("#86bd99")
     })
   })
 

@@ -1,7 +1,7 @@
 // 状态配色与图标矢量图形。
 const TREND_COLORS = {
-  light: { bar: "#86bd99", low: "#d5d5d4", latest: "#3f8f62" },
-  dark: { bar: "#64a982", low: "#3b3b3a", latest: "#93cfa8" },
+  light: { bar: "#86bd99", low: "#d5d5d4", selected: "#3f8f62", hover: "#5aa67b", lowHover: "#a6a6a4" },
+  dark: { bar: "#64a982", low: "#3b3b3a", selected: "#93cfa8", hover: "#b8e8c9", lowHover: "#6b6b69" },
 };
 
 // 保温色（蜜桃橙）、暂停色（钢蓝，深色提亮）
