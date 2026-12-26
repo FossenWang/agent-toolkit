@@ -2205,6 +2205,7 @@ describe("warm-sessions", () => {
           intervalMs: 30 * 60_000,
           durationMs: 12 * 3_600_000,
           intervalSource: "global",
+          minHitRate: 0.8,
           pingAnchorAt: created,
           missStreak: 0,
         })
@@ -2212,6 +2213,21 @@ describe("warm-sessions", () => {
         expect(snap.hitRate?.cumulative).toBeCloseTo(1000 / 1101)
         expect(snap.nextPingAt).toBeUndefined()
         expect(snap.lastPing).toBeUndefined()
+      },
+    )
+  })
+
+  test("RPC snapshot 返回配置的 minHitRate", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [assistant(created)],
+        initial: { [key]: { enabled: false } },
+        minHitRate: 0.95,
+      },
+      async (fake) => {
+        const snap = await fake.rpcCall("snapshot")
+        expect(snap.minHitRate).toBe(0.95)
       },
     )
   })

@@ -23,6 +23,7 @@ export type FakeOptions = {
   warmOnCreate?: boolean
   interval?: string
   duration?: string
+  minHitRate?: number
   getThrows?: boolean
   generateThrows?: boolean
   parentID?: string
@@ -183,6 +184,7 @@ export const createFake = async (options: FakeOptions = {}) => {
       ...(options.warmOnCreate === undefined ? {} : { warmOnCreate: options.warmOnCreate }),
       ...(options.interval === undefined ? {} : { interval: options.interval }),
       ...(options.duration === undefined ? {} : { duration: options.duration }),
+      ...(options.minHitRate === undefined ? {} : { minHitRate: options.minHitRate }),
       ...(options.models === undefined ? {} : { models: options.models }),
     },
     location: { directory: options.location ?? "/project" },

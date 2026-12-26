@@ -44,6 +44,7 @@ export const Snapshot = Schema.Struct({
   intervalMs: Schema.Number,
   durationMs: Schema.Number,
   intervalSource: Schema.Literals(["model", "global"]),
+  minHitRate: Schema.Number,
   requestAnchorAt: Schema.optional(Schema.Number),
   pingAnchorAt: Schema.optional(Schema.Number),
   nextPingAt: Schema.optional(Schema.Number),

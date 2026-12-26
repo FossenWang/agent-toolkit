@@ -81,7 +81,7 @@ function createTrend({ current, changed, fmt }) {
     );
   }
 
-  function renderTrend(view, requests, dark, sideWidth) {
+  function renderTrend(view, requests, dark, sideWidth, minHitRate) {
     const total = requests.length;
     const win = trendWindow(total, sideWidth);
     const colors = dark ? TREND_COLORS.dark : TREND_COLORS.light;
@@ -91,7 +91,8 @@ function createTrend({ current, changed, fmt }) {
       const request = requests[i];
       const rate = Math.max(0, Math.min(1, request.hitRate));
       const selected = current.selectedRequest === i;
-      const low = rate < 0.8;
+      const threshold = typeof minHitRate === "number" ? minHitRate : 0.8;
+      const low = rate < threshold;
       const color = selected ? colors.selected : low ? colors.low : colors.bar;
       const hoverColor = low ? colors.lowHover : colors.hover;
       // 每列 7px（5px 柱 + 2px 间距），整列可悬停/点击

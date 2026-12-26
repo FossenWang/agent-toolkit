@@ -61,6 +61,7 @@ export function buildSnapshot(sessionID: string): WarmEffect<WarmSnapshot, unkno
       intervalMs: settings.intervalMs,
       durationMs: settings.durationMs,
       intervalSource: settings.intervalSource,
+      minHitRate: warm.config.minHitRate,
       ...(requestAnchorAt === undefined ? {} : { requestAnchorAt }),
       ...(pingAnchorAt === undefined ? {} : { pingAnchorAt }),
       ...(nextPingAt === undefined ? {} : { nextPingAt }),

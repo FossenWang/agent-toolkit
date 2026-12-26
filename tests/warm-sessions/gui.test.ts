@@ -151,6 +151,7 @@ const makeSnapshot = (sessionID: string, overrides: Record<string, any> = {}) =>
   model: { providerID: "anthropic", id: "claude" },
   intervalMs: 300_000,
   durationMs: 3_600_000,
+  minHitRate: 0.8,
   nextPingAt: Date.UTC(2026, 0, 2, 3, 4, 5),
   expiresAt: Date.UTC(2026, 0, 2, 4, 5, 6),
   ...overrides,
@@ -610,6 +611,23 @@ describe("warm-sessions GUI (init.js)", () => {
       const textNodes = findAll(root, (n) => n.type === "text")
       expect(textNodes.map((n) => n.props.content)).toEqual(["保温", "展开明细"])
       expect(markdownSources(root).length).toBeGreaterThan(0)
+    })
+  })
+
+  test("趋势低命中阈值使用 snapshot.minHitRate", async () => {
+    await withHarness(
+      { snapshot: makeSnapshot(SESSION.id, { minHitRate: 0.95 }) },
+      async (h) => {
+        await h.flush()
+        const root = h.renderPanel(false)
+        expect(mustByKey(root, "bar-1").props.fill).toBe("#d5d5d4")
+        expect(mustByKey(root, "bar-3").props.fill).toBe("#86bd99")
+      },
+    )
+    await withHarness({}, async (h) => {
+      await h.flush()
+      const root = h.renderPanel(false)
+      expect(mustByKey(root, "bar-1").props.fill).toBe("#86bd99")
     })
   })
 

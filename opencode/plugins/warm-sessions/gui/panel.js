@@ -131,7 +131,7 @@ function createPanel({ state, fmt }) {
             statCell("输出", fmtTokens(sums.output)),
           ]),
         ]),
-        renderTrend(view, requests, view.dark, sideWidth),
+        renderTrend(view, requests, view.dark, sideWidth, snap.minHitRate),
         ui.divider(),
         ui.col({ key: "warm-ping", w: "full", gap: 6 }, [
           sectionHead("最近 ping"),
