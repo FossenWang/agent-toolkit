@@ -1,6 +1,6 @@
 # grilling
 
-`grilling` 从 `mattpocock/skills` 分叉、由本仓库维护，归在 `talk/`。同源上游 skill 里，`grill-me`、`grill-with-docs`、`domain-modeling` 计划之后按本仓库自己的改动分叉；其余外链 skill 仍按上游安装，不转存内容。
+`grilling` 从 `mattpocock/skills` 分叉、由本仓库维护，归在 `talk/`；同源的 `domain-modeling` 也已分叉到 `repo/`。`grill-me`、`grill-with-docs` 计划之后按本仓库自己的改动分叉；其余外链 skill 仍按上游安装，不转存内容。
 
 上游这组 skill 互相调用：`grilling` 单独装能跑，但常用入口是 `grill-me` / `grill-with-docs`，而 `grill-with-docs` 又依赖 `domain-modeling`——「拷问 → 产出文档 → 收敛术语」是一条链路。
 
@@ -33,12 +33,12 @@ graph LR
 
 `npx skills` 不读 `SKILL.md` 正文，装了包装类不会自动装它调用的 skill，要连目标一起装。
 
-- `grilling` 从本仓库装（分叉版）。从上游装会被 `update` 覆盖回上游版本。
+- `grilling`、`domain-modeling` 从本仓库装（分叉版）。从上游装会被 `update` 覆盖回上游版本。
 - 其余外链 skill 从上游装。
 
 ```sh
-npx skills add ./skills -s grilling -a codex -g
-npx skills add mattpocock/skills -s grill-me -s grill-with-docs -s domain-modeling -a codex -g
+npx skills add ./skills -s grilling -s domain-modeling -a codex -g
+npx skills add mattpocock/skills -s grill-me -s grill-with-docs -a codex -g
 npx skills add mattpocock/skills -s writing-for-agents -s retro -s handoff -s wait-what -s research -s teach -a codex -g
 ```
 
@@ -56,7 +56,7 @@ npx skills add mattpocock/skills -s writing-for-agents -s retro -s handoff -s wa
 
 仓库：<https://github.com/mattpocock/skills>
 
-可用的 skill、各自说明与上游变更都以该仓库为准；目前本仓库只维护 `grilling` 这一个分叉，其余按外链安装，不转存内容。
+可用的 skill、各自说明与上游变更都以该仓库为准；本仓库的分叉与本地改动见各 skill 说明，其余按外链安装，不转存内容。
 
 ## License
 
