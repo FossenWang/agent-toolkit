@@ -10,7 +10,7 @@ const TREND_BAR_W = 5;
 const TREND_GAP = 2;
 const TREND_H = 46;
 
-function createTrend({ current, changed, fmt }) {
+function createTrend({ current, changed, fmt, dismissSelection }) {
   const { fmtPct, fmtInt, fmtLocalClock } = fmt;
 
   function trendWindow(total, sideWidth) {
@@ -166,11 +166,7 @@ function createTrend({ current, changed, fmt }) {
     const blankHandler = view.Handler((event) => {
       const key = event && event.key ? String(event.key) : "";
       if (isBlankIgnoredKey(key)) return;
-      if (current.selectedRequest !== null) {
-        current.previewRequest = current.selectedRequest;
-        current.selectedRequest = null;
-        changed.Fire();
-      }
+      dismissSelection();
     });
 
     const plot = ui.col(

@@ -41,8 +41,7 @@ module.exports = plugin.defineWindow((ctx) => {
       if (props.sessionId) state.loadSnapshot(props.sessionId, props.directory);
     },
     onClose: () => {
-      state.current.snapshot = null;
-      state.changed.Fire();
+      state.resetSnapshot();
     },
     render: (view, props) => {
       const sessionId = props.sessionId;

@@ -8,9 +8,9 @@ const { txt, sectionHead, statCell, isBlankIgnoredKey } = widgets;
 const { STATE_COLORS, stateColor } = theme;
 
 function createPanel({ state, fmt }) {
-  const { current, changed, ensureSnapshot, runAction } = state;
+  const { current, changed, ensureSnapshot, dismissSelection, runAction } = state;
   const { stopReasonLabel, fmtDateTime, phaseLabel, fmtPct, fmtTokens, fmtDuration, pingResultLabel } = fmt;
-  const { renderTrend } = createTrend({ current, changed, fmt });
+  const { renderTrend } = createTrend({ current, changed, fmt, dismissSelection });
 
   function switchControl(view, { checked, disabled, color, dark, help, onPress }) {
     const trackFill = checked
@@ -94,11 +94,7 @@ function createPanel({ state, fmt }) {
     const bodyBlankHandler = view.Handler((event) => {
       const key = event && event.key ? String(event.key) : "";
       if (isBlankIgnoredKey(key)) return;
-      if (current.selectedRequest !== null) {
-        current.previewRequest = current.selectedRequest;
-        current.selectedRequest = null;
-        changed.Fire();
-      }
+      dismissSelection();
     });
 
     const body = ui.col(

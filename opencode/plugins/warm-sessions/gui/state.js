@@ -147,6 +147,18 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
     changed.Fire();
   }
 
+  function dismissSelection() {
+    if (current.selectedRequest === null) return;
+    current.previewRequest = current.selectedRequest;
+    current.selectedRequest = null;
+    changed.Fire();
+  }
+
+  function resetSnapshot() {
+    current.snapshot = null;
+    changed.Fire();
+  }
+
   function runAction(method) {
     const sessionId = current.sessionId;
     const directory = current.directory;
@@ -208,6 +220,8 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
     loadSnapshot,
     ensureSnapshot,
     togglePanel,
+    dismissSelection,
+    resetSnapshot,
     runAction,
     connect,
   };
