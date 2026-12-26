@@ -305,6 +305,11 @@ const createHarness = (options: HarnessOptions = {}) => {
     }
   }
 
+  const startTask = () => {
+    const fn = queue.shift()
+    return fn ? fn() : undefined
+  }
+
   const view = (dark = false) => ({
     dark,
     reducedMotion: false,
@@ -353,6 +358,7 @@ const createHarness = (options: HarnessOptions = {}) => {
     copied,
     memoCalls,
     flush,
+    startTask,
     renderHeader,
     renderPanel,
     dispose,
@@ -1021,6 +1027,42 @@ describe("warm-sessions GUI (init.js)", () => {
         expect(h.toasts.error).toEqual([["关闭保温失败", "rpc down"]])
         const after = h.renderPanel(false)
         expect(mustByKey(after, "warm-switch").props.disabled).toBe(false)
+      },
+    )
+  })
+
+  test("跨会话 RPC 竞态：旧会话快照返回后不覆盖新会话状态", async () => {
+    const pending: { sessionID: string; resolve: (value: any) => void }[] = []
+    await withHarness(
+      {
+        rpc: (method, params) => {
+          if (method === "status") return Promise.resolve(ok(makeStatus(params.sessionID)))
+          if (method === "snapshot") {
+            return new Promise((resolve) => pending.push({ sessionID: params.sessionID, resolve }))
+          }
+          return Promise.resolve(ok({}))
+        },
+      },
+      async (h) => {
+        await h.startTask() // 会话 A 的 status
+        const snapA = h.startTask() // 会话 A 的 snapshot（挂起）
+        expect(pending.map((p) => p.sessionID)).toEqual([SESSION.id])
+
+        const B = { id: "ses_b", directory: "/other" }
+        h.emitRouted(B)
+        await h.startTask() // 会话 B 的 status
+        const snapB = h.startTask() // 会话 B 的 snapshot（挂起）
+        expect(pending.map((p) => p.sessionID)).toEqual([SESSION.id, B.id])
+
+        pending[1]!.resolve(ok(makeSnapshot(B.id, { hitRate: { cumulative: 0.25 } })))
+        await snapB
+        pending[0]!.resolve(ok(makeSnapshot(SESSION.id, { hitRate: { cumulative: 0.75 } })))
+        await snapA
+
+        const header = h.renderHeader(false, B.id)
+        const label = String(mustByKey(header, "warm-header").props.label)
+        expect(label).toContain("25.00%")
+        expect(label).not.toContain("75.00%")
       },
     )
   })

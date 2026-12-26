@@ -30,6 +30,8 @@ function thrownError(err) {
 
 function createState({ ctx, Server, Sessions, Layout, Toast }) {
   const changed = ctx.CreateSignal();
+  let statusSeq = 0;
+  let snapshotSeq = 0;
   const current = {
     sessionId: null,
     directory: null,
@@ -53,6 +55,7 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
 
   function loadStatus(sessionId, directory) {
     if (!sessionId) return;
+    const seq = ++statusSeq;
     task.spawn(async () => {
       let res;
       try {
@@ -60,7 +63,7 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
       } catch {
         return;
       }
-      if (!res || !res.ok || current.sessionId !== sessionId) return;
+      if (seq !== statusSeq || !res || !res.ok || current.sessionId !== sessionId) return;
       const data = unwrapRpc(res);
       if (!data || typeof data !== "object") return;
       current.button = data;
@@ -75,6 +78,7 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
       return;
     }
     current.snapshotLoading = true;
+    const seq = ++snapshotSeq;
     task.spawn(async () => {
       let res;
       let failure;
@@ -83,10 +87,7 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
       } catch (err) {
         failure = err;
       }
-      if (current.sessionId !== sessionId) {
-        current.snapshotLoading = false;
-        return;
-      }
+      if (seq !== snapshotSeq || current.sessionId !== sessionId) return;
       current.snapshotLoading = false;
       if (failure === undefined && res && res.ok) {
         const snap = unwrapRpc(res);
