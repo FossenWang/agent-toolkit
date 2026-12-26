@@ -22,6 +22,12 @@ function rpcError(res) {
   return "请求失败";
 }
 
+function thrownError(err) {
+  if (err && typeof err === "object" && typeof err.message === "string") return err.message;
+  if (err !== undefined && err !== null) return String(err);
+  return "请求失败";
+}
+
 function createState({ ctx, Server, Sessions, Layout, Toast }) {
   const changed = ctx.CreateSignal();
   const current = {
@@ -48,8 +54,13 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
   function loadStatus(sessionId, directory) {
     if (!sessionId) return;
     task.spawn(async () => {
-      const res = await Server.RpcAsync(RPC_ID, "status", { sessionID: sessionId }, { directory });
-      if (!res.ok || current.sessionId !== sessionId) return;
+      let res;
+      try {
+        res = await Server.RpcAsync(RPC_ID, "status", { sessionID: sessionId }, { directory });
+      } catch {
+        return;
+      }
+      if (!res || !res.ok || current.sessionId !== sessionId) return;
       const data = unwrapRpc(res);
       if (!data || typeof data !== "object") return;
       current.button = data;
@@ -65,13 +76,19 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
     }
     current.snapshotLoading = true;
     task.spawn(async () => {
-      const res = await Server.RpcAsync(RPC_ID, "snapshot", { sessionID: sessionId }, { directory });
+      let res;
+      let failure;
+      try {
+        res = await Server.RpcAsync(RPC_ID, "snapshot", { sessionID: sessionId }, { directory });
+      } catch (err) {
+        failure = err;
+      }
       if (current.sessionId !== sessionId) {
         current.snapshotLoading = false;
         return;
       }
       current.snapshotLoading = false;
-      if (res.ok) {
+      if (failure === undefined && res && res.ok) {
         const snap = unwrapRpc(res);
         if (snap && typeof snap === "object") {
           current.snapshot = snap;
@@ -82,7 +99,7 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
           };
         }
       } else if (!current.snapshot) {
-        current.snapshot = { error: rpcError(res) };
+        current.snapshot = { error: failure === undefined ? rpcError(res) : thrownError(failure) };
       }
       changed.Fire();
       if (current.snapshotDirty) {
@@ -136,14 +153,20 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
     current.busy = true;
     changed.Fire();
     task.spawn(async () => {
-      const res = await Server.RpcAsync(RPC_ID, method, { sessionID: sessionId }, { directory });
+      let res;
+      let failure;
+      try {
+        res = await Server.RpcAsync(RPC_ID, method, { sessionID: sessionId }, { directory });
+      } catch (err) {
+        failure = err;
+      }
       if (current.sessionId === sessionId) {
         current.busy = false;
         changed.Fire();
       }
-      if (res.ok) {
-        // 开关操作静默完成，不弹 toast
-      } else {
+      if (failure !== undefined) {
+        Toast.Error(method === "enable" ? "开启保温失败" : "关闭保温失败", thrownError(failure));
+      } else if (!res || !res.ok) {
         Toast.Error(method === "enable" ? "开启保温失败" : "关闭保温失败", rpcError(res));
       }
       if (current.sessionId === sessionId) {

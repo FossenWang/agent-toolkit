@@ -977,6 +977,54 @@ describe("warm-sessions GUI (init.js)", () => {
     }
   })
 
+  test("RPC reject：snapshot 读取失败可恢复，动作失败有 Toast 并释放 busy", async () => {
+    let failSnapshot = true
+    await withHarness(
+      {
+        rpc: (method) => {
+          if (method === "status") return ok(makeStatus(SESSION.id))
+          if (method === "snapshot") {
+            return failSnapshot ? Promise.reject(new Error("network down")) : ok(makeSnapshot(SESSION.id))
+          }
+          return ok({})
+        },
+      },
+      async (h) => {
+        await h.flush()
+        let root = h.renderPanel(false)
+        expect(markdownSources(root).some((x) => x.includes("network down"))).toBe(true)
+
+        // 失败后 snapshotLoading 已释放，onFocus 能重新发起请求并恢复内容
+        failSnapshot = false
+        const before = h.rpcCalls.length
+        h.panel.onFocus({ sessionId: SESSION.id, directory: SESSION.directory })
+        await h.flush()
+        expect(h.rpcCalls.length).toBeGreaterThan(before)
+        root = h.renderPanel(false)
+        expect(byKey(root, "warm-trend")).toBeDefined()
+      },
+    )
+
+    await withHarness(
+      {
+        rpc: (method) => {
+          if (method === "status") return ok(makeStatus(SESSION.id))
+          if (method === "snapshot") return ok(makeSnapshot(SESSION.id))
+          return Promise.reject(new Error("rpc down"))
+        },
+      },
+      async (h) => {
+        await h.flush()
+        const root = h.renderPanel(false)
+        mustByKey(root, "warm-switch").props.onPress()
+        await h.flush()
+        expect(h.toasts.error).toEqual([["关闭保温失败", "rpc down"]])
+        const after = h.renderPanel(false)
+        expect(mustByKey(after, "warm-switch").props.disabled).toBe(false)
+      },
+    )
+  })
+
   test("Connected 重连与 RoutedChanged 切会话会重新拉取数据", async () => {
     await withHarness({}, async (h) => {
       await h.flush()
