@@ -115,6 +115,7 @@ description: 做什么；何时使用；覆盖哪些触发关键词。不超过 
 ## 7. 本仓库约定
 
 - 编写或修改 skill 前按本文；安装与分发按 [npx-skills-cli.md](npx-skills-cli.md)。
+- 说明文档与 ADR 的通用写法见 [文档与 ADR 写法](../writing-docs.md)。
 - 说明文档用中文写在 `docs/skills/<分类>/<name>.md`；`SKILL.md` 的语言按该 skill 自己的约定，不随 docs，并保持单语。
 - 分叉 skill 记录来源仓库、分叉 commit 和许可证；不主动跟随来源更新。
 - 需要多语言版本时，同一 skill 按语言拆成独立目录分发；目录格式待定。

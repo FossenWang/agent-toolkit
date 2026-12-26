@@ -20,3 +20,4 @@
 - 正文会替换 OpenCode 默认基础 prompt，并跳过模型专用 overlay；harness 协议、环境、AGENTS.md、skills 等动态 instructions 仍需按需处理。
 - 权限与 build 保持一致：不写 `permissions`，沿用默认与全局权限链。
 - 安装与行为说明写在各自的 agent 文档里。
+- 文档职责与 ADR 写法见 [文档与 ADR 写法](../../writing-docs.md)。
