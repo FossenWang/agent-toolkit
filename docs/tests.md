@@ -84,35 +84,7 @@ bats 的查找顺序：`BATS_BIN` → `node_modules/.bin/bats` → `npx bats@1.1
 
 ## GUI 插件测试（warm-sessions）
 
-Desktop GUI 插件（`init.js`）有两层自动化验证，不能替代真机视觉检查，但能提前抓逻辑和渲染结构问题：
-
-### mock host 单测
-
-`tests/warm-sessions/gui.test.ts` 只 mock 宿主边界，真实执行 `init.js`：
-
-- `@opencode/plugin`：只提供 `defineWindow(cb)` 捕获回调；
-- `@opencode/ui`：`ui.*` 返回可检查的普通节点对象 `{ type, props, children }`，不模拟布局和绘制；
-- `ctx` / 服务：`CreateSignal`、`Server.RpcAsync` / 事件、`Sessions`、`Layout.SideWidth()`、`Toast`、`I18n`、`System.UtcOffset` / `CopyText` 用 fake 实现；
-- `view`：`Memo` 直接执行 build，`Handler` 返回原函数；`task.spawn` 用可控队列 flush。
-
-适合断言：注册信息、入口环几何/颜色、面板节点结构（如 row 内最多一个 markdown）、明细卡片展开/锁定/解锁/收起状态机、滑条 `fx`、RPC 调用与本地时间。不适合断言真实排版、字体、hover 命中和 tooltip。
-
-```sh
-bun test tests/warm-sessions/gui.test.ts
-```
-
-### Web 无头冒烟
-
-Web/PWA 与 Desktop 共用 Rune UI 渲染引擎（wasm32 版本），可以连真实 server 做接近真机的冒烟：
-
-1. 脚本 `local/scripts/warm-web-smoke.py` 使用 Playwright persistent context，profile 固定在 `local/web-smoke/profile`，常驻保存 Settings › Layout = Sidebar、插件信任状态和主题；
-2. 首次或登录过期时用 `opencode pair` 取一次性配对链接（临时凭据，只在脚本内存中使用，不写入仓库或日志）；
-3. 脚本打开 Web UI，在 Settings 里确保 Layout = Sidebar，再从侧边栏会话列表打开有 warm-sessions 状态的实际会话；
-4. 首次连接后刷新一次，等插件信任弹窗并允许 `Warm Sessions`；
-5. 检查 header 保温面板入口、面板内容、趋势柱、明细卡片交互与复制；
-6. 截图和 `results.json` 放 `local/web-smoke/shots/`（`local/` 不入库）。
-
-注意：Rune Web 是 canvas 渲染，文本选择/复制走应用内部选区而不是 DOM selection；`?theme=dark` 不会切换主题，深色要走 Settings → Appearance。当前会话打开时 `?settings` 需先回 Home 再进入。
+warm-sessions 的 GUI mock host 单测与 Web 无头冒烟方法见 [warm-sessions/verification-guide.md](opencode/plugins/warm-sessions/verification-guide.md)。
 
 ## 新增套件
 
