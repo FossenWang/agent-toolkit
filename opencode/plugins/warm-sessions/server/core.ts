@@ -8,8 +8,6 @@ import type { SessionInfo } from "./session/api.ts"
 import type { WarmSession } from "./session/state.ts"
 import type { ModelRef } from "./warmth.ts"
 
-const DONE: Fiber.Fiber<void> = Effect.runSync(Effect.forkDetach(Effect.void, { startImmediately: true }))
-
 export type SessionQueue = {
   id: string
   events: Queue.Queue<Event, Cause.Done>
@@ -38,12 +36,15 @@ export class WarmCore {
   dispatch: (event: Event) => WarmEffect<void>
   /** warm-sessions RPC 注册句柄；用于推送 changed 事件。 */
   rpc?: RpcRegistration<typeof WarmRpc>
+  /** 已完成的占位 ping fiber；创建核心时生成，不依赖模块加载。 */
+  idlePing: Fiber.Fiber<void>
 
   constructor(ctx: Plugin.Context, queueScope: Scope.Scope, dispatch: (event: Event) => WarmEffect<void>) {
     this.ctx = ctx
     this.config = readConfig(ctx.options)
     this.queueScope = queueScope
     this.dispatch = dispatch
+    this.idlePing = Effect.runSync(Effect.forkDetach(Effect.void, { startImmediately: true }))
   }
 
   sameLocation(info: SessionInfo): boolean {
@@ -77,7 +78,7 @@ export class WarmCore {
       if (warm.draining) return yield* Effect.fail(new Error("实例已关闭"))
 
       const events = yield* Queue.unbounded<Event, Cause.Done>()
-      const queue: SessionQueue = { id: sessionId, events, worker: undefined as never, ping: DONE, pingId: undefined }
+      const queue: SessionQueue = { id: sessionId, events, worker: undefined as never, ping: warm.idlePing, pingId: undefined }
       queue.worker = yield* runQueueWorker(queue).pipe(Effect.forkIn(warm.queueScope))
       warm.queues.set(sessionId, queue)
       return queue
