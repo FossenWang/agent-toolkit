@@ -1167,6 +1167,7 @@ describe("warm-sessions GUI (init.js)", () => {
       expect(wide.endsWith(":400")).toBe(true)
 
       h.emitServerEvent("rpc.warm-sessions.changed", { data: { sessionID: SESSION.id, phase: "stopped" } })
+      await h.flush()
       h.memoCalls.length = 0
       h.renderPanel(false)
       const changedVersion = h.memoCalls.find((c) => c.key === "warm-panel")!.version
@@ -1225,6 +1226,26 @@ describe("warm-sessions GUI (init.js)", () => {
       h.panel.onFocus({ sessionId: SESSION.id, directory: SESSION.directory })
       await h.flush()
       expect(headerVersion()).not.toBe(before)
+    })
+  })
+
+  test("status 响应只影响 header，不触发面板刷新", async () => {
+    await withHarness({ panelState: "hidden" }, async (h) => {
+      await h.flush()
+      const panelVersion = () => {
+        h.memoCalls.length = 0
+        h.renderPanel(false)
+        return h.memoCalls.find((c) => c.key === "warm-panel")!.version
+      }
+      panelVersion()
+      await h.flush()
+      const before = panelVersion()
+      h.setStatusData(makeStatus(SESSION.id, { phase: "stopped", cumHitRate: 0.8 }))
+      h.emitConnected(true)
+      await h.flush()
+      expect(panelVersion()).toBe(before)
+      const header = h.renderHeader(false)
+      expect(mustByKey(header, "warm-header").props.label).toContain("80.00%")
     })
   })
 

@@ -79,7 +79,6 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
       const data = unwrapRpc(res);
       if (!data || typeof data !== "object") return;
       setButton(data);
-      changed.Fire();
     });
   }
 
@@ -114,10 +113,11 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
       } else if (!current.snapshot) {
         current.snapshot = { error: failure === undefined ? rpcError(res) : thrownError(failure) };
       }
-      changed.Fire();
       if (current.snapshotDirty) {
         current.snapshotDirty = false;
         loadSnapshot(sessionId, directory);
+      } else {
+        changed.Fire();
       }
     });
   }
@@ -212,7 +212,6 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
         phase: data.phase,
         ...(data.cumHitRate === undefined ? {} : { cumHitRate: data.cumHitRate }),
       });
-      changed.Fire();
       if (panelVisible(current.sessionId)) loadSnapshot(current.sessionId, current.directory);
     });
 
