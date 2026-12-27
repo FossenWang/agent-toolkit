@@ -1989,6 +1989,14 @@ describe("warm-sessions", () => {
     await run(warm.drainQueues())
   })
 
+  test("cleanup 关闭队列子 scope，不泄漏", async () => {
+    await withFake({ messages: [] }, async (fake) => {
+      const queueScope = fake.warm.queueScope
+      await fake.cleanup()
+      expect(queueScope.state._tag).toBe("Closed")
+    })
+  })
+
   test("drain 唤醒空队列并回收", async () => {
     const { warm, run } = createQueueWarm()
     const queue = await run(warm.ensureQueue("s1"))

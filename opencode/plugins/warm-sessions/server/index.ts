@@ -23,7 +23,8 @@ export const setup = (
   onInstance?: (warmPlugin: WarmPlugin) => void,
 ): Effect.Effect<void, never, Scope.Scope> =>
   Effect.gen(function* () {
-    const warm = new WarmCore(ctx, yield* Scope.make(), handleEvent)
+    const queueScope = yield* Scope.fork(yield* Effect.scope)
+    const warm = new WarmCore(ctx, queueScope, handleEvent)
     const warmPlugin = new WarmPlugin(warm)
     onInstance?.(warmPlugin)
 
