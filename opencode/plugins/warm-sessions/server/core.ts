@@ -21,23 +21,23 @@ export type SessionQueue = {
 
 /** 底层共享运行态：会话表、每会话队列、事件入口、配置与上下文。 */
 export class WarmCore {
-  ctx: Plugin.Context
-  config: WarmConfig
+  readonly ctx: Plugin.Context
+  readonly config: WarmConfig
   sessions = new Map<string, WarmSession>()
   /** sessionID -> 队列；队列由本实例持有，生命周期独立于 WarmSession。 */
   queues = new Map<string, SessionQueue>()
   /** setup 期间的事件，restore 后统一入队；undefined 表示 setup 已完成。 */
   pending?: Event[] = []
   /** 已在 drain：停止接收新命令/事件，等在途工作。 */
-  draining = false
+  private drainingState = false
   /** 队列 worker 的宿主 scope；worker 在队列结束后自行退出。 */
-  queueScope: Scope.Scope
+  readonly queueScope: Scope.Scope
   /** 队列事件分发；由 setup 注入，core 不依赖 handler 聚合。 */
   dispatch: (event: Event) => WarmEffect<void>
   /** warm-sessions RPC 注册句柄；用于推送 changed 事件。 */
   rpc?: RpcRegistration<typeof WarmRpc>
   /** 已完成的占位 ping fiber；创建核心时生成，不依赖模块加载。 */
-  idlePing: Fiber.Fiber<void>
+  readonly idlePing: Fiber.Fiber<void>
 
   constructor(ctx: Plugin.Context, queueScope: Scope.Scope, dispatch: (event: Event) => WarmEffect<void>) {
     this.ctx = ctx
@@ -45,6 +45,10 @@ export class WarmCore {
     this.queueScope = queueScope
     this.dispatch = dispatch
     this.idlePing = Effect.runSync(Effect.forkDetach(Effect.void, { startImmediately: true }))
+  }
+
+  get draining(): boolean {
+    return this.drainingState
   }
 
   sameLocation(info: SessionInfo): boolean {
@@ -124,7 +128,7 @@ export class WarmCore {
 
   /** 进入关闭/接管状态：停止接收新命令与新队列。 */
   beginDrain(): void {
-    this.draining = true
+    this.drainingState = true
   }
 
   /** 队列已排空后的收尾：清空会话表与 setup 缓冲。 */
