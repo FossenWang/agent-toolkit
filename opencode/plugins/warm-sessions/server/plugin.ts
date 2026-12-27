@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto"
-import { Deferred, Effect, Fiber, Scope } from "effect"
+import { Deferred, Effect, Fiber, type Scope } from "effect"
 import { logInfo } from "./log.ts"
 import { clearTimer } from "./timer.ts"
-import { WarmCore, type WarmCoreService, type WarmEffect } from "./core.ts"
+import type { WarmCore, WarmCoreService, WarmEffect } from "./core.ts"
 
 /** 对外注册与生命周期：实例标识、命令/订阅句柄、交接与关闭。 */
 export class WarmPlugin {

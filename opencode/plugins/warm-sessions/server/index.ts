@@ -44,6 +44,14 @@ export const setup = (
 function* activateFlow(warmPlugin: WarmPlugin) {
   const warm = warmPlugin.core
 
+  const failRpc = <E>(
+    context: { error: (type: "failed", message: string, data: { message: string }) => E },
+    error: unknown,
+  ) => {
+    const message = error instanceof Error ? error.message : String(error)
+    return Effect.fail(context.error("failed", message, { message }))
+  }
+
   const executeIntent = (sessionID: string, payload: IntentPayload) =>
     runIntent(sessionID, payload).pipe(Effect.provideService(WarmCoreService, warm))
   const executeDirect = (effect: WarmEffect<void, unknown>) =>
@@ -54,36 +62,24 @@ function* activateFlow(warmPlugin: WarmPlugin) {
       status: ({ sessionID }, context) =>
         buttonStateOf(sessionID).pipe(
           Effect.provideService(WarmCoreService, warm),
-          Effect.catch((error) => {
-            const message = error instanceof Error ? error.message : String(error)
-            return Effect.fail(context.error("failed", message, { message }))
-          }),
+          Effect.catch((error) => failRpc(context, error)),
         ),
       snapshot: ({ sessionID }, context) =>
         buildSnapshot(sessionID).pipe(
           Effect.provideService(WarmCoreService, warm),
-          Effect.catch((error) => {
-            const message = error instanceof Error ? error.message : String(error)
-            return Effect.fail(context.error("failed", message, { message }))
-          }),
+          Effect.catch((error) => failRpc(context, error)),
         ),
       enable: ({ sessionID }, context) =>
         runIntent(sessionID, { type: "intent.enable" }).pipe(
           Effect.provideService(WarmCoreService, warm),
           Effect.as({}),
-          Effect.catch((error) => {
-            const message = error instanceof Error ? error.message : String(error)
-            return Effect.fail(context.error("failed", message, { message }))
-          }),
+          Effect.catch((error) => failRpc(context, error)),
         ),
       disable: ({ sessionID }, context) =>
         runIntent(sessionID, { type: "intent.disable" }).pipe(
           Effect.provideService(WarmCoreService, warm),
           Effect.as({}),
-          Effect.catch((error) => {
-            const message = error instanceof Error ? error.message : String(error)
-            return Effect.fail(context.error("failed", message, { message }))
-          }),
+          Effect.catch((error) => failRpc(context, error)),
         ),
     })
     .pipe(Effect.orDie)
