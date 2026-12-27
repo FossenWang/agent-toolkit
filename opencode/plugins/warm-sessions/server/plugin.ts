@@ -116,7 +116,7 @@ export function takeOverInstances(records: InstanceRecord[]): Effect.Effect<void
 export function runTakeOver(warmPlugin: WarmPlugin): WarmEffect<void> {
   return Effect.gen(function* () {
     const warm = warmPlugin.core
-    warm.draining = true
+    warm.beginDrain()
     yield* Effect.forEach([...warm.queues.values()], clearTimer, { discard: true })
     yield* logInfo("takeover", { sessions: warm.sessions.size })
     yield* drain(warmPlugin)
@@ -127,7 +127,7 @@ export function runTakeOver(warmPlugin: WarmPlugin): WarmEffect<void> {
 export function runDrain(warmPlugin: WarmPlugin): WarmEffect<void> {
   return Effect.gen(function* () {
     const warm = warmPlugin.core
-    warm.draining = true
+    warm.beginDrain()
     const dispose = warmPlugin.commandDispose
     warmPlugin.commandDispose = undefined
     if (dispose !== undefined) yield* dispose.pipe(Effect.catchCause(() => Effect.void))
@@ -136,8 +136,7 @@ export function runDrain(warmPlugin: WarmPlugin): WarmEffect<void> {
 
     yield* warm.drainQueues()
 
-    warm.sessions.clear()
-    warm.pending = undefined
+    warm.finishDrain()
     unregisterInstance(warmPlugin.id)
     yield* logInfo("drain_done")
   })

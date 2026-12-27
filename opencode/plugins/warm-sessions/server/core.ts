@@ -122,11 +122,22 @@ export class WarmCore {
     return (payload) => this.emit({ ...scope, ...payload })
   }
 
+  /** 进入关闭/接管状态：停止接收新命令与新队列。 */
+  beginDrain(): void {
+    this.draining = true
+  }
+
+  /** 队列已排空后的收尾：清空会话表与 setup 缓冲。 */
+  finishDrain(): void {
+    this.sessions.clear()
+    this.pending = undefined
+  }
+
   /** 唤醒空队列并等待所有 worker 排空；用于 takeover 和 cleanup。 */
   drainQueues(): WarmEffect<void> {
     const warm = this
     return Effect.gen(function* () {
-      warm.draining = true
+      warm.beginDrain()
       yield* warm.signalQueues()
 
       while (warm.queues.size > 0) {
