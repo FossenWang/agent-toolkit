@@ -47,10 +47,7 @@ export function buildSnapshot(sessionID: string): WarmEffect<WarmSnapshot, unkno
     const nextPingAt = phase === "scheduled" ? warm.queues.get(sessionID)?.timer?.at : undefined
     const expiresAt = requestAnchorAt === undefined ? undefined : requestAnchorAt + settings.durationMs
     const messages = yield* warm.ctx.session.context({ sessionID: sid(sessionID) })
-    const hit =
-      state !== undefined
-        ? { hitRate: state.hitRate, readSum: state.hitRateReadSum, totalSum: state.hitRateTotalSum }
-        : computeHitRate(messages)
+    const cumHitRate = state !== undefined ? state.cumHitRate : computeHitRate(messages).cumHitRate
     const requests = computeRequests(messages)
     return {
       sessionID,
@@ -67,7 +64,7 @@ export function buildSnapshot(sessionID: string): WarmEffect<WarmSnapshot, unkno
       ...(nextPingAt === undefined ? {} : { nextPingAt }),
       ...(expiresAt === undefined ? {} : { expiresAt }),
       missStreak: state?.missStreak ?? 0,
-      ...(hit.hitRate === undefined ? {} : { hitRate: hit.hitRate }),
+      ...(cumHitRate === undefined ? {} : { cumHitRate }),
       ...(state?.lastPing === undefined ? {} : { lastPing: state.lastPing }),
       requests,
     }
@@ -89,14 +86,14 @@ export function buttonStateOf(sessionID: string): WarmEffect<WarmButtonState, un
       return {
         sessionID,
         phase,
-        ...(state.hitRate === undefined ? {} : { hitRate: state.hitRate }),
+        ...(state.cumHitRate === undefined ? {} : { cumHitRate: state.cumHitRate }),
       }
     }
     const hit = computeHitRate(yield* warm.ctx.session.context({ sessionID: sid(sessionID) }))
     return {
       sessionID,
       phase: "off",
-      ...(hit.hitRate === undefined ? {} : { hitRate: hit.hitRate }),
+      ...(hit.cumHitRate === undefined ? {} : { cumHitRate: hit.cumHitRate }),
     }
   })
 }

@@ -137,14 +137,14 @@ const makeRequests = (count: number, baseAt = Date.UTC(2026, 0, 2, 3, 4, 5)) => 
 const makeStatus = (sessionID: string, overrides: Record<string, any> = {}) => ({
   sessionID,
   phase: "scheduled",
-  hitRate: { cumulative: 0.5 },
+  cumHitRate: 0.5,
   ...overrides,
 })
 
 const makeSnapshot = (sessionID: string, overrides: Record<string, any> = {}) => ({
   sessionID,
   phase: "scheduled",
-  hitRate: { cumulative: 0.5 },
+  cumHitRate: 0.5,
   requests: makeRequests(4),
   lastPing: { result: "warm", hitRate: 0.9, durationMs: 1234 },
   stopReason: undefined,
@@ -208,7 +208,6 @@ const createHarness = (options: HarnessOptions = {}) => {
   const panels: any[] = []
   const commands: any[] = []
   const memoCalls: { key: string; version: string }[] = []
-  let signalVersion = 0
 
   const services: Record<string, any> = {
     Server: {
@@ -273,12 +272,15 @@ const createHarness = (options: HarnessOptions = {}) => {
   if (options.i18nDate === null) services.I18n = null
 
   const ctx = {
-    CreateSignal: () => ({
-      Fire: () => {
-        signalVersion += 1
-      },
-      Version: () => signalVersion,
-    }),
+    CreateSignal: () => {
+      let version = 0
+      return {
+        Fire: () => {
+          version += 1
+        },
+        Version: () => version,
+      }
+    },
     GetService: (name: string) => {
       if (!(name in services)) throw new Error(`unknown service: ${name}`)
       return services[name]
@@ -513,7 +515,7 @@ describe("warm-sessions GUI (init.js)", () => {
     for (const c of cases) {
       const status = makeStatus(SESSION.id, {
         phase: c.phase,
-        hitRate: { cumulative: 0.5 },
+        cumHitRate: 0.5,
       })
       // 只看 status 带来的入口状态，避免可见面板的 snapshot 回写 button
       await withHarness({ status, panelState: "hidden" }, async (h) => {
@@ -656,7 +658,7 @@ describe("warm-sessions GUI (init.js)", () => {
     const snapshot = makeSnapshot(SESSION.id, {
       phase: "stopped",
       stopReason: "expired",
-      hitRate: { cumulative: 0.25 },
+      cumHitRate: 0.25,
     })
     await withHarness({ snapshot }, async (h) => {
       await h.flush()
@@ -888,7 +890,7 @@ describe("warm-sessions GUI (init.js)", () => {
 
   test("changed 事件更新入口命中率与状态标签", async () => {
     // hidden 面板，避免事件后立即重载 snapshot 覆盖 event 带来的 button
-    const status = makeStatus(SESSION.id, { phase: "off", hitRate: { cumulative: 0.1 } })
+    const status = makeStatus(SESSION.id, { phase: "off", cumHitRate: 0.1 })
     await withHarness({ status, panelState: "hidden" }, async (h) => {
       await h.flush()
       let header = h.renderHeader(false)
@@ -899,7 +901,7 @@ describe("warm-sessions GUI (init.js)", () => {
         data: {
           sessionID: SESSION.id,
           phase: "scheduled",
-          hitRate: { cumulative: 0.75 },
+          cumHitRate: 0.75,
         },
       })
       header = h.renderHeader(false)
@@ -1072,9 +1074,9 @@ describe("warm-sessions GUI (init.js)", () => {
         const snapB = h.startTask() // 会话 B 的 snapshot（挂起）
         expect(pending.map((p) => p.sessionID)).toEqual([SESSION.id, B.id])
 
-        pending[1]!.resolve(ok(makeSnapshot(B.id, { hitRate: { cumulative: 0.25 } })))
+        pending[1]!.resolve(ok(makeSnapshot(B.id, { cumHitRate: 0.25 })))
         await snapB
-        pending[0]!.resolve(ok(makeSnapshot(SESSION.id, { hitRate: { cumulative: 0.75 } })))
+        pending[0]!.resolve(ok(makeSnapshot(SESSION.id, { cumHitRate: 0.75 })))
         await snapA
 
         const header = h.renderHeader(false, B.id)
@@ -1174,6 +1176,55 @@ describe("warm-sessions GUI (init.js)", () => {
       h.renderHeader(true)
       const darkMemo = h.memoCalls.find((c) => c.key === "warm-header-icon")!.version
       expect(darkMemo).toContain(":true")
+    })
+  })
+
+  test("趋势悬停与选中只触发面板信号，不重建 header", async () => {
+    await withHarness({}, async (h) => {
+      await h.flush()
+      let root = h.renderPanel(false)
+      mustByKey(root, "warm-detail-toggle").props.onPress()
+      root = h.renderPanel(false)
+
+      h.memoCalls.length = 0
+      h.renderHeader(false)
+      const before = h.memoCalls.find((c) => c.key === "warm-header-icon")!.version
+
+      mustByKey(root, "bar-cell-2").props.onHover({ entered: true })
+      mustByKey(root, "bar-cell-1").props.onPress()
+      h.memoCalls.length = 0
+      h.renderHeader(false)
+      expect(h.memoCalls.find((c) => c.key === "warm-header-icon")!.version).toBe(before)
+
+      h.emitServerEvent("rpc.warm-sessions.changed", { data: { sessionID: SESSION.id, phase: "stopped" } })
+      h.memoCalls.length = 0
+      h.renderHeader(false)
+      expect(h.memoCalls.find((c) => c.key === "warm-header-icon")!.version).not.toBe(before)
+    })
+  })
+
+  test("header 只在展示字段变化时刷新：重复返回不触发", async () => {
+    await withHarness({}, async (h) => {
+      await h.flush()
+      const headerVersion = () => {
+        h.memoCalls.length = 0
+        h.renderHeader(false)
+        return h.memoCalls.find((c) => c.key === "warm-header-icon")!.version
+      }
+      const before = headerVersion()
+
+      h.panel.onFocus({ sessionId: SESSION.id, directory: SESSION.directory })
+      await h.flush()
+      expect(headerVersion()).toBe(before)
+
+      h.emitConnected(true)
+      await h.flush()
+      expect(headerVersion()).toBe(before)
+
+      h.setSnapshotData(makeSnapshot(SESSION.id, { cumHitRate: 0.9 }))
+      h.panel.onFocus({ sessionId: SESSION.id, directory: SESSION.directory })
+      await h.flush()
+      expect(headerVersion()).not.toBe(before)
     })
   })
 

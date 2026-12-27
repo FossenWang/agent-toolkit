@@ -2217,8 +2217,7 @@ describe("warm-sessions", () => {
           pingAnchorAt: created,
           missStreak: 0,
         })
-        expect(snap.hitRate?.latest).toBeCloseTo(1000 / 1101)
-        expect(snap.hitRate?.cumulative).toBeCloseTo(1000 / 1101)
+        expect(snap.cumHitRate).toBeCloseTo(1000 / 1101)
         expect(snap.nextPingAt).toBeUndefined()
         expect(snap.lastPing).toBeUndefined()
       },
@@ -2287,10 +2286,10 @@ describe("warm-sessions", () => {
       expect(snap.lastPing?.missStreak).toBe(0)
       const change = fake.rpcEmits.find((e) => e.name === "changed" && e.data.sessionID === sessionID)
       expect(change?.data.phase).toBe("scheduled")
-      expect(change?.data.hitRate?.latest).toBeCloseTo(1000 / 1101)
+      expect(change?.data.cumHitRate).toBeCloseTo(1000 / 1101)
       const status = await fake.rpcCall("status")
       expect(status.phase).toBe("scheduled")
-      expect(status.hitRate?.latest).toBeCloseTo(1000 / 1101)
+      expect(status.cumHitRate).toBeCloseTo(1000 / 1101)
     })
   })
 

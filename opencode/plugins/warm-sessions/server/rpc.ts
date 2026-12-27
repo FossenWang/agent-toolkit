@@ -7,11 +7,6 @@ const Model = Schema.Struct({
   variant: Schema.optional(Schema.String),
 })
 
-const HitRate = Schema.Struct({
-  latest: Schema.optional(Schema.Number),
-  cumulative: Schema.optional(Schema.Number),
-})
-
 const LastPing = Schema.Struct({
   at: Schema.Number,
   result: Schema.Literals(["warm", "no_request", "cache_miss", "failed"]),
@@ -50,7 +45,7 @@ export const Snapshot = Schema.Struct({
   nextPingAt: Schema.optional(Schema.Number),
   expiresAt: Schema.optional(Schema.Number),
   missStreak: Schema.Number,
-  hitRate: Schema.optional(HitRate),
+  cumHitRate: Schema.optional(Schema.Number),
   lastPing: Schema.optional(LastPing),
   requests: Schema.Array(RequestSummary),
 })
@@ -60,7 +55,7 @@ export type Snapshot = typeof Snapshot.Type
 export const ButtonState = Schema.Struct({
   sessionID: Schema.String,
   phase: Schema.Literals(["off", "scheduled", "stopped"]),
-  hitRate: Schema.optional(HitRate),
+  cumHitRate: Schema.optional(Schema.Number),
 })
 
 export type ButtonState = typeof ButtonState.Type

@@ -71,7 +71,7 @@ function createPanel({ state, fmt }) {
 
     const phase = snap.phase;
     const scheduled = phase === "scheduled";
-    const rate = snap.hitRate ? snap.hitRate.cumulative : undefined;
+    const rate = snap.cumHitRate !== undefined ? snap.cumHitRate : undefined;
     const requests = Array.isArray(snap.requests) ? snap.requests : [];
     const sums = requests.reduce(
       (acc, request) => {

@@ -1,7 +1,6 @@
 import {
   isModelRef,
   pingEvidenceOf,
-  type HitRate,
   type ModelRef,
   type PingSummary,
   type StopReason,
@@ -34,8 +33,8 @@ export type SessionState = {
   stopReason?: StopReason
   /** 最近一次 ping 结果摘要；仅内存，不持久化。 */
   lastPing?: PingSummary
-  /** 当前 context 的命中率摘要；仅内存，不持久化。 */
-  hitRate?: HitRate
+  /** 当前 context 的累计命中率；仅内存，不持久化。 */
+  cumHitRate?: number
   /** 当前 context 命中率累计分子/分母；仅内存，用于增量更新。 */
   hitRateReadSum: number
   hitRateTotalSum: number
@@ -56,7 +55,7 @@ export type RequestAnchors = Pick<
   SessionState,
   "requestAnchorAt" | "requestAnchorModel" | "lastRequestAt" | "lastRequestModel" | "requestStreaming"
 > & {
-  hitRate?: HitRate
+  cumHitRate?: number
   hitRateReadSum?: number
   hitRateTotalSum?: number
 }
@@ -75,7 +74,7 @@ export function stateOf(stored: StoredState, anchors: RequestAnchors): SessionSt
     stopped: false,
     stopReason: undefined,
     lastPing: undefined,
-    hitRate: anchors.hitRate,
+    cumHitRate: anchors.cumHitRate,
     hitRateReadSum: anchors.hitRateReadSum ?? 0,
     hitRateTotalSum: anchors.hitRateTotalSum ?? 0,
   }

@@ -30,6 +30,7 @@ function thrownError(err) {
 
 function createState({ ctx, Server, Sessions, Layout, Toast }) {
   const changed = ctx.CreateSignal();
+  const headerChanged = ctx.CreateSignal();
   let statusSeq = 0;
   let snapshotSeq = 0;
   const current = {
@@ -46,6 +47,17 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
     selectedRequest: null,
     detailExpanded: false,
   };
+
+  function sameHeaderButton(left, right) {
+    if (left == null || right == null) return left === right;
+    return left.phase === right.phase && left.cumHitRate === right.cumHitRate;
+  }
+
+  function setButton(button) {
+    if (sameHeaderButton(current.button, button)) return;
+    current.button = button;
+    headerChanged.Fire();
+  }
 
   function panelVisible(sessionId) {
     if (!sessionId) return false;
@@ -66,7 +78,7 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
       if (seq !== statusSeq || !res || !res.ok || current.sessionId !== sessionId) return;
       const data = unwrapRpc(res);
       if (!data || typeof data !== "object") return;
-      current.button = data;
+      setButton(data);
       changed.Fire();
     });
   }
@@ -93,11 +105,11 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
         const snap = unwrapRpc(res);
         if (snap && typeof snap === "object") {
           current.snapshot = snap;
-          current.button = {
+          setButton({
             sessionID: snap.sessionID,
             phase: snap.phase,
-            ...(snap.hitRate === undefined ? {} : { hitRate: snap.hitRate }),
-          };
+            ...(snap.cumHitRate === undefined ? {} : { cumHitRate: snap.cumHitRate }),
+          });
         }
       } else if (!current.snapshot) {
         current.snapshot = { error: failure === undefined ? rpcError(res) : thrownError(failure) };
@@ -135,6 +147,7 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
     current.selectedRequest = null;
     current.detailExpanded = false;
     changed.Fire();
+    headerChanged.Fire();
     if (!sessionId) return;
     loadStatus(sessionId, directory);
     if (panelVisible(sessionId)) loadSnapshot(sessionId, directory);
@@ -194,11 +207,11 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
       const raw = event && event.data;
       const data = raw && (raw.sessionID ? raw : raw.data);
       if (!data || data.sessionID !== current.sessionId) return;
-      current.button = {
+      setButton({
         sessionID: data.sessionID,
         phase: data.phase,
-        ...(data.hitRate === undefined ? {} : { hitRate: data.hitRate }),
-      };
+        ...(data.cumHitRate === undefined ? {} : { cumHitRate: data.cumHitRate }),
+      });
       changed.Fire();
       if (panelVisible(current.sessionId)) loadSnapshot(current.sessionId, current.directory);
     });
@@ -216,6 +229,7 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
 
   return {
     changed,
+    headerChanged,
     current,
     loadSnapshot,
     ensureSnapshot,

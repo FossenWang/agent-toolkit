@@ -18,7 +18,7 @@ export function readRequestAnchors(sessionID: string, model: ModelRef | undefine
     const hit = computeHitRate(messages)
     const withHitRate = (anchors: RequestAnchors): RequestAnchors => ({
       ...anchors,
-      ...(hit.hitRate === undefined ? {} : { hitRate: hit.hitRate }),
+      ...(hit.cumHitRate === undefined ? {} : { cumHitRate: hit.cumHitRate }),
       hitRateReadSum: hit.readSum,
       hitRateTotalSum: hit.totalSum,
     })
@@ -137,10 +137,7 @@ export function onStepEnded(event: EventOf<"step.ended">): WarmEffect<void> {
     const state = session.state
     state.hitRateReadSum += event.usage.cache.read
     state.hitRateTotalSum += total
-    state.hitRate = {
-      latest: event.usage.cache.read / total,
-      cumulative: state.hitRateReadSum / state.hitRateTotalSum,
-    }
+    state.cumHitRate = state.hitRateReadSum / state.hitRateTotalSum
   })
 }
 export function onStepFailed(event: EventOf<"step.failed">): WarmEffect<void> {
@@ -171,7 +168,7 @@ export function onCompactionStarted(event: EventOf<"compaction.started">): WarmE
     if (session === undefined) return
     yield* stop(session, "compacted", event.at)
     dropEvidence(session)
-    session.state.hitRate = undefined
+    session.state.cumHitRate = undefined
     session.state.hitRateReadSum = 0
     session.state.hitRateTotalSum = 0
     yield* syncTitle(session)

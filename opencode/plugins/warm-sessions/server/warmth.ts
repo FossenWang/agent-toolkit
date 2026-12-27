@@ -32,11 +32,6 @@ export type PingSummary = {
   error?: string
 }
 
-export type HitRate = {
-  latest?: number
-  cumulative?: number
-}
-
 export const isModelRef = (value: unknown): value is ModelRef => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false
   const record = value as Record<string, unknown>
@@ -55,29 +50,23 @@ export const pingEvidenceOf = (state: { pingAnchorAt?: number; pingModel?: Model
 export const usageTotal = (usage: TokenUsageInfo): number =>
   usage.input + usage.cache.read + usage.cache.write
 
-/** 当前 context 的命中率摘要：最近一条有效 assistant 消息 + 全部有效 assistant 消息累计。 */
+/** 当前 context 全部有效 assistant 消息的累计命中率。 */
 export function computeHitRate(messages: readonly ContextMessage[]): {
-  hitRate?: HitRate
+  cumHitRate?: number
   readSum: number
   totalSum: number
 } {
-  let latest: number | undefined
   let readSum = 0
   let totalSum = 0
   for (const message of messages) {
     if (message.type !== "assistant" || message.tokens == null) continue
     const total = usageTotal(message.tokens)
     if (total <= 0) continue
-    latest = message.tokens.cache.read / total
     readSum += message.tokens.cache.read
     totalSum += total
   }
-  const hitRate: HitRate = {
-    ...(latest === undefined ? {} : { latest }),
-    ...(totalSum === 0 ? {} : { cumulative: readSum / totalSum }),
-  }
   return {
-    ...(latest === undefined && totalSum === 0 ? {} : { hitRate }),
+    ...(totalSum === 0 ? {} : { cumHitRate: readSum / totalSum }),
     readSum,
     totalSum,
   }

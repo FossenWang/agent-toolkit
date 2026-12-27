@@ -5,7 +5,7 @@ const theme = require("./theme.js");
 const { STATE_COLORS, stateColor, ringColor, sunOps, moonOps } = theme;
 
 function registerHeader(ctx, { state, fmt }) {
-  const { current, changed, togglePanel } = state;
+  const { current, headerChanged, togglePanel } = state;
   const { fmtPct, phaseLabel } = fmt;
 
   ctx.AddSlot({
@@ -15,11 +15,11 @@ function registerHeader(ctx, { state, fmt }) {
     render: (view, props) => {
       const sessionId = props.sessionId;
       if (!sessionId) return null;
-      const version = `${sessionId}:${changed.Version()}:${view.dark}`;
+      const version = `${sessionId}:${headerChanged.Version()}:${view.dark}`;
       return view.Memo("warm-header-icon", version, () => {
         const button = current.sessionId === sessionId ? current.button : null;
         const phase = button && button.phase ? button.phase : "off";
-        const rate = button && button.hitRate ? button.hitRate.cumulative : undefined;
+        const rate = button && button.cumHitRate !== undefined ? button.cumHitRate : undefined;
         const pct = typeof rate === "number" && Number.isFinite(rate) ? Math.max(0, Math.min(1, rate)) : 0;
         const color = ringColor(phase, view.dark);
         const glyphColor = phase === "off" ? stateColor("off", view.dark) : color;
