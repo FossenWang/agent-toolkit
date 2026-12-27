@@ -1229,6 +1229,40 @@ describe("warm-sessions GUI (init.js)", () => {
     })
   })
 
+  test("snapshotDirty 时丢弃过期响应，不覆盖新 header 状态", async () => {
+    const pending: ((value: any) => void)[] = []
+    await withHarness(
+      {
+        rpc: (method, params) => {
+          if (method === "status") return Promise.resolve(ok(makeStatus(params.sessionID)))
+          if (method === "snapshot") return new Promise((resolve) => pending.push(resolve))
+          return Promise.resolve(ok({}))
+        },
+      },
+      async (h) => {
+        await h.startTask() // status
+        const firstSnap = h.startTask() // 首次 snapshot（挂起）
+        expect(pending).toHaveLength(1)
+
+        h.emitServerEvent("rpc.warm-sessions.changed", {
+          data: { sessionID: SESSION.id, phase: "stopped", cumHitRate: 0.75 },
+        })
+        expect(mustByKey(h.renderHeader(false), "warm-header").props.label).toContain("75.00%")
+
+        pending[0]!(ok(makeSnapshot(SESSION.id, { phase: "scheduled", cumHitRate: 0.5 })))
+        await firstSnap
+        // 过期响应被丢弃，header 不回退
+        expect(mustByKey(h.renderHeader(false), "warm-header").props.label).toContain("75.00%")
+
+        const secondSnap = h.startTask()
+        expect(pending).toHaveLength(2)
+        pending[1]!(ok(makeSnapshot(SESSION.id, { phase: "stopped", cumHitRate: 0.75 })))
+        await secondSnap
+        expect(mustByKey(h.renderHeader(false), "warm-header").props.label).toContain("75.00%")
+      },
+    )
+  })
+
   test("status 响应只影响 header，不触发面板刷新", async () => {
     await withHarness({ panelState: "hidden" }, async (h) => {
       await h.flush()

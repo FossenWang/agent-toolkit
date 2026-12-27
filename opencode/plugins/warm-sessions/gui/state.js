@@ -50,7 +50,11 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
 
   function sameHeaderButton(left, right) {
     if (left == null || right == null) return left === right;
-    return left.phase === right.phase && left.cumHitRate === right.cumHitRate;
+    return (
+      left.sessionID === right.sessionID &&
+      left.phase === right.phase &&
+      left.cumHitRate === right.cumHitRate
+    );
   }
 
   function setButton(button) {
@@ -100,6 +104,12 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
       }
       if (seq !== snapshotSeq || current.sessionId !== sessionId) return;
       current.snapshotLoading = false;
+      // 加载期间又有新刷新请求：丢弃本次过期响应，直接重新加载，避免用旧数据覆盖状态。
+      if (current.snapshotDirty) {
+        current.snapshotDirty = false;
+        loadSnapshot(sessionId, directory);
+        return;
+      }
       if (failure === undefined && res && res.ok) {
         const snap = unwrapRpc(res);
         if (snap && typeof snap === "object") {
@@ -113,12 +123,7 @@ function createState({ ctx, Server, Sessions, Layout, Toast }) {
       } else if (!current.snapshot) {
         current.snapshot = { error: failure === undefined ? rpcError(res) : thrownError(failure) };
       }
-      if (current.snapshotDirty) {
-        current.snapshotDirty = false;
-        loadSnapshot(sessionId, directory);
-      } else {
-        changed.Fire();
-      }
+      changed.Fire();
     });
   }
 
