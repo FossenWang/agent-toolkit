@@ -32,6 +32,7 @@ export class WarmCore {
   firstOutputCandidates = new Set<string>()
   /** 已在 drain：停止接收新命令/事件，等在途工作。 */
   private drainingState = false
+  private opSeq = 0
   /** 队列 worker 的宿主 scope；worker 在队列结束后自行退出。 */
   readonly queueScope: Scope.Scope
   /** 队列事件分发；由 setup 注入，core 不依赖 handler 聚合。 */
@@ -208,6 +209,38 @@ export class WarmCore {
         if (queue === undefined) return
       }
       yield* warm.emit({ sessionId: sessionID, at, ...payload })
+    })
+  }
+
+  nextOpId(): number {
+    return ++this.opSeq
+  }
+
+  /** 给会话队列挂一次性 timer；到点向队列 emit timer.fired。 */
+  setTimer(session: WarmSession, at: number): WarmEffect<void> {
+    const warm = this
+    return Effect.gen(function* () {
+      if (warm.draining || !warm.ownsSession(session)) return
+      const queue = warm.queues.get(session.id)
+      if (queue === undefined) return
+      const id = warm.nextOpId()
+      const fiber = Effect.sleep(Math.max(0, at - Date.now())).pipe(
+        Effect.andThen(
+          Effect.suspend(() =>
+            warm.emit({ sessionId: session.id, at: Date.now(), type: "timer.fired", timerId: id }),
+          ),
+        ),
+      )
+      yield* warm.clearTimer(queue)
+      const forked = yield* fiber.pipe(Effect.forkDetach)
+      queue.timer = { fiber: forked, id, at }
+    })
+  }
+
+  clearTimer(queue: SessionQueue | undefined): Effect.Effect<void> {
+    return Effect.gen(function* () {
+      if (queue?.timer !== undefined) yield* Fiber.interrupt(queue.timer.fiber)
+      if (queue !== undefined) queue.timer = undefined
     })
   }
 

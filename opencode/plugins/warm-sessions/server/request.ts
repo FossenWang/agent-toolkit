@@ -5,7 +5,6 @@ import { dropEvidence, type RequestAnchors } from "./session/state.ts"
 import { WarmCoreService, type WarmEffect } from "./core.ts"
 import { syncTitle } from "./session/title.ts"
 import { armNext, resume, stop } from "./ping.ts"
-import { clearTimer } from "./timer.ts"
 import type { EventOf } from "./events.ts"
 
 /** 读 context，返回当前模型最近有效请求锚点。
@@ -91,7 +90,7 @@ export function onStepStarted(event: EventOf<"step.started">): WarmEffect<void> 
       session.state.missStreak = 0
       session.state.stopped = true
       session.state.stopReason = "model_disallowed"
-      yield* clearTimer(queue)
+      yield* warm.clearTimer(queue)
       yield* syncTitle(session)
       return
     }
@@ -101,7 +100,7 @@ export function onStepStarted(event: EventOf<"step.started">): WarmEffect<void> 
     session.state.stopReason = undefined
     session.state.requestStreaming = true
     session.state.missStreak = 0
-    yield* clearTimer(queue)
+    yield* warm.clearTimer(queue)
     yield* syncTitle(session)
   })
 }

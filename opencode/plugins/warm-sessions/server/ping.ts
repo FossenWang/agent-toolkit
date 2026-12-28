@@ -15,7 +15,6 @@ import {
   type StopReason,
 } from "./warmth.ts"
 import { WarmCoreService, type WarmEffect } from "./core.ts"
-import { clearTimer, nextOpId, setTimer } from "./timer.ts"
 import type { WarmSettings } from "./config.ts"
 import type { EventOf } from "./events.ts"
 
@@ -26,7 +25,7 @@ export function ping(session: WarmSession, model: ModelRef | undefined): WarmEff
   return Effect.gen(function* () {
     const warm = yield* WarmCoreService
     const startedAt = Date.now()
-    const pingId = nextOpId()
+    const pingId = warm.nextOpId()
     const emit = warm.bind({ sessionId: session.id, at: startedAt })
     function* pingRequest() {
       const result = yield* warm.ctx.session.generate({ sessionID: sid(session.id), prompt: warm.config.prompt })
@@ -71,7 +70,7 @@ export function stop(
     session.state.stopped = true
     session.state.stopReason = reason
     session.state.requestStreaming = false
-    yield* clearTimer(queue)
+    yield* warm.clearTimer(queue)
     yield* logInfo("stop", {
       reason,
       at,
@@ -87,7 +86,7 @@ export function armNext(session: WarmSession, at: number): WarmEffect<void> {
     const warm = yield* WarmCoreService
     if (!warm.ownsSession(session)) return
     const next = at + session.settings.intervalMs
-    yield* setTimer(session, next)
+    yield* warm.setTimer(session, next)
     yield* logDebug("schedule", { at: next })
   })
 }
@@ -107,7 +106,7 @@ export function deactivate(session: WarmSession, reason: "off" | "archived", at:
     const warm = yield* WarmCoreService
     const queue = warm.queues.get(session.id)
     if (queue !== undefined) queue.pingId = undefined
-    yield* clearTimer(queue)
+    yield* warm.clearTimer(queue)
     const { state } = session
     state.enabled = false
     state.lastRequestAt = undefined

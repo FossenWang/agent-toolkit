@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { Deferred, Effect, Fiber, type Scope } from "effect"
 import { logInfo } from "./log.ts"
-import { clearTimer } from "./timer.ts"
 import type { WarmCore, WarmCoreService, WarmEffect } from "./core.ts"
 
 /** 对外注册与生命周期：实例标识、命令/订阅句柄、交接与关闭。 */
@@ -117,7 +116,7 @@ export function runTakeOver(warmPlugin: WarmPlugin): WarmEffect<void> {
   return Effect.gen(function* () {
     const warm = warmPlugin.core
     warm.beginDrain()
-    yield* Effect.forEach([...warm.queues.values()], clearTimer, { discard: true })
+    yield* Effect.forEach([...warm.queues.values()], (queue) => warm.clearTimer(queue), { discard: true })
     yield* logInfo("takeover", { sessions: warm.sessions.size })
     yield* drain(warmPlugin)
   })
@@ -132,7 +131,7 @@ export function runDrain(warmPlugin: WarmPlugin): WarmEffect<void> {
     warmPlugin.commandDispose = undefined
     if (dispose !== undefined) yield* dispose.pipe(Effect.catchCause(() => Effect.void))
     if (warmPlugin.subscription !== undefined) yield* Fiber.interrupt(warmPlugin.subscription)
-    for (const queue of warm.queues.values()) yield* clearTimer(queue)
+    for (const queue of warm.queues.values()) yield* warm.clearTimer(queue)
 
     yield* warm.drainQueues()
 

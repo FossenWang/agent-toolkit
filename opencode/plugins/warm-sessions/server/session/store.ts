@@ -7,7 +7,6 @@ import {
   type WarmSession,
 } from "./state.ts"
 import { WarmCoreService, type WarmEffect } from "../core.ts"
-import { clearTimer } from "../timer.ts"
 import type { WarmSettings } from "../config.ts"
 
 export const SESSION_PREFIX = "session:"
@@ -57,7 +56,7 @@ export function closeSession(session: WarmSession): WarmEffect<void> {
     const warm = yield* WarmCoreService
     const queue = warm.queues.get(session.id)
     if (queue !== undefined) queue.pingId = undefined
-    yield* clearTimer(queue)
+    yield* warm.clearTimer(queue)
     if (warm.sessions.get(session.id) === session) warm.sessions.delete(session.id)
   })
 }
