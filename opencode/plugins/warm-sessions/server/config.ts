@@ -31,30 +31,44 @@ export type WarmSettings = WarmWindow & {
   intervalSource: IntervalSource
 }
 
-function parseDuration(value: unknown, fallback?: number): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value
-  if (typeof value !== "string") return fallback
-  const match = /^(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|seconds?|m|minutes?|h|hours?|d|days?)$/i.exec(value.trim())
-  if (!match) return fallback
+const UNIT_MS: Record<string, number> = {
+  ms: 1,
+  millisecond: 1,
+  milliseconds: 1,
+  s: 1000,
+  second: 1000,
+  seconds: 1000,
+  m: 60_000,
+  minute: 60_000,
+  minutes: 60_000,
+  h: 3_600_000,
+  hour: 3_600_000,
+  hours: 3_600_000,
+  d: 86_400_000,
+  day: 86_400_000,
+  days: 86_400_000,
+}
+const UNIT_PATTERN = Object.keys(UNIT_MS)
+  .sort((left, right) => right.length - left.length)
+  .join("|")
+const DURATION_PATTERN = new RegExp(`^(\\d+(?:\\.\\d+)?)\\s*(${UNIT_PATTERN})$`, "i")
+
+function parseDuration(value: unknown): number | undefined {
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : undefined
+  if (typeof value !== "string") return undefined
+  const match = DURATION_PATTERN.exec(value.trim())
+  if (!match) return undefined
   const amount = Number(match[1])
   const unit = (match[2] ?? "").toLowerCase()
-  const ms = unit.startsWith("ms")
-    ? 1
-    : unit.startsWith("s")
-      ? 1000
-      : unit.startsWith("m")
-        ? 60_000
-        : unit.startsWith("h")
-          ? 3_600_000
-          : 86_400_000
-  return amount * ms
+  const multiplier = UNIT_MS[unit]
+  if (multiplier === undefined) return undefined
+  const ms = amount * multiplier
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined
 }
 
 const DurationOption = Schema.Union([
   Schema.Number.check(Schema.isFinite(), Schema.isGreaterThan(0)),
-  Schema.String.check(
-    Schema.isPattern(/^(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|seconds?|m|minutes?|h|hours?|d|days?)$/i),
-  ),
+  Schema.String.check(Schema.isPattern(DURATION_PATTERN)),
 ])
 
 const ModelOptions = Schema.Struct({
@@ -80,13 +94,17 @@ const decodeOptions = Schema.decodeUnknownSync(Options)
 
 export function readConfig(options: Readonly<Record<string, unknown>> | undefined): WarmConfig {
   const raw = decodeOptions(options ?? {}, { onExcessProperty: "error" })
-  const toMs = (value: string | number | undefined): number | undefined =>
-    value === undefined ? undefined : typeof value === "number" ? value : parseDuration(value)!
+  const toMs = (value: string | number | undefined, field: string): number | undefined => {
+    if (value === undefined) return undefined
+    const ms = parseDuration(value)
+    if (ms === undefined) throw new Error(`无效的时长配置：${field}=${String(value)}`)
+    return ms
+  }
 
   const models: Record<string, WarmModelConfig> = {}
   for (const [key, value] of Object.entries(raw.models ?? {})) {
-    const intervalMs = toMs(value.interval)
-    const durationMs = toMs(value.duration)
+    const intervalMs = toMs(value.interval, `models.${key}.interval`)
+    const durationMs = toMs(value.duration, `models.${key}.duration`)
     models[key] = {
       ...(value.allow === undefined ? {} : { allow: value.allow }),
       ...(value.warmOnFirstOutput === undefined ? {} : { warmOnFirstOutput: value.warmOnFirstOutput }),
@@ -99,8 +117,8 @@ export function readConfig(options: Readonly<Record<string, unknown>> | undefine
     prompt: raw.prompt ?? DEFAULTS.prompt,
     allow: raw.allow ?? DEFAULTS.allow,
     warmOnFirstOutput: raw.warmOnFirstOutput ?? DEFAULTS.warmOnFirstOutput,
-    intervalMs: toMs(raw.interval) ?? DEFAULTS.intervalMs,
-    durationMs: toMs(raw.duration) ?? DEFAULTS.durationMs,
+    intervalMs: toMs(raw.interval, "interval") ?? DEFAULTS.intervalMs,
+    durationMs: toMs(raw.duration, "duration") ?? DEFAULTS.durationMs,
     minHitRate: raw.minHitRate ?? DEFAULTS.minHitRate,
     models,
   }

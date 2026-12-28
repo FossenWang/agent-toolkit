@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Cause, DateTime, Deferred, Effect, Exit, Option, Queue, Scope } from "effect"
 import { handleEvent } from "../../opencode/plugins/warm-sessions/server/handlers.ts"
 import { WarmCore, WarmCoreService } from "../../opencode/plugins/warm-sessions/server/core.ts"
+import { readConfig } from "../../opencode/plugins/warm-sessions/server/config.ts"
 import { createFake, createStorage, waitFor, type FakeOptions } from "./helpers.ts"
 
 const sessionID = "ses_test"
@@ -2428,5 +2429,24 @@ describe("warm-sessions", () => {
       expect(snap.stopReason).toBeUndefined()
       expect(fake.rpcEmits.filter((e) => e.name === "changed").length).toBeGreaterThanOrEqual(2)
     })
+  })
+
+  test("时长单位别名按精确映射解析", () => {
+    expect(readConfig({ interval: "5 milliseconds" }).intervalMs).toBe(5)
+    expect(readConfig({ interval: "5 millisecond" }).intervalMs).toBe(5)
+    expect(readConfig({ interval: "2 seconds" }).intervalMs).toBe(2000)
+    expect(readConfig({ interval: "3 minutes" }).intervalMs).toBe(180_000)
+    expect(readConfig({ interval: "4 hours" }).intervalMs).toBe(4 * 3_600_000)
+    expect(readConfig({ interval: "2 days" }).intervalMs).toBe(2 * 86_400_000)
+    expect(readConfig({ duration: "6ms" }).durationMs).toBe(6)
+    expect(readConfig({ models: { "p/m": { interval: "7 minutes" } } }).models["p/m"]?.intervalMs).toBe(420_000)
+  })
+
+  test("非法字符串时长配置加载失败", () => {
+    const huge = `${"9".repeat(400)}d`
+    for (const bad of ["0ms", "0s", "0 minutes", huge]) {
+      expect(() => readConfig({ interval: bad })).toThrow()
+      expect(() => readConfig({ models: { "p/m": { duration: bad } } })).toThrow()
+    }
   })
 })
