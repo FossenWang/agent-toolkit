@@ -11,7 +11,6 @@ type EventReply = Deferred.Deferred<void, unknown>
 export type EventPayload =
   | { type: "intent.enable"; reply: EventReply }
   | { type: "intent.disable"; reply: EventReply }
-  | { type: "session.created" }
   | { type: "session.archived" }
   | { type: "session.deleted" }
   | { type: "title.changed" }
@@ -48,14 +47,15 @@ export type EventScope = {
 /** emit 的入参：还没生成 id 的事件草稿。 */
 export type EventDraft = EventScope & EventPayload
 
-/** 插件在 setup 中订阅的 OpenCode bus 事件类型。 */
+/** 插件在 setup 中订阅的 OpenCode 事件类型。 */
 export const SUBSCRIBED_EVENT_TYPES = [
+  "session.created",
   "session.step.started",
+  "session.step.first-token",
   "session.step.streamed",
   "session.step.ended",
   "session.step.failed",
   "session.compaction.started",
-  "session.created",
   "session.archived",
   "session.deleted",
   "session.moved",
@@ -69,98 +69,24 @@ export type BusEventType = (typeof SUBSCRIBED_EVENT_TYPES)[number]
 
 type BusEventData = { sessionID: string }
 
-/** OpenCode bus 事件的原始形状（按 type 区分 data 字段）。 */
+/** OpenCode 原始事件的形状（按 type 区分 data 字段）；不进入内部事件队列。 */
 export type BusEvent =
+  | { type: "session.created"; created: number; data: BusEventData & { parentID?: string | null } }
   | { type: "session.step.started"; created: number; data: BusEventData & { started?: number; model?: ModelRef } }
+  | { type: "session.step.first-token"; created: number; data: BusEventData & { assistantMessageID: string } }
   | { type: "session.step.ended"; created: number; data: BusEventData & { tokens: TokenUsageInfo } }
   | { type: "session.step.failed"; created: number; data: BusEventData & { tokens?: TokenUsageInfo } }
   | { type: "session.model.selected"; created: number; data: BusEventData & { model?: ModelRef } }
   | {
-      type: Exclude<BusEventType, "session.step.started" | "session.step.ended" | "session.step.failed" | "session.model.selected">
+      type: Exclude<
+        BusEventType,
+        | "session.created"
+        | "session.step.started"
+        | "session.step.first-token"
+        | "session.step.ended"
+        | "session.step.failed"
+        | "session.model.selected"
+      >
       created: number
       data: BusEventData
     }
-
-/** bus 事件适配后的动作；所有事件分支与 payload 组装都集中在这里。 */
-export type BusEventPlan =
-  | { kind: "ignore" }
-  | { kind: "forked"; sessionID: string }
-  | { kind: "unarchived"; sessionID: string }
-  | {
-      kind: "emit"
-      sessionID: string
-      at: number
-      mode: "managed" | "event" | "lifecycle"
-      payload: EventPayload
-    }
-
-/** 把 OpenCode bus 事件映射为内部动作；穷尽 switch 保证订阅列表与适配同步。 */
-export function planBusEvent(event: BusEvent): BusEventPlan {
-  const sessionID = event.data.sessionID
-  switch (event.type) {
-    case "session.forked":
-      return { kind: "forked", sessionID }
-    case "session.unarchived":
-      return { kind: "unarchived", sessionID }
-    case "session.renamed":
-      return { kind: "emit", sessionID, at: event.created, mode: "managed", payload: { type: "title.changed" } }
-    case "session.model.selected":
-      return {
-        kind: "emit",
-        sessionID,
-        at: event.created,
-        mode: "managed",
-        payload: {
-          type: "model.changed",
-          ...(event.data.model === undefined ? {} : { model: event.data.model }),
-        },
-      }
-    case "session.step.started":
-      return {
-        kind: "emit",
-        sessionID,
-        at: event.data.started ?? event.created,
-        mode: "event",
-        payload: {
-          type: "step.started",
-          ...(event.data.model === undefined ? {} : { model: event.data.model }),
-        },
-      }
-    case "session.step.ended":
-      return {
-        kind: "emit",
-        sessionID,
-        at: event.created,
-        mode: "event",
-        payload: { type: "step.ended", usage: event.data.tokens },
-      }
-    case "session.step.failed":
-      return {
-        kind: "emit",
-        sessionID,
-        at: event.created,
-        mode: "event",
-        payload: {
-          type: "step.failed",
-          ...(event.data.tokens === undefined ? {} : { usage: event.data.tokens }),
-        },
-      }
-    case "session.step.streamed":
-      return { kind: "emit", sessionID, at: event.created, mode: "event", payload: { type: "step.streamed" } }
-    case "session.compaction.started":
-      return { kind: "emit", sessionID, at: event.created, mode: "event", payload: { type: "compaction.started" } }
-    case "session.created":
-      return { kind: "emit", sessionID, at: event.created, mode: "lifecycle", payload: { type: "session.created" } }
-    case "session.archived":
-      return { kind: "emit", sessionID, at: event.created, mode: "lifecycle", payload: { type: "session.archived" } }
-    case "session.deleted":
-      return { kind: "emit", sessionID, at: event.created, mode: "lifecycle", payload: { type: "session.deleted" } }
-    case "session.moved":
-      return { kind: "emit", sessionID, at: event.created, mode: "lifecycle", payload: { type: "session.moved" } }
-    default: {
-      const exhaustive: never = event
-      void exhaustive
-      return { kind: "ignore" }
-    }
-  }
-}

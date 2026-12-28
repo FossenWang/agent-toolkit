@@ -28,6 +28,8 @@ export class WarmCore {
   queues = new Map<string, SessionQueue>()
   /** setup 期间的事件，restore 后统一入队；undefined 表示 setup 已完成。 */
   pending?: Event[] = []
+  /** 新建且尚未消费的首次请求候选；仅内存热路径加速，不作为事实来源。 */
+  firstOutputCandidates = new Set<string>()
   /** 已在 drain：停止接收新命令/事件，等在途工作。 */
   private drainingState = false
   /** 队列 worker 的宿主 scope；worker 在队列结束后自行退出。 */
@@ -66,11 +68,11 @@ export class WarmCore {
   resolveWindow(model: ModelRef | undefined): WarmSettings {
     const local = model === undefined ? undefined : this.config.models[`${model.providerID}/${model.id}`]
     const allow = local?.allow ?? this.config.allow
-    const warmOnCreate = local?.warmOnCreate ?? this.config.warmOnCreate
+    const warmOnFirstOutput = local?.warmOnFirstOutput ?? this.config.warmOnFirstOutput
     const intervalMs = local?.intervalMs ?? this.config.intervalMs
     const durationMs = local?.durationMs ?? this.config.durationMs
     const intervalSource: IntervalSource = local?.intervalMs === undefined ? "global" : "model"
-    return { allow, warmOnCreate, intervalMs, durationMs, intervalSource }
+    return { allow, warmOnFirstOutput, intervalMs, durationMs, intervalSource }
   }
 
   /** 幂等创建会话队列；不看 `sessions`，没有 WarmSession 也能接收事件。drain 后拒绝新建。 */
@@ -134,6 +136,7 @@ export class WarmCore {
   /** 队列已排空后的收尾：清空会话表与 setup 缓冲。 */
   finishDrain(): void {
     this.sessions.clear()
+    this.firstOutputCandidates.clear()
     this.pending = undefined
   }
 
@@ -183,6 +186,28 @@ export class WarmCore {
       if (queue === undefined) return
 
       yield* Queue.offer(queue.events, event)
+    })
+  }
+
+  /** 按原 dispatchBusEvent 的准入模式投递内部事件。 */
+  deliver(
+    sessionID: string,
+    at: number,
+    mode: "managed" | "event" | "lifecycle",
+    payload: EventPayload,
+  ): WarmEffect<void> {
+    const warm = this
+    return Effect.gen(function* () {
+      if (mode === "managed" && !warm.sessions.has(sessionID)) return
+      if (mode === "event" && warm.pending === undefined && !warm.sessions.has(sessionID)) return
+      if (mode === "lifecycle") {
+        if (warm.draining) return
+        const queue = yield* warm.ensureQueue(sessionID).pipe(
+          Effect.catchCause(() => Effect.succeed(undefined)),
+        )
+        if (queue === undefined) return
+      }
+      yield* warm.emit({ sessionId: sessionID, at, ...payload })
     })
   }
 

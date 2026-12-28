@@ -154,28 +154,6 @@ export function restore(): WarmEffect<void, unknown> {
   })
 }
 
-/** 新会话自动开启保温：只写现有 enabled 记录，无请求锚点时停在 Stopped。 */
-export function onSessionCreated(event: EventOf<"session.created">): WarmEffect<void, unknown> {
-  return Effect.gen(function* () {
-    const warm = yield* WarmCoreService
-    if (warm.draining) return
-    const sessionID = event.sessionId
-    if (warm.sessions.has(sessionID)) return
-    if ((yield* readStoredSafe(sessionID)) !== undefined) return
-
-    const info = yield* warm.ctx.session.get({ sessionID: sid(sessionID) })
-    if (info.parentID) return
-    if (!warm.sameLocation(info)) return
-    if (info.time.archived != null) return
-    const settings = warm.resolveWindow(info.model)
-    if (!settings.allow || !settings.warmOnCreate) return
-
-    const stored: StoredState = { enabled: true }
-    yield* writeStored(sessionID, stored)
-    yield* activateSession(sessionID, stored, info, { requestStreaming: false }, event.at, 0)
-    yield* logInfo("auto_enable", modelFieldsOf(info.model))
-  })
-}
 /** 归档：落盘终态，关闭运行时。 */
 export function onArchived(event: EventOf<"session.archived">): WarmEffect<void> {
   return Effect.gen(function* () {

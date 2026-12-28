@@ -2,7 +2,10 @@ import { Plugin } from "@opencode/plugin/effect"
 import { Cause, Effect, Scope, Stream } from "effect"
 import { logInfo } from "./log.ts"
 import { WarmRpc } from "./rpc.ts"
-import { SUBSCRIBED_EVENT_TYPES, type IntentPayload } from "./events.ts"
+import {
+  SUBSCRIBED_EVENT_TYPES,
+  type BusEvent,
+} from "./events.ts"
 import { WarmCore, WarmCoreService, type WarmEffect } from "./core.ts"
 import {
   WarmPlugin,
@@ -13,10 +16,87 @@ import {
   runTakeOver,
   takeOverInstances,
 } from "./plugin.ts"
-import { archiveSession, restore, unarchiveSession } from "./session/lifecycle.ts"
+import { archiveSession, handleUnarchived, restore, unarchiveSession } from "./session/lifecycle.ts"
+import { stripTitleMark } from "./session/title.ts"
 import { buildSnapshot, buttonStateOf } from "./view.ts"
 import { runDirect, runIntent } from "./intent.ts"
-import { dispatchBusEvent, handleEvent } from "./handlers.ts"
+import {
+  forgetFirstOutputCandidate,
+  markFirstOutputCandidate,
+  maybeAutoEnableOnFirstOutput,
+  restoreFirstOutputCandidates,
+} from "./first-output.ts"
+import { handleEvent, notifyChanged } from "./handlers.ts"
+
+/** OpenCode 事件入口：直通动作直接处理，其余按需翻译为内部事件入队。 */
+function handleBusEvent(event: BusEvent): WarmEffect<void, unknown> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmCoreService
+    const sessionID = event.data.sessionID
+    switch (event.type) {
+      case "session.created":
+        markFirstOutputCandidate(warm, sessionID, event.data.parentID)
+        return
+      case "session.forked":
+        if (!warm.sessions.has(sessionID)) yield* stripTitleMark(sessionID)
+        return
+      case "session.unarchived":
+        yield* handleUnarchived(sessionID)
+        yield* notifyChanged(sessionID)
+        return
+      case "session.step.first-token":
+        yield* maybeAutoEnableOnFirstOutput(sessionID, event.data.assistantMessageID, event.created)
+        return
+      case "session.renamed":
+        yield* warm.deliver(sessionID, event.created, "managed", { type: "title.changed" })
+        return
+      case "session.model.selected":
+        yield* warm.deliver(sessionID, event.created, "managed", {
+          type: "model.changed",
+          ...(event.data.model === undefined ? {} : { model: event.data.model }),
+        })
+        return
+      case "session.step.started":
+        yield* warm.deliver(sessionID, event.data.started ?? event.created, "event", {
+          type: "step.started",
+          ...(event.data.model === undefined ? {} : { model: event.data.model }),
+        })
+        return
+      case "session.step.streamed":
+        yield* warm.deliver(sessionID, event.created, "event", { type: "step.streamed" })
+        return
+      case "session.step.ended":
+        yield* warm.deliver(sessionID, event.created, "event", { type: "step.ended", usage: event.data.tokens })
+        return
+      case "session.step.failed":
+        yield* warm.deliver(sessionID, event.created, "event", {
+          type: "step.failed",
+          ...(event.data.tokens === undefined ? {} : { usage: event.data.tokens }),
+        })
+        return
+      case "session.compaction.started":
+        yield* warm.deliver(sessionID, event.created, "event", { type: "compaction.started" })
+        return
+      case "session.archived":
+        forgetFirstOutputCandidate(warm, sessionID)
+        yield* warm.deliver(sessionID, event.created, "lifecycle", { type: "session.archived" })
+        return
+      case "session.deleted":
+        forgetFirstOutputCandidate(warm, sessionID)
+        yield* warm.deliver(sessionID, event.created, "lifecycle", { type: "session.deleted" })
+        return
+      case "session.moved":
+        forgetFirstOutputCandidate(warm, sessionID)
+        yield* warm.deliver(sessionID, event.created, "lifecycle", { type: "session.moved" })
+        return
+      default: {
+        const exhaustive: never = event
+        void exhaustive
+        return
+      }
+    }
+  })
+}
 
 export const setup = (
   ctx: Plugin.Context,
@@ -52,8 +132,10 @@ function* activateFlow(warmPlugin: WarmPlugin) {
     return Effect.fail(context.error("failed", message, { message }))
   }
 
-  const executeIntent = (sessionID: string, payload: IntentPayload) =>
-    runIntent(sessionID, payload).pipe(Effect.provideService(WarmCoreService, warm))
+  const executeIntent = (sessionID: string, enable: boolean) => {
+    forgetFirstOutputCandidate(warm, sessionID)
+    return runIntent(sessionID, enable).pipe(Effect.provideService(WarmCoreService, warm))
+  }
   const executeDirect = (effect: WarmEffect<void, unknown>) =>
     runDirect(effect).pipe(Effect.provideService(WarmCoreService, warm))
 
@@ -70,14 +152,12 @@ function* activateFlow(warmPlugin: WarmPlugin) {
           Effect.catch((error) => failRpc(context, error)),
         ),
       enable: ({ sessionID }, context) =>
-        runIntent(sessionID, { type: "intent.enable" }).pipe(
-          Effect.provideService(WarmCoreService, warm),
+        executeIntent(sessionID, true).pipe(
           Effect.as({}),
           Effect.catch((error) => failRpc(context, error)),
         ),
       disable: ({ sessionID }, context) =>
-        runIntent(sessionID, { type: "intent.disable" }).pipe(
-          Effect.provideService(WarmCoreService, warm),
+        executeIntent(sessionID, false).pipe(
           Effect.as({}),
           Effect.catch((error) => failRpc(context, error)),
         ),
@@ -88,12 +168,12 @@ function* activateFlow(warmPlugin: WarmPlugin) {
     editor.add({
       name: "keep-warm",
       description: "为当前会话保温 prompt cache",
-      execute: (input) => executeIntent(input.sessionID, { type: "intent.enable" }),
+      execute: (input) => executeIntent(input.sessionID, true),
     })
     editor.add({
       name: "stop-warm",
       description: "停止当前会话的保温",
-      execute: (input) => executeIntent(input.sessionID, { type: "intent.disable" }),
+      execute: (input) => executeIntent(input.sessionID, false),
     })
     editor.add({
       name: "archive-warm",
@@ -114,7 +194,7 @@ function* activateFlow(warmPlugin: WarmPlugin) {
       types: [...SUBSCRIBED_EVENT_TYPES],
     })
     .pipe(
-      Stream.runForEach((event) => dispatchBusEvent(event as never)),
+      Stream.runForEach((event) => handleBusEvent(event as never)),
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.void
@@ -128,6 +208,7 @@ function* activateFlow(warmPlugin: WarmPlugin) {
   yield* takeOverInstances(olderInstances(warmPlugin.directory, warm.ctx.location.workspaceID, warmPlugin.seq))
 
   yield* restore()
+  yield* restoreFirstOutputCandidates()
 
   yield* warm.flushPending()
 }

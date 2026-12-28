@@ -4,11 +4,11 @@
 
 ## 目标
 
-按会话手动开启保温：在缓存即将失效前发一次最小真实请求（ping），让当前会话的前缀缓存继续存活。默认关闭，只有显式执行 `/keep-warm` 的顶层会话参与；开启 `warmOnCreate` 后，新建的顶层会话在创建事件时自动开启。
+按会话手动开启保温：在缓存即将失效前发一次最小真实请求（ping），让当前会话的前缀缓存继续存活。默认关闭，只有显式执行 `/keep-warm` 的顶层会话参与；开启 `warmOnFirstOutput` 后，首次模型输出时自动触发一次 `/keep-warm`。
 
 ## 与官方 warming 的关系
 
-官方 warming 是全局配置、自动生效，核心是一个每会话循环。warm-sessions 保留按会话控制（默认显式开启，`warmOnCreate` 只自动开启新建顶层会话）和跨重启恢复（只恢复明确开启的会话），其余语义尽量沿用官方：
+官方 warming 是全局配置、自动生效，核心是一个每会话循环。warm-sessions 保留按会话控制（默认显式开启，`warmOnFirstOutput` 只在首次模型输出时自动触发 `/keep-warm`）和跨重启恢复（只恢复明确开启的会话），其余语义尽量沿用官方：
 
 - ping 是真实的会话生成请求，不写会话历史；
 - 不在模型请求进行时发 ping；
@@ -21,12 +21,12 @@
 
 | 项 | 行为 |
 | --- | --- |
-| 开启 | `/keep-warm`，幂等；只对当前顶层会话生效。`warmOnCreate` 开启时，新建顶层会话在创建时自动开启 |
+| 开启 | `/keep-warm`，幂等；只对当前顶层会话生效。`warmOnFirstOutput` 开启时，首次模型输出（`session.step.first-token`）自动触发一次等价的 `/keep-warm`；空会话不开启 |
 | 关闭 | `/stop-warm`；保留 tombstone，见[持久化设计](implementation.md#会话状态与持久化设计) |
 | 默认 | 关闭；未开启的会话不参与任何保温判断 |
 | 范围 | 只处理顶层会话，subagent 不参与 |
-| 空会话 | 没有真实请求锚点，`/keep-warm` 进入 Stopped（💤）；`warmOnCreate` 自动开启的空会话也停在 Stopped，不排期，等首条真实请求再开始保温 |
-| 模型资格 | `allow` 控制模型是否允许保温，默认 `false`；不允许的模型拒绝 `/keep-warm`，`warmOnCreate` 也不开启 |
+| 空会话 | 没有真实请求锚点，`/keep-warm` 进入 Stopped（💤）；`warmOnFirstOutput` 等首条真实请求产生锚点后才自动开启并排期 |
+| 模型资格 | `allow` 控制模型是否允许保温，默认 `false`；不允许的模型拒绝 `/keep-warm`，`warmOnFirstOutput` 也不开启 |
 | 归档 | `/archive-warm` 临时提供：校验后归档会话，停保温、去掉标题标记；Desktop 的 Hide 不产生归档。已归档 / 归档失败时命令报错 |
 | 取消归档 | `/unarchive-warm` 临时提供：取消归档后保持 Off、剥离标题标记；不自动恢复保温，需要重新 `/keep-warm` |
 | fork | 子会话未开启保温，剥离从父会话继承的标题标记 |
@@ -96,7 +96,7 @@ miss = hit < minHitRate
 
 ## 配置
 
-全局默认值和模型级覆盖都放在插件 options 里。`allow` 默认 `false`，未配置的模型没有保温资格；`warmOnCreate` 默认 `false`：
+全局默认值和模型级覆盖都放在插件 options 里。`allow` 默认 `false`，未配置的模型没有保温资格；`warmOnFirstOutput` 默认 `false`：
 
 ```jsonc
 {
@@ -107,7 +107,7 @@ miss = hit < minHitRate
       "package": "/home/opencode/.config/opencode/plugins/warm-sessions",
       "options": {
         "allow": false,
-        "warmOnCreate": false,
+        "warmOnFirstOutput": false,
         "interval": "8 minutes",
         "duration": "180 minutes",
         "minHitRate": 0.8,
@@ -128,7 +128,7 @@ miss = hit < minHitRate
 | --- | --- |
 | `prompt` | ping 使用的提示词，仅全局配置 |
 | `allow` | 模型是否允许保温；不是会话的开启状态 |
-| `warmOnCreate` | 新建的顶层会话自动开启保温；只对创建时模型允许且同 location 的会话生效，可被模型级配置覆盖 |
+| `warmOnFirstOutput` | 首次模型输出时自动触发 `/keep-warm`；只对顶层、同 location、模型允许、未手动关闭（无存储记录）且无历史真实请求的会话生效，可被模型级配置覆盖 |
 | `interval` | ping 间隔 |
 | `duration` | 保温窗口，从最近一次真实请求算 |
 | `minHitRate` | ping 自身缓存命中率阈值 |

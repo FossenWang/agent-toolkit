@@ -3,7 +3,7 @@ import { Schema } from "effect"
 const DEFAULTS = {
   prompt: "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK",
   allow: false,
-  warmOnCreate: false,
+  warmOnFirstOutput: false,
   intervalMs: 8 * 60_000,
   durationMs: 180 * 60_000,
   /** 部分 miss 比例阈值；日志 ping 样本呈双峰（命中 ≥0.91、miss ≤0.03），保留 0.8，两侧余量都足够。 */
@@ -12,11 +12,11 @@ const DEFAULTS = {
 
 export type WarmWindow = { durationMs: number; intervalMs: number }
 
-type WarmModelConfig = Partial<WarmWindow> & { allow?: boolean; warmOnCreate?: boolean }
+type WarmModelConfig = Partial<WarmWindow> & { allow?: boolean; warmOnFirstOutput?: boolean }
 
 export type WarmConfig = WarmWindow & {
   allow: boolean
-  warmOnCreate: boolean
+  warmOnFirstOutput: boolean
   prompt: string
   minHitRate: number
   /** `providerID/modelID` -> 覆盖全局策略。 */
@@ -27,7 +27,7 @@ export type IntervalSource = "model" | "global"
 
 export type WarmSettings = WarmWindow & {
   allow: boolean
-  warmOnCreate: boolean
+  warmOnFirstOutput: boolean
   intervalSource: IntervalSource
 }
 
@@ -59,7 +59,7 @@ const DurationOption = Schema.Union([
 
 const ModelOptions = Schema.Struct({
   allow: Schema.optional(Schema.Boolean),
-  warmOnCreate: Schema.optional(Schema.Boolean),
+  warmOnFirstOutput: Schema.optional(Schema.Boolean),
   interval: Schema.optional(DurationOption),
   duration: Schema.optional(DurationOption),
 })
@@ -67,7 +67,7 @@ const ModelOptions = Schema.Struct({
 const Options = Schema.Struct({
   prompt: Schema.optional(Schema.String.check(Schema.isNonEmpty())),
   allow: Schema.optional(Schema.Boolean),
-  warmOnCreate: Schema.optional(Schema.Boolean),
+  warmOnFirstOutput: Schema.optional(Schema.Boolean),
   interval: Schema.optional(DurationOption),
   duration: Schema.optional(DurationOption),
   minHitRate: Schema.optional(Schema.Number.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(1))),
@@ -89,7 +89,7 @@ export function readConfig(options: Readonly<Record<string, unknown>> | undefine
     const durationMs = toMs(value.duration)
     models[key] = {
       ...(value.allow === undefined ? {} : { allow: value.allow }),
-      ...(value.warmOnCreate === undefined ? {} : { warmOnCreate: value.warmOnCreate }),
+      ...(value.warmOnFirstOutput === undefined ? {} : { warmOnFirstOutput: value.warmOnFirstOutput }),
       ...(intervalMs === undefined ? {} : { intervalMs }),
       ...(durationMs === undefined ? {} : { durationMs }),
     }
@@ -98,7 +98,7 @@ export function readConfig(options: Readonly<Record<string, unknown>> | undefine
   return {
     prompt: raw.prompt ?? DEFAULTS.prompt,
     allow: raw.allow ?? DEFAULTS.allow,
-    warmOnCreate: raw.warmOnCreate ?? DEFAULTS.warmOnCreate,
+    warmOnFirstOutput: raw.warmOnFirstOutput ?? DEFAULTS.warmOnFirstOutput,
     intervalMs: toMs(raw.interval) ?? DEFAULTS.intervalMs,
     durationMs: toMs(raw.duration) ?? DEFAULTS.durationMs,
     minHitRate: raw.minHitRate ?? DEFAULTS.minHitRate,

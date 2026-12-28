@@ -93,6 +93,13 @@ const stepStarted = (
     data: { sessionID, assistantMessageID: "msg_assistant", started, model: model ?? fake.getModel() },
   })
 
+const firstToken = (fake: Fake) =>
+  fake.run({
+    id: eventID(),
+    type: "session.step.first-token",
+    data: { sessionID, assistantMessageID: "msg_assistant" },
+  })
+
 const stepStreamed = (fake: Fake) =>
   fake.run({
     id: eventID(),
@@ -119,12 +126,21 @@ const stepFailed = (fake: Fake, tokens?: typeof usage) =>
     },
   })
 
-const sessionCreated = (fake: Fake) =>
+const sessionCreated = (fake: Fake, data: Record<string, any> = {}) =>
   fake.run({
     id: eventID(),
     type: "session.created",
-    data: { sessionID },
+    data: { sessionID, ...data },
   })
+
+const streamingAssistant = (started = Date.now()) => ({ ...openAssistant(started), id: "msg_assistant" })
+
+const sessionInfo = (id: string, overrides: Record<string, any> = {}) => ({
+  id,
+  location: { directory: "/project" },
+  time: { created: 1, updated: 1 },
+  ...overrides,
+})
 
 const rename = async (fake: Fake, title: string) => {
   fake.setTitle(title)
@@ -897,96 +913,169 @@ describe("warm-sessions", () => {
     )
   })
 
-  test("默认 warmOnCreate 关闭，session.created 不自动开启", async () => {
-    await withFake({ messages: [] }, async (fake) => {
-      await sessionCreated(fake)
+  test("非候选会话的 first-token 不读会话和存储", async () => {
+    await withFake({ messages: [], warmOnFirstOutput: true }, async (fake) => {
+      await firstToken(fake)
       await Bun.sleep(50)
+      expect(fake.getCount).toBe(0)
       expect(await stored(fake)).toBeUndefined()
-      expect(fake.warm.sessions.has(sessionID)).toBe(false)
     })
   })
 
-  test("warmOnCreate 在 session.created 时自动开启，首个请求后恢复排期", async () => {
+  test("默认 warmOnFirstOutput 关闭，候选 first-token 不自动开启", async () => {
+    const messages: any[] = [streamingAssistant()]
+    await withFake({ messages }, async (fake) => {
+      await sessionCreated(fake)
+      await firstToken(fake)
+      await Bun.sleep(50)
+      expect(await stored(fake)).toBeUndefined()
+      expect(fake.warm.sessions.has(sessionID)).toBe(false)
+      expect(fake.warm.firstOutputCandidates.has(sessionID)).toBe(false)
+    })
+  })
+
+  test("session.created 只登记候选，first-token 自动替用户开启保温", async () => {
+    const messages: any[] = []
     await withFake(
-      { messages: [], warmOnCreate: true, interval: "30ms", duration: "1h" },
+      { messages, warmOnFirstOutput: true, interval: "30ms", duration: "1h" },
       async (fake) => {
         await sessionCreated(fake)
+        await Bun.sleep(50)
+        expect(fake.warm.firstOutputCandidates.has(sessionID)).toBe(true)
+        expect(await stored(fake)).toBeUndefined()
+        expect(fake.warm.sessions.has(sessionID)).toBe(false)
+
+        messages.push(streamingAssistant())
+        await firstToken(fake)
         await waitFor(async () => (await stored(fake))?.enabled === true)
         expect(fake.warm.sessions.has(sessionID)).toBe(true)
-        await waitFor(() => fake.updates.some((update) => update.title === "💤 Test"))
-        await Bun.sleep(100)
-        expect(fake.generated).toBe(0)
+        await waitFor(() => fake.updates.some((update) => update.title === "🌞 Test"))
 
-        await stepStarted(fake)
         await stepStreamed(fake)
         await waitFor(() => fake.generated >= 1)
       },
     )
   })
 
-  test("warmOnCreate 跳过子会话、不同 location 和不允许的模型", async () => {
-    await withFake({ messages: [], warmOnCreate: true, parentID: "ses_parent" }, async (fake) => {
+  test("session.created 带 parentID 不登记候选", async () => {
+    await withFake({ messages: [], warmOnFirstOutput: true }, async (fake) => {
+      await sessionCreated(fake, { parentID: "ses_parent" })
+      expect(fake.warm.firstOutputCandidates.has(sessionID)).toBe(false)
+    })
+  })
+
+  test("warmOnFirstOutput 跳过子会话、不同 location、fork 和不允许的模型", async () => {
+    await withFake({ messages: [], warmOnFirstOutput: true, parentID: "ses_parent" }, async (fake) => {
       await sessionCreated(fake)
+      await firstToken(fake)
       await Bun.sleep(50)
       expect(await stored(fake)).toBeUndefined()
     })
-    await withFake({ messages: [], warmOnCreate: true, sessionLocation: "/other" }, async (fake) => {
+    await withFake({ messages: [], warmOnFirstOutput: true, sessionLocation: "/other" }, async (fake) => {
       await sessionCreated(fake)
+      await firstToken(fake)
       await Bun.sleep(50)
       expect(await stored(fake)).toBeUndefined()
     })
-    await withFake({ messages: [], warmOnCreate: true, allow: false }, async (fake) => {
+    await withFake({ messages: [], warmOnFirstOutput: true, fork: { sessionID: "ses_parent" } }, async (fake) => {
       await sessionCreated(fake)
+      await firstToken(fake)
+      await Bun.sleep(50)
+      expect(await stored(fake)).toBeUndefined()
+    })
+    await withFake({ messages: [], warmOnFirstOutput: true, allow: false }, async (fake) => {
+      await sessionCreated(fake)
+      await firstToken(fake)
       await Bun.sleep(50)
       expect(await stored(fake)).toBeUndefined()
     })
   })
 
-  test("模型级 warmOnCreate 覆盖全局配置", async () => {
+  test("已有历史消息的候选 first-token 不自动开启", async () => {
+    const messages: any[] = [
+      { ...openAssistant(Date.now() - 1000), id: "msg_prev" },
+      streamingAssistant(),
+    ]
+    await withFake({ messages, warmOnFirstOutput: true }, async (fake) => {
+      await sessionCreated(fake)
+      await firstToken(fake)
+      await Bun.sleep(50)
+      expect(await stored(fake)).toBeUndefined()
+      expect(fake.warm.firstOutputCandidates.has(sessionID)).toBe(false)
+    })
+  })
+
+  test("存在 compaction/idle 历史的候选 first-token 不自动开启", async () => {
+    const compaction = [{ id: "msg_compaction", type: "compaction", time: { created: 1 } }, streamingAssistant()]
+    await withFake({ messages: compaction, warmOnFirstOutput: true }, async (fake) => {
+      await sessionCreated(fake)
+      await firstToken(fake)
+      await Bun.sleep(50)
+      expect(await stored(fake)).toBeUndefined()
+    })
+
+    const idle = [{ id: "msg_idle", type: "idle", time: { created: 1 }, outcome: "succeeded" }, streamingAssistant()]
+    await withFake({ messages: idle, warmOnFirstOutput: true }, async (fake) => {
+      await sessionCreated(fake)
+      await firstToken(fake)
+      await Bun.sleep(50)
+      expect(await stored(fake)).toBeUndefined()
+    })
+  })
+
+  test("模型级 warmOnFirstOutput 覆盖全局配置", async () => {
     await withFake(
-      { messages: [], warmOnCreate: false, models: { "provider/model": { warmOnCreate: true } } },
+      { messages: [streamingAssistant()], warmOnFirstOutput: false, models: { "provider/model": { warmOnFirstOutput: true } } },
       async (fake) => {
         await sessionCreated(fake)
+        await firstToken(fake)
         await waitFor(async () => (await stored(fake))?.enabled === true)
       },
     )
     await withFake(
-      { messages: [], warmOnCreate: true, models: { "provider/model": { warmOnCreate: false } } },
+      { messages: [], warmOnFirstOutput: true, models: { "provider/model": { warmOnFirstOutput: false } } },
       async (fake) => {
         await sessionCreated(fake)
+        await firstToken(fake)
         await Bun.sleep(50)
         expect(await stored(fake)).toBeUndefined()
       },
     )
   })
 
-  test("warmOnCreate 开启的空会话可 /stop-warm，且不会恢复", async () => {
+  test("warmOnFirstOutput 自动开启后可 /stop-warm，tombstone 阻止再次自动开启", async () => {
+    const messages: any[] = [streamingAssistant()]
     await withFake(
-      { messages: [], warmOnCreate: true, interval: "20ms", duration: "1h" },
+      { messages, warmOnFirstOutput: true, interval: "1h", duration: "2h" },
       async (fake) => {
         await sessionCreated(fake)
+        await firstToken(fake)
         await waitFor(async () => (await stored(fake))?.enabled === true)
         await fake.command("stop-warm")
         expect(await stored(fake)).toEqual({ enabled: false })
         expect(fake.warm.sessions.has(sessionID)).toBe(false)
+
+        await firstToken(fake)
         await Bun.sleep(60)
+        expect(await stored(fake)).toEqual({ enabled: false })
         expect(fake.generated).toBe(0)
         expect(fake.warm.sessions.has(sessionID)).toBe(false)
       },
     )
   })
 
-  test("warmOnCreate 写入的 enabled 记录重启后保留，首个请求恢复排期", async () => {
+  test("warmOnFirstOutput 写入的 enabled 记录重启后保留，首个请求恢复排期", async () => {
     const shared = createStorage()
     const first = await createFake({
       storage: shared,
       messages: [],
-      warmOnCreate: true,
+      warmOnFirstOutput: true,
       interval: "30ms",
       duration: "1h",
     })
     try {
       await sessionCreated(first)
+      await firstToken(first)
       await waitFor(async () => {
         const record = (await Effect.runPromise(shared.get(key))) as { enabled?: boolean } | undefined
         return record?.enabled === true
@@ -1006,6 +1095,21 @@ describe("warm-sessions", () => {
         await waitFor(() => fake.generated >= 1)
       },
     )
+  })
+
+  test("restore 从 session.list 恢复候选时按条件预筛", async () => {
+    const sessions = [
+      sessionInfo("ses_new"),
+      sessionInfo("ses_parent", { parentID: "ses_parent" }),
+      sessionInfo("ses_fork", { fork: { sessionID: "ses_parent" } }),
+      sessionInfo("ses_idle", { time: { created: 1, updated: 1, idle: 2 } }),
+      sessionInfo("ses_outcome", { outcome: "succeeded" }),
+      sessionInfo("ses_other", { location: { directory: "/other" } }),
+    ]
+    await withFake({ messages: [], sessions }, async (fake) => {
+      await waitFor(() => fake.warm.firstOutputCandidates.has("ses_new"))
+      expect([...fake.warm.firstOutputCandidates]).toEqual(["ses_new"])
+    })
   })
 
   test("模型级 allow 覆盖全局 allow，非法 allow 导致加载失败", async () => {

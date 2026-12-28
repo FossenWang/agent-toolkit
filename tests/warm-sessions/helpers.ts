@@ -20,7 +20,7 @@ export type FakeOptions = {
   usage?: Usage
   title?: string | null
   allow?: boolean
-  warmOnCreate?: boolean
+  warmOnFirstOutput?: boolean
   interval?: string
   duration?: string
   minHitRate?: number
@@ -35,6 +35,8 @@ export type FakeOptions = {
   /** 让 session.get 抛出指定错误（用于区分 404 与其它故障）。 */
   getError?: unknown
   busy?: number
+  fork?: unknown
+  sessions?: any[]
   initial?: Record<string, unknown>
   getDelayMs?: number
   generateDelayMs?: number
@@ -134,10 +136,13 @@ export const createFake = async (options: FakeOptions = {}) => {
     },
     location: { directory: sessionLocation },
     model: sessionModel,
+    ...(options.fork === undefined ? {} : { fork: options.fork }),
     tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
   }
 
   const session = {
+    list: (_input?: unknown) =>
+      Effect.sync(() => ({ data: options.sessions ?? [], cursor: {} })),
     get: (_input: { sessionID: string }) =>
       Effect.gen(function* () {
         gets += 1
@@ -181,7 +186,7 @@ export const createFake = async (options: FakeOptions = {}) => {
   const fake = {
     options: {
       allow: options.allow ?? true,
-      ...(options.warmOnCreate === undefined ? {} : { warmOnCreate: options.warmOnCreate }),
+      ...(options.warmOnFirstOutput === undefined ? {} : { warmOnFirstOutput: options.warmOnFirstOutput }),
       ...(options.interval === undefined ? {} : { interval: options.interval }),
       ...(options.duration === undefined ? {} : { duration: options.duration }),
       ...(options.minHitRate === undefined ? {} : { minHitRate: options.minHitRate }),

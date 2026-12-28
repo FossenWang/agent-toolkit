@@ -85,13 +85,13 @@ function runIntentDisable(event: EventOf<"intent.disable">): WarmEffect<void, un
   })
 }
 /** 校验实例后发 intent，并等 handler 结算。 */
-export function runIntent(sessionID: string, payload: IntentPayload): WarmEffect<void, unknown> {
+export function runIntent(sessionID: string, enable: boolean): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
     const warm = yield* WarmCoreService
     if (warm.draining) return yield* Effect.fail(new Error("实例已关闭"))
     const emit = warm.bind({ sessionId: sessionID })
     yield* warm.ensureQueue(sessionID)
-    yield* emitIntent(emit, payload)
+    yield* emitIntent(emit, enable ? { type: "intent.enable" } : { type: "intent.disable" })
   })
 }
 /** 不经过会话队列的命令：只做会话事实校验和 session.update，清理由对应事件 handler 负责。 */
