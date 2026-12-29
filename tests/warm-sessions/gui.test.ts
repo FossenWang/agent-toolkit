@@ -423,7 +423,6 @@ const toggleText = (root: UINode) =>
   String(mustByKey(root, "warm-detail-toggle").props.label ?? mustByKey(root, "warm-detail-toggle").props.text ?? "")
 
 describe("warm-sessions GUI (init.js)", () => {
-
   test("按需加载：首次面板渲染前不加载 panel/trend/widgets", async () => {
     await withHarness({}, async (h) => {
       await h.flush()
@@ -1337,5 +1336,4 @@ describe("warm-sessions GUI (init.js)", () => {
       expect(markdownSources(mustByKey(root, "stat-duration"))).toEqual(["duration", "**2 小时**"])
     })
   })
-
 })

@@ -8,14 +8,20 @@
     "test:plugins": "bun test tests --path-ignore-patterns 'tests/smoke/**'",
     "test:smoke": "bun test tests/smoke",
     "typecheck": "bun check --no-script",
-    "typecheck:tsc": "tsc --noEmit"
+    "typecheck:tsc": "tsc --noEmit",
+    "lint": "eslint ."
   },
   "devDependencies": {
+    "@babel/core": "^8.1.9",
+    "@babel/eslint-parser": "^8.1.8",
+    "@babel/preset-typescript": "^8.1.8",
     "@opencode/plugin": "2.6.6",
+    "@stylistic/eslint-plugin": "^6.1.1",
     "@tsconfig/bun": "^1.0.12",
     "@types/bun": "^1.4.5",
     "bats": "1.13.0",
     "effect": "4.1.0",
+    "eslint": "^10.17.0",
     "typescript": "^7.0.2"
   }
 }

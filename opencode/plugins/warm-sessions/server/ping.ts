@@ -27,6 +27,7 @@ export function ping(session: WarmSession, model: ModelRef | undefined): WarmEff
     const startedAt = Date.now()
     const pingId = warm.nextOpId()
     const emit = warm.bind({ sessionId: session.id, at: startedAt })
+
     function* pingRequest() {
       const result = yield* warm.ctx.session.generate({ sessionID: sid(session.id), prompt: warm.config.prompt })
       yield* emit({
@@ -37,6 +38,7 @@ export function ping(session: WarmSession, model: ModelRef | undefined): WarmEff
         durationMs: Date.now() - startedAt,
       })
     }
+
     const fiber = yield* Effect.gen(pingRequest).pipe(
       Effect.catchCause((cause) =>
         emit({
@@ -117,6 +119,7 @@ export function deactivate(session: WarmSession, reason: "off" | "archived", at:
     yield* logInfo("disable", { reason, at })
   })
 }
+
 /** ping 的锚点在真实请求 dispatch 之后才算有效；否则只补排一次。 */
 function stalePing(session: WarmSession, event: { at: number }): WarmEffect<boolean> {
   return Effect.gen(function* () {
@@ -129,6 +132,7 @@ function stalePing(session: WarmSession, event: { at: number }): WarmEffect<bool
     return true
   })
 }
+
 export function onTimerFired(event: EventOf<"timer.fired">): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
     const warm = yield* WarmCoreService
@@ -217,6 +221,7 @@ export function onTimerFired(event: EventOf<"timer.fired">): WarmEffect<void, un
     })
   })
 }
+
 function persistBestEffort(session: WarmSession): WarmEffect<void> {
   return persist(session).pipe(
     Effect.catchCause((cause) =>

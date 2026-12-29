@@ -80,6 +80,9 @@ jobs:
       # 只有仓库写权限的人能推分支，风险可控；多人协作前需要改成固定版本。
       - uses: ./.github/actions/setup
 
+      - name: Run lint
+        run: bun run lint
+
       - name: Run unit and bats tests
         run: bun run test
 

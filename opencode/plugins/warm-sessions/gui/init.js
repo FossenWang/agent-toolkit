@@ -22,6 +22,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   // 面板及趋势/基础件只在首次实际渲染时加载。
   let panel;
+
   function getPanel() {
     if (!panel) {
       const { createPanel } = require("./panel.js");

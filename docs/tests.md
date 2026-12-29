@@ -35,6 +35,7 @@ bats 和插件测试都走仓库根的 `package.json`，所以先装 bun。版�
 - bats 1.13.0 是仓库根的 devDependency，`bun install` 之后由 `node_modules/.bin/bats` 提供
 - 插件测试依赖 `@opencode/plugin`，同样在仓库根
 - 类型检查依赖 `@types/bun`、`@tsconfig/bun`、`typescript`，配置见根目录 `tsconfig.json`
+- 静态检查依赖 `eslint`、`@stylistic/eslint-plugin` 与 `@babel/eslint-parser`（配合 `@babel/core` / `@babel/preset-typescript` 解析 TS）
 
 ## 运行
 
@@ -60,6 +61,14 @@ bun run typecheck:tsc     # tsc --noEmit，CI 跑这条
 
 ```sh
 bash tests/run.sh --filter 'diverged'
+```
+
+## 静态检查
+
+只读风格检查，不自动格式化，也不启用 `--fix`；规则见根目录 `eslint.config.js`（空行、函数间距、引号、分号等），编辑器约定见 `.editorconfig`：
+
+```sh
+bun run lint
 ```
 
 ## 加载冒烟

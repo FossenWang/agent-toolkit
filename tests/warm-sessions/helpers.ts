@@ -287,6 +287,7 @@ export const createFake = async (options: FakeOptions = {}) => {
   function rpcCall(method: "snapshot", input?: Record<string, unknown>): Promise<Snapshot>
   function rpcCall(method: "status", input?: Record<string, unknown>): Promise<ButtonState>
   function rpcCall(method: "enable" | "disable", input?: Record<string, unknown>): Promise<Record<string, never>>
+
   async function rpcCall(method: string, input: Record<string, unknown> = { sessionID: "ses_test" }): Promise<unknown> {
     const entry = rpcDefinitions.get("warm-sessions")
     if (!entry) throw new Error("warm-sessions rpc not registered")

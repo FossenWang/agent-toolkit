@@ -21,11 +21,13 @@ function emitIntent(
     return yield* Deferred.await(reply)
   })
 }
+
 export function onIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void> {
   return Deferred.complete(event.reply, runIntentEnable(event).pipe(Effect.withSpan("enable"))).pipe(
     Effect.asVoid,
   )
 }
+
 function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
     const warm = yield* WarmCoreService
@@ -63,9 +65,11 @@ function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unkn
     yield* activateSession(sessionID, stored, info, anchors, startedAt, 0)
   })
 }
+
 export function onIntentDisable(event: EventOf<"intent.disable">): WarmEffect<void> {
   return Deferred.complete(event.reply, runIntentDisable(event)).pipe(Effect.asVoid)
 }
+
 function runIntentDisable(event: EventOf<"intent.disable">): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
     const warm = yield* WarmCoreService
@@ -84,6 +88,7 @@ function runIntentDisable(event: EventOf<"intent.disable">): WarmEffect<void, un
     yield* closeSession(session)
   })
 }
+
 /** 校验实例后发 intent，并等 handler 结算。 */
 export function runIntent(sessionID: string, enable: boolean): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
