@@ -2748,4 +2748,19 @@ describe("warm-sessions", () => {
       await fake.cleanup()
     }
   })
+
+  test("takeover 先通知所有旧实例 stop", async () => {
+    const stop1 = await Effect.runPromise(Deferred.make<void>())
+    const done1 = await Effect.runPromise(Deferred.make<void>())
+    const stop2 = await Effect.runPromise(Deferred.make<void>())
+    const done2 = await Effect.runPromise(Deferred.make<void>())
+    const records = [
+      { protocol: 1, id: "a", directory: "/project", seq: 1, stop: stop1, done: done1 },
+      { protocol: 1, id: "b", directory: "/project", seq: 2, stop: stop2, done: done2 },
+    ]
+    const fiber = Effect.runFork(takeOverInstances(records as never))
+    await waitFor(() => Effect.runSync(Deferred.isDone(stop2)))
+    expect(Effect.runSync(Deferred.isDone(stop1))).toBe(true)
+    await Effect.runPromise(Fiber.interrupt(fiber))
+  })
 })

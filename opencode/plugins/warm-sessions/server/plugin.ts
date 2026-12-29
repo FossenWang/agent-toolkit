@@ -101,15 +101,21 @@ export function olderInstances(directory: string, workspaceID: string | undefine
   )
 }
 
-/** 逐个请求旧实例交接；总上限 TAKEOVER_TIMEOUT_MS。 */
+/** 先通知所有旧实例 stop，再统一等待 done；总上限 TAKEOVER_TIMEOUT_MS。 */
 export function takeOverInstances(records: InstanceRecord[]): Effect.Effect<void> {
   if (records.length === 0) return Effect.void
 
   return Effect.forEach(
     records,
-    (record) => Deferred.succeed(record.stop, undefined).pipe(Effect.andThen(Deferred.await(record.done))),
+    (record) => Deferred.succeed(record.stop, undefined),
     { discard: true },
-  ).pipe(Effect.timeoutOption(TAKEOVER_TIMEOUT_MS), Effect.asVoid)
+  ).pipe(
+    Effect.andThen(
+      Effect.forEach(records, (record) => Deferred.await(record.done), { discard: true }),
+    ),
+    Effect.timeoutOption(TAKEOVER_TIMEOUT_MS),
+    Effect.asVoid,
+  )
 }
 
 export function runTakeOver(warmPlugin: WarmPlugin): WarmEffect<void> {
