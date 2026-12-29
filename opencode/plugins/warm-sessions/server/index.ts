@@ -17,6 +17,7 @@ import {
   takeOverInstances,
 } from "./plugin.ts"
 import { archiveSession, handleUnarchived, restore, unarchiveSession } from "./session/lifecycle.ts"
+import { sid, type SessionInfo } from "./session/api.ts"
 import { stripTitleMark } from "./session/title.ts"
 import { buildSnapshot, buttonStateOf } from "./view.ts"
 import { runDirect, runIntent } from "./intent.ts"
@@ -28,6 +29,16 @@ import {
 } from "./first-output.ts"
 import { handleEvent, notifyChanged } from "./handlers.ts"
 
+function locatedSession(sessionID: string): WarmEffect<SessionInfo | undefined> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmCoreService
+    return yield* warm.ctx.session.get({ sessionID: sid(sessionID) }).pipe(
+      Effect.map((info) => (warm.sameLocation(info) ? info : undefined)),
+      Effect.catchCause(() => Effect.succeed(undefined)),
+    )
+  })
+}
+
 /** OpenCode 事件入口：直通动作直接处理，其余按需翻译为内部事件入队。 */
 function handleBusEvent(event: BusEvent): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
@@ -37,13 +48,20 @@ function handleBusEvent(event: BusEvent): WarmEffect<void, unknown> {
       case "session.created":
         markFirstOutputCandidate(warm, sessionID, event.data.parentID)
         return
-      case "session.forked":
-        if (!warm.sessions.has(sessionID)) yield* stripTitleMark(sessionID)
+      case "session.forked": {
+        if (warm.sessions.has(sessionID)) return
+        const info = yield* locatedSession(sessionID)
+        if (info === undefined) return
+        yield* stripTitleMark(sessionID, info)
         return
-      case "session.unarchived":
+      }
+      case "session.unarchived": {
+        const info = yield* locatedSession(sessionID)
+        if (info === undefined) return
         yield* handleUnarchived(sessionID)
         yield* notifyChanged(sessionID)
         return
+      }
       case "session.step.first-token":
         yield* maybeAutoEnableOnFirstOutput(sessionID, event.data.assistantMessageID, event.created)
         return

@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import { Cause, DateTime, Deferred, Effect, Exit, Option, Queue, Scope } from "effect"
+import { Cause, DateTime, Deferred, Effect, Exit, Fiber, Option, Queue, Scope } from "effect"
 import { handleEvent } from "../../opencode/plugins/warm-sessions/server/handlers.ts"
 import { WarmCore, WarmCoreService } from "../../opencode/plugins/warm-sessions/server/core.ts"
 import { readConfig } from "../../opencode/plugins/warm-sessions/server/config.ts"
+import { takeOverInstances } from "../../opencode/plugins/warm-sessions/server/plugin.ts"
 import { createFake, createStorage, waitFor, type FakeOptions } from "./helpers.ts"
 
 const sessionID = "ses_test"
@@ -2769,5 +2770,61 @@ describe("warm-sessions", () => {
     expect(fake.rpcDisposed).toBe(false)
     await fake.cleanup()
     expect(fake.rpcDisposed).toBe(true)
+  })
+
+  test("onMoved 读取会话失败不清会话，NotFound 时关闭", async () => {
+    await withFake({ messages: [assistant(Date.now())], interval: "1h", duration: "2h" }, async (fake) => {
+      await fake.command()
+      await waitFor(() => fake.warm.sessions.has(sessionID))
+      fake.setGetError(new Error("database busy"))
+      await fake.run({ id: eventID(), type: "session.moved", data: { sessionID } })
+      expect(fake.warm.sessions.has(sessionID)).toBe(true)
+
+      fake.setGetError({ _tag: "Session.NotFoundError", sessionID })
+      await fake.run({ id: eventID(), type: "session.moved", data: { sessionID } })
+      await waitFor(() => !fake.warm.sessions.has(sessionID))
+    })
+  })
+
+  test("归档写 tombstone 失败记日志且关闭运行时", async () => {
+    const shared = createStorage()
+    const fake = await createFake({
+      messages: [assistant(Date.now())],
+      interval: "1h",
+      duration: "2h",
+      storage: shared,
+    })
+    try {
+      await fake.command()
+      await waitFor(() => fake.warm.sessions.has(sessionID))
+      shared.set = () => Effect.fail(new Error("storage down"))
+      await fake.run({ id: eventID(), type: "session.archived", data: { sessionID } })
+      await waitFor(() => !fake.warm.sessions.has(sessionID))
+    } finally {
+      await fake.cleanup()
+    }
+  })
+
+  test("fork / unarchive 其他 location 的会话不改标题和存储", async () => {
+    const created = Date.now()
+    const shared = createStorage({
+      [key]: { enabled: true, pingAnchorAt: anchorOf(created), pingModel: defaultModel },
+    })
+    await withFake(
+      {
+        messages: [assistant(created)],
+        title: "🌞 Test",
+        sessionLocation: "/other",
+        storage: shared,
+        interval: "1h",
+      },
+      async (fake) => {
+        await fake.run({ id: eventID(), type: "session.forked", data: { sessionID, parentID: "ses_parent" } })
+        await fake.run({ id: eventID(), type: "session.unarchived", data: { sessionID } })
+        await Bun.sleep(30)
+        expect(fake.title).toBe("🌞 Test")
+        expect((await stored(fake))?.enabled).toBe(true)
+      },
+    )
   })
 })

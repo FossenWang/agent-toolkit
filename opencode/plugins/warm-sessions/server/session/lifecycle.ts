@@ -164,6 +164,7 @@ export function onArchived(event: EventOf<"session.archived">): WarmEffect<void>
       session === undefined
         ? pingEvidenceOf(stored ?? {})
         : pingEvidenceOf(session.state) ?? pingEvidenceOf(stored ?? {})
+    // 写失败忽略；若存储仍是 enabled，下次启动发现 archived 会再补写 disabled。
     yield* settleDisabled(sessionID, ping).pipe(Effect.catchCause(() => Effect.void))
     if (session === undefined) return
     yield* deactivate(session, "archived", at)
@@ -184,11 +185,19 @@ export function onDeleted(event: EventOf<"session.deleted">): WarmEffect<void> {
 export function onMoved(event: EventOf<"session.moved">): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
     const warm = yield* WarmCoreService
-    const info = yield* warm.ctx.session.get({ sessionID: sid(event.sessionId) }).pipe(
-      Effect.catchCause(() => Effect.succeed(undefined)),
-    )
     const session = warm.sessions.get(event.sessionId)
-    if (info === undefined || !warm.sameLocation(info)) {
+    const info = yield* warm.ctx.session.get({ sessionID: sid(event.sessionId) }).pipe(
+      Effect.catchCause((cause) =>
+        isSessionMissing(Cause.squash(cause))
+          ? Effect.gen(function* () {
+              if (session !== undefined) yield* closeSession(session)
+              return undefined
+            })
+          : Effect.succeed(undefined),
+      ),
+    )
+    if (info === undefined) return
+    if (!warm.sameLocation(info)) {
       if (session !== undefined) yield* closeSession(session)
       return
     }
