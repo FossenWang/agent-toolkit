@@ -85,13 +85,10 @@ export function onStepStarted(event: EventOf<"step.started">): WarmEffect<void> 
     if (model === undefined) {
       // 模型未知时无法判断 allow：沿用已知设置，仍按真实请求推进并清掉 timer。
       if (!session.settings.allow) {
-        session.state.requestStreaming = false
         session.state.lastRequestAt = undefined
         session.state.lastRequestModel = undefined
         session.state.missStreak = 0
-        session.state.stopped = true
-        session.state.stopReason = "model_disallowed"
-        yield* warm.clearTimer(queue)
+        yield* stop(session, "model_disallowed", event.at)
         yield* syncTitle(session)
         return
       }
@@ -106,13 +103,10 @@ export function onStepStarted(event: EventOf<"step.started">): WarmEffect<void> 
       return
     }
     if (!warm.resolveWindow(model).allow) {
-      session.state.requestStreaming = false
       session.state.lastRequestAt = undefined
       session.state.lastRequestModel = undefined
       session.state.missStreak = 0
-      session.state.stopped = true
-      session.state.stopReason = "model_disallowed"
-      yield* warm.clearTimer(queue)
+      yield* stop(session, "model_disallowed", event.at)
       yield* syncTitle(session)
       return
     }

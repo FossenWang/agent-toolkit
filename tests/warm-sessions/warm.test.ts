@@ -2663,4 +2663,31 @@ describe("warm-sessions", () => {
       expect(fake.generated).toBe(0)
     })
   })
+
+  test("model_disallowed 路径清 pingId 并写 stop 日志", async () => {
+    const created = Date.now()
+    await withFake(
+      {
+        messages: [assistant(created)],
+        interval: "20ms",
+        duration: "1h",
+        generateDelayMs: 100,
+        models: { "provider/m2": { allow: false } },
+      },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.generated >= 1)
+        const queue = fake.warm.queues.get(sessionID)!
+        expect(queue.pingId).toBeDefined()
+
+        await stepStarted(fake, Date.now(), { providerID: "provider", id: "m2" })
+        expect(queue.pingId).toBeUndefined()
+        expect(fake.logs.some(({ message }) => message[0] === "stop")).toBe(true)
+        await waitFor(() => fake.title === "💤 Test")
+        await Bun.sleep(160)
+        expect(fake.title).toBe("💤 Test")
+        expect(fake.warm.sessions.get(sessionID)?.state.stopReason).toBe("model_disallowed")
+      },
+    )
+  })
 })
