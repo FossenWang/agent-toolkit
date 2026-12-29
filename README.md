@@ -18,6 +18,7 @@
 | skill | 用途 |
 | --- | --- |
 | `align-scope` | 动手前对齐范围；默认对齐，明确说开始才动手 |
+| `writing-dev-docs` | 编写、修改、整理或审查仓库开发文档；代码是唯一真相 |
 | `prune-prompt` | 对 skill、AGENTS.md、自定义 agent 等可复用 prompt 做冗余测试；手动调用 |
 | `fresh-code-review` | 派发全新上下文的子代理评审改动，按需求与代码质量分级返回问题 |
 | `agents-draft` | 把本会话已加载的指令文件放进草稿箱，审阅后一次性写回 |
