@@ -7,9 +7,9 @@
 ## 行为
 
 - **接管点**：`session.hook("title")`。设置 `event.result` 即跳过这次模型请求
-- **标题来源**：会话首条 user 消息的第一个非空行；去掉行首 Markdown 标记（`#`、`>`、`*`、`-`），压缩连续空白。按码点计最多 40 字符，正好 40 个不加省略号；超长时有空格则优先在空格处断词（保留前缀不足 10 字符时改为硬截），硬截结果去掉尾部标点，再追加 `…`
+- **标题来源**：会话首条 user 消息的第一个非空行；去掉行首 Markdown 标记（`#`、`>`、`*`、`-`），压缩连续空白。按码点计最多 40 字符，正好 40 个不加省略号；超长时有空格则优先在空格处断词（保留前缀不足 10 字符时改为硬截），截断结果去掉尾部标点，再追加 `…`
 - **已有标题时不接管**：`session.title` 有值且不是时间戳占位标题（`New session - <ISO>` / `Child session - <ISO>`）时直接返回，留给原本的链路；占位标题视为未命名
-- **拿不到文本时不接管**：首条消息是纯附件、或读不到会话 / 读不到消息，都安静地让原链路处理；插件回调内的任何异常都不会抛出
+- **拿不到文本时不接管**：首条消息是纯附件、或读不到消息时，安静地让原链路处理；读不到会话时按「还没有标题」继续尝试本地标题；插件回调内的任何异常都不会抛出
 - **免费模型放行（默认开启）**：若本次标题请求所用模型标价全零，则不写 `event.result`，交给 OpenCode 的标题模型生成；付费、查不到模型或查询出错的，仍走本地标题。配置 `passFreeModels: false` 关闭
 - **可整体关闭**：配置 `enabled: false` 时插件不注册 hook，完全不工作，但仍保留在插件列表里，方便测试时临时停用
 - **不解析提示词**：只用 `session.hook("title")`、`session.get`、`session.context`、`model.list` 这几个公开接口，不认识 OpenCode 的模板字符串
@@ -33,29 +33,7 @@
 
 ## 安装
 
-源码在本仓库 `opencode/plugins/title-local/`。两种加载方式**二选一**：
-
-### 方式一：配置引用源码目录（本机开发推荐）
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": ["/Path/to/agent-toolkit/opencode/plugins/title-local"]
-}
-```
-
-- 必须指向**目录**，指向单个文件会被忽略
-- 路径被 watcher 监听，改源码即时生效，无需重启服务
-
-### 方式二：放进全局发现目录
-
-`~/.config/opencode/plugins/` 是自动发现目录，复制进去即可，无需注册：
-
-```sh
-cp -r opencode/plugins/title-local ~/.config/opencode/plugins/
-```
-
-两种方式不要同时用，否则同一插件加载两次。用 `opencode plugin list` 检查，同一 ID 出现两次就是重复了。
+源码在本仓库 `opencode/plugins/title-local/`。加载方式与注意事项见 [插件开发](developing.md)；示例中的 `<name>` 换成 `title-local`。
 
 ## 配置
 
@@ -113,4 +91,4 @@ grep title-local ~/.local/share/opencode/log/opencode.log
 - 子代理会话带标题这件事来自 OpenCode 的创建路径，不是插件行为；核对版本时一并看过
 - 免费放行依赖 `model.list` 的定价字段（`Model.Info.cost`）和标题请求 hook 带的 `event.model`（本次 attempt 实际使用的模型）；`passFreeModels: false` 时不查询模型目录
 
-核对版本：OpenCode 2.5.1（`@opencode/plugin` 类型依赖同为 2.5.1）。
+核对版本：OpenCode CLI 2.6.6，core 2.6.7（`@opencode/plugin` 2.6.6）。

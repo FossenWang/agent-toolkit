@@ -79,7 +79,7 @@ bun run lint
 bun run test:smoke
 ```
 
-断言三件事：`opencode plugin list` 里三个插件 ID 各出现一次、SOURCE 指向本仓库的源码目录、没有以 `-` 开头的失败行。测试结束会停掉自己起的服务，不碰用户配置。
+断言：`opencode plugin list` 里每个插件都有一行以插件名开头、且包含指向本仓库源码目录的文本；没有以 `- ` 开头的失败行。测试结束会停掉自己起的服务，不碰用户配置。
 
 bats 的查找顺序：`BATS_BIN` → `node_modules/.bin/bats` → `npx bats@1.13.0`。前两个都没有时才走 npx，所以装好依赖就能离线跑。
 
@@ -98,7 +98,7 @@ warm-sessions 的 GUI mock host 单测与 Web 无头冒烟方法见 [warm-sessio
 ## 新增套件
 
 1. 放 `tests/<suite>/`：bats 用例写成 `*.bats`，公共函数放 `helpers.bash`
-2. bats 套件在 `run.sh` 的 `suites` 数组里登记；bun 测试放 `tests/<suite>/`，并把目录加进 `package.json` 的 `test:plugins`
-3. 插件测试通过 `bun:test` 编写，直接 import 插件默认导出并捕获 `setup` 注册的回调，不修改插件源码
+2. bats 套件在 `run.sh` 的 `suites` 数组里登记；bun 测试放 `tests/<suite>/`，`bun run test:plugins` 会自动发现（排除 `tests/smoke/**`）
+3. 插件测试通过 `bun:test` 编写，直接从插件入口 import 并捕获 `setup` 注册的回调（如 `warm-sessions` 从 `server/index.ts` 导入 `setup`），不修改插件源码
 
 测试留在仓库根，skill 目录只放运行资产，安装时不会带走测试。

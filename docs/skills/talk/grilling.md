@@ -27,7 +27,7 @@ graph LR
   retro --> writing-for-agents
 ```
 
-`grilling` + `domain-modeling` 固定成对出现，`grill-with-docs` 两个都调。
+常用组合是 `grilling` + `domain-modeling`，`grill-with-docs` 两个都调；`grilling` 也能单独用。
 
 ## 安装
 

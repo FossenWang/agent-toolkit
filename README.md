@@ -21,7 +21,7 @@
 | `writing-dev-docs` | 编写、修改、整理或审查仓库开发文档；代码是唯一真相 |
 | `prune-prompt` | 对 skill、AGENTS.md、自定义 agent 等可复用 prompt 做冗余测试；手动调用 |
 | `fresh-code-review` | 派发全新上下文的子代理评审改动，按需求与代码质量分级返回问题 |
-| `agents-draft` | 把本会话已加载的指令文件放进草稿箱，审阅后一次性写回 |
+| `agents-draft` | 把本会话已加载的或用户点名的指令文件放进草稿箱，审阅后一次性写回 |
 | `more-ideas` | 没灵感、卡住时用启发式角度抛出能激活思考的想法，不做选项清单、不替用户定方案；手动调用 |
 | `list-options` | 待定选择列出可行方案同标准对比；有明显最优直接指出，确实各有代价才权衡；手动调用 |
 | `no-fluff` | 少废话：只说会改变判断或动作的内容，答非所问也算废话 |
@@ -63,10 +63,10 @@ npx skills add ./skills -s '*' -a codex -g
 | 插件 | 用途 |
 | --- | --- |
 | `clean-tmp` | 清扫 OpenCode 自己的临时目录，供容器环境使用 |
-| `title-local` | 用首条消息本地生成会话标题，不调用模型、不联网，零花费 |
-| `warm-sessions` | 按会话保温 prompt cache，默认手动开启；`warmOnFirstOutput` 可让新建顶层会话自动开启；标题标记 🌞 / 停止后 💤 |
+| `title-local` | 用首条消息生成会话标题；付费或无法判定的模型本地生成，免费模型默认放行给 OpenCode |
+| `warm-sessions` | 按会话保温 prompt cache，默认手动开启；`warmOnFirstOutput` 可让新建顶层会话在首次输出时自动开启；标题标记 Scheduled 🌞 / Stopped 💤 / Off 无标记 |
 
-插件的加载方式与配置见各自文档；需要传 options 时必须用 `opencode.jsonc` 的 `plugins` 对象写法显式引用。
+插件的安装方式见 [插件开发](docs/opencode/plugins/developing.md)，各插件的配置见各自文档；需要传 options 时必须用 `opencode.jsonc` 的 `plugins` 对象写法显式引用。
 
 ## License
 

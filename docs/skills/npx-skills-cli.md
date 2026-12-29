@@ -55,7 +55,7 @@ npx skills add ./skills -s '*' -a codex -g
 
 ## 分发
 
-- **可见性由 `metadata.internal` 控制**：写 `true` 时 `--list` 看不到，也装不上；去掉字段即可被发现。写不写由作者决定，仓库不设默认值。
+- **可见性由 `metadata.internal` 控制**：写 `true` 时 `--list` 看不到；去掉字段即可被发现。写不写由作者决定，仓库不设默认值。
 - **范围只由 frontmatter 表达**：登记不记范围；查当前可分发列表用 `npx skills add FossenWang/agent-toolkit --list`。
 - **下游分发不用 local 源**：`update` 对 local 源是 no-op；local 只用于自装和一次性验证。
 - **`metadata.internal` 不是访问控制**：知道名字仍能 `-s <name>` 装，硬边界只能靠独立仓库。

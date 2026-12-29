@@ -73,4 +73,4 @@ cp /Path/to/agent-toolkit/opencode/agents/prudence.md .opencode/agents/prudence.
 | 在正文里重复 AGENTS.md、skills、环境信息 | OpenCode 会自动注入这些动态 instructions |
 | 绑定模型或厂商 prompt 补丁 | 自定义 agent 会跳过 OpenCode 的模型 overlay，强行复制会随版本失效 |
 
-核对版本：OpenCode CLI 2.6.3，core 2.6.4（`645f8fda8`）。
+核对版本：OpenCode CLI 2.6.6，core 2.6.7（`73a5f4c6ba`）。

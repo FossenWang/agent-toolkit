@@ -15,7 +15,7 @@
 - 评审报告的每个 issue 增加稳定短 ID：Critical 用 `C1`/`C2`，High 用 `H1`/`H2`，Suggested 用 `S1`/`S2`，不重用、不重编号；便于直接指定要修复的条目。每个 issue 带类型标签：`bug` / `security` / `perf` / `design` / `test` / `docs`。
 - issue 行格式为「ID + 类型 + 问题描述 + location reference」；location reference 只需给文件路径与行号/行范围，不限定具体写法（示例用 `path:line`）。
 - 需求与仓库规范由父代理一起写入 `[PLAN_OR_REQUIREMENTS]`；没有文档化规范时明确说明。
-- issue 输出压缩为「ID + `path:line` + 问题一句话」，下附 `Why` 与 `Fix`；空级别省略，无问题时写 `No issues found.`。
+- issue 输出压缩为「**[ID] (类型) 问题 — `path:line`**」，下附 `Why` 与 `Fix`；空级别省略，无问题时写 `No issues found.`。
 - `Strengths` 压缩为一行，`Notes` 仅在确有非 issue 补充观察时保留。
 - 删除上游模板尾部的重复 placeholders/returns、旧示例输出、长 checklist、`Red Flags` 与 `Critical Rules` 等重复内容；保留只读、不派生子代理、`Declined to judge`、严重级别与输出格式。
 - 把模板拆成两部分：`review-manual.md` 是给子代理读的自洽评审手册（检查项、边界、严重级别与输出格式）；给子代理的评审指令直接内联在 `SKILL.md` 正文中，并在最后要求按手册评审。父代理填写 `[REVIEW_MANUAL_PATH]` 指向 `review-manual.md`，子代理自行读取，父代理不需要读手册。评审范围由 `[REVIEW_SCOPE]` 指定，不固定 Base/Head。

@@ -14,7 +14,7 @@
 - **必须是一层目录 + `SKILL.md`**：`<root>/<name>/SKILL.md`。不要用单文件 `.md`，不要做多级分组——Copilot 只扫直接子目录，不递归。
 - **源码与安装位置分开**：源码住 `skills/`（可带分类子目录），由 `npx skills` 复制成安装位置的一层目录；分类只属于源码，不进安装位置。详见 [npx-skills-cli.md](npx-skills-cli.md)。
 - **一个 skill 只放一份**：不要按 harness 复制两份，两个 harness 读同一个目录。
-- 其他路径（`.opencode/skills/`、`.github/skills/`、`.claude/skills/`）只有各自读取，不属于通用写法。
+- 其他路径（`.opencode/skills/`、`.github/skills/`、`.claude/skills/`）不属于两家共用的通用写法；实际扫描范围以各 harness 为准。
 
 ## 2. frontmatter
 
@@ -29,11 +29,11 @@ description: 做什么；何时使用；覆盖哪些触发关键词。不超过 
 | --- | --- | --- |
 | `name` | 是 | 等于目录名、等于调用名；小写字母/数字/连字符，`^[a-z0-9]+(-[a-z0-9]+)*$`，≤64 |
 | `description` | 是 | ≤1024 字符；写清「做什么 + 何时用」，关键词前置 |
-| `disable-model-invocation` | 否 | `true` 表示只允许手动调用；三家都认，但不在 Agent Skills 标准里，非必要不写 |
+| `disable-model-invocation` | 否 | `true` 表示只允许手动调用；OpenCode 与 VS Code Copilot 都认，但不在 Agent Skills 标准里，非必要不写 |
 
 - **不要写** `allowed-tools`、`disallowed-tools`、`when_to_use`、`hooks`、`paths`、`model`、`context`、`agent`、`background`、`arguments`、`user-invocable`——这些只在部分 harness 生效，写了最多被忽略。
-- `license`、`compatibility`、`metadata` 可写，但不改变行为，不要靠它们实现逻辑。
-- 本仓库的 `metadata.internal: true` 是 `npx skills` 的分发开关，与 harness 行为无关；它不属于这里的通用集。
+- `license`、`compatibility` 可写，但不改变 harness 行为。`metadata` 有消费方会读：OpenCode 读 `metadata["opencode/autoinvoke"]` 控制自动调用，`npx skills` 读 `metadata.internal` 控制分发；写之前先确认对应消费方，别当通用字段。
+- `metadata.internal: true` 是 `npx skills` 的分发开关；仓库不设默认值，写不写由作者决定，见 [npx-skills-cli.md](npx-skills-cli.md)。
 
 ### 判断「何时用」写得够不够
 
@@ -54,7 +54,7 @@ description: 做什么；何时使用；覆盖哪些触发关键词。不超过 
 <name>/
 ├── SKILL.md          # 必需：流程、判断、边界
 ├── scripts/          # 可选：确定性逻辑、重复操作
-└── references/       # 可选：按需阅读的长文档
+└── references/       # 可选：按需阅读的附属长文档（也可放 skill 根目录）
 ```
 
 **何时拆文件**：正文接近 500 行；同一流程有多个领域变体（各占一个 reference）；有需要精确执行、不宜让模型现写的步骤（放 `scripts/`）。
@@ -104,13 +104,11 @@ description: 做什么；何时使用；覆盖哪些触发关键词。不超过 
 - [ ] 负向陈述只用于边界，开头给正向做法
 - [ ] 在 OpenCode 与 VS Code（`/` 菜单，需开启 `chat.useAgentSkills`）各验证一次
 
-## 6. 双语维护：英文正文，中文对照
+## 6. 双语维护（可选）
 
-- **改前先逐段对照。** 改英文 `SKILL.md` 时，先按段落给出「英文新版 + 中文翻译」，让用户逐段看，确认后一次落盘。
-- **对照排版：英文段落 + 紧随其后的中文引用块。** 英文一段，下一段用 `>` 写中文；段间空行。沿用 `SKILL.md` 自己的标题，需要讨论某段时指出它的开头。
-  例：先写 `Before you do any work…`，下一段写 `> 动手做任何事之前…`。
-- **落盘同批同步中文。** `docs/skills/<分类>/<name>.md` 的「SKILL.md 中文翻译」要与英文逐段对应，改英文时同批更新。
-- **对照能揪出翻译腔。** 中文读着别扭处常是英文直译：被动 + 抽象动词（`gets said`）、介词照搬中文（`out of the conversation`）、一句套多层破折号和冒号。这类问题只在逐段对照时看得见。
+- 不是每个 skill 都需要中文翻译。需要时在说明文档里放「SKILL.md 中文翻译」，与英文逐段对应。
+- 改英文 `SKILL.md` 时，同批更新该中文翻译；改前先按段给出英文新版和中文对照，确认后再落盘。
+- 译文用整段中文即可，不强制逐段引用块；落盘后对照检查翻译腔。
 
 ## 7. 本仓库约定
 
@@ -119,4 +117,4 @@ description: 做什么；何时使用；覆盖哪些触发关键词。不超过 
 - 说明文档用中文写在 `docs/skills/<分类>/<name>.md`；`SKILL.md` 的语言按该 skill 自己的约定，不随 docs，并保持单语。
 - 分叉 skill 记录来源仓库、分叉 commit 和许可证；不主动跟随来源更新。
 - 需要多语言版本时，同一 skill 按语言拆成独立目录分发；目录格式待定。
-- 安装副本只住 `.agents/skills/`，可整体重建，不入库。
+- 安装副本只放安装目录（本仓库按 `-a codex -g` 装到 `~/.agents/skills/`），可整体重建，不入库。

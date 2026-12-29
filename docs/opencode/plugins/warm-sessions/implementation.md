@@ -1,86 +1,48 @@
 # warm-sessions 实现设计
 
-> 功能设计见 [design.md](design.md)；验证方法见 [verification-guide.md](verification-guide.md)。本文件描述实现方案与边界；逐行实现以源码为准。
+> 功能设计见 [design.md](design.md)；验证方法见 [verification-guide.md](verification-guide.md)。本文件保留实现边界与设计取舍；模块/文件职责与逐行实现以源码为准。
 
-## 总体架构
+## 结构与依赖
 
-插件是 Effect 原生实现，每个插件实例是一份独立的运行核心，按 `(进程, location)` 隔离。`setup` 在插件 scope 内注册命令、事件订阅与交接监听；scope 关闭即卸载。timer 用一次性 fiber，靠 `clearTimer` / `drain` 显式中断；没有长循环和全局调度器。
-
-核心分为两部分：
-
-- `WarmCore`：持有共享运行态（会话表、每会话队列、setup 缓冲、关闭标记、配置/上下文、注入的事件分发与 RPC 句柄）及队列/查询方法。
-- `WarmPlugin`：组合 `core`，保留实例标识与生命周期句柄（drain、takeover、命令释放、订阅）。
-- `WarmCoreService`：`Context.Service`，在 setup 边界一次注入；handler、worker、timer、ping 和订阅 fiber 共享同一实例，不逐层传 `warm` 参数。命令 executor 在 setup 之外调用，执行时补注入；纯查询用同步方法。不引入 `Layer` 或额外 shape 接口。
-
-入口与组装：`server/index.ts`、`server/core.ts`、`server/plugin.ts`。
-
-## 模块划分与依赖
-
-- 按业务职责聚类，分 `server/` 与 `gui/`，依赖保持单向、无环（含 type-only 与动态 require）。
-- `server/` 内部分组：基础层（配置、日志、RPC、视图、纯判断）、运行核心（`WarmCore` / `WarmPlugin`）、阶段行为（timer / ping / request / intent）、`session/` 领域（api、状态、存储、标题、生命周期）。
-- [events.ts](../../../../opencode/plugins/warm-sessions/server/events.ts) 保留事件类型契约：插件内部事件与 OpenCode 原始事件类型分块声明，仅作类型定义；[index.ts](../../../../opencode/plugins/warm-sessions/server/index.ts) 的入口层负责 OpenCode 事件订阅、原始事件适配与直通动作（以及命令注册），与内部事件完全分开；[handlers.ts](../../../../opencode/plugins/warm-sessions/server/handlers.ts) 只放内部事件 handler 注册表与推送 `changed` 的判定。
+- 插件是 Effect 原生实现，每个插件实例按 `(进程, location)` 隔离一份运行核心；scope 关闭即卸载，无长循环和全局调度器。
+- `server/` 与 `gui/` 分目录，依赖单向无环；`server/` 内按基础层、运行核心、阶段行为、`session/` 领域分组。
+- `events.ts` 只保留事件类型契约（插件内部事件与 OpenCode 原始事件类型分开声明）；`index.ts` 入口层负责 OpenCode 事件订阅与适配、直通动作及命令注册；`handlers.ts` 只注册内部事件 handler。
 - `core` 不直接 import `handlers`，事件分发由 setup 注入，避免 `core → handlers → core` 循环。
-- GUI 在 [gui/](../../../../opencode/plugins/warm-sessions/gui/)：入口只加载轻量状态/格式化/header，面板、趋势与 widgets 首次面板渲染时按需加载。
+- GUI 入口只加载轻量状态；面板、趋势等首次渲染时按需加载。
+- 入口与文件职责见 `server/index.ts`、`server/core.ts`、`server/plugin.ts` 等源码。
 
 ## 两类事件
 
-插件同时面对两套事件，名称相近但来源、用途都不同：
+- **OpenCode 事件**：`index.ts` 订阅，`events.ts` 的 `BusEvent` 声明其公开部分；服务端插件只收到 Server 清单内事件与 `rpc.*` 事件，其余忽略。它们作为外部事实进入插件，需要时被翻译成内部事件。
+- **插件内部事件**：`WarmCore.emit` 产生、在 setup 缓冲或会话 FIFO 队列中流动、由 `handlers.ts` 分派；不对外订阅或发布。
+- `index.ts` 是两者边界：直通动作（`session.created` / `forked` / `unarchived` / `first-token`）直接处理，其余翻译成内部事件后按准入规则入队。
 
-- **OpenCode 事件**（`index.ts` 订阅，类型为 `events.ts` 的 `BusEvent`）：上游 `Event.Payload` 的公开部分。服务端插件 `ctx.event.subscribe` 能收到 `EventManifest.ServerEvent`（含 `SessionEvent.*` 与 `TuiEvent.*` 等公开事件）以及 `rpc.*` 插件 RPC 事件；不在 Server 清单且不以 `rpc.` 开头的事件按 unknown 忽略。它们只作为外部事实进入插件，需要时被翻译成内部事件。
-- **插件内部事件**（`events.ts` 定义）：`WarmCore.emit` 产生、在 setup 缓冲或会话 FIFO 队列中流动、由 `handlers.ts` 分派的事件，如 `intent.enable`、`step.started`、`timer.fired`。它们不属于 OpenCode 事件契约，不对外订阅或发布。
-- **`index.ts` 的 OpenCode 事件入口**是两者的适配边界：直通动作（`session.created` / `forked` / `unarchived` / `first-token`）直接处理；其余 OpenCode 事件翻译成内部事件后按准入规则入队。它与命令注册同处入口层，但不代表插件维护事件总线。
+## 事件与队列
 
-## 事件与队列设计
-
-生产者分三类：命令（发 intent）、外部事实（bus 事件适配）、内部事件（timer / ping / 队列自身生命周期）。它们统一通过事件入口进入 setup 缓冲或对应会话队列，由每会话 worker 按 FIFO 调用 handler。
-
-- **投递**：事件入队是纯内存操作，零 I/O、不抛错，补齐 `at` 与 `id`；`id` 只用于日志排障，不做去重。
-- **setup 缓冲**：setup 期间事件写入实例缓冲，restore 后一次性入队；缓冲清空表示 setup 完成，setup 不等事件。
-- **队列归属**：队列按 `sessionID` 挂在实例上，生命周期独立于会话对象；队列显式创建，不看当前会话表。实例进入关闭后拒绝新建队列，已有队列可复用。
-- **准入**：生命周期事件先按需建队列（关闭中丢弃）再入队；普通事实只在 setup 缓冲期或本实例已接管该会话时入队；已管理会话专用事件（重命名、模型选择等）只对已接管会话入队。准入和投递封装在 `WarmCore.deliver`，入口层只翻译 OpenCode 事件，不直接碰会话表/缓冲/关闭状态。`session.step.first-token` 走适配器直通动作，不进队列：只对内存候选会话检查历史并在满足 `warmOnFirstOutput` 时触发一次等价的 `/keep-warm` intent，后续事件因会话已接管正常入队。
-- **首次输出候选**：候选相关逻辑集中在 `first-output.ts`，状态仍挂 `WarmCore.firstOutputCandidates`。`session.created`（无 `parentID`）登记候选；启动时 `restoreFirstOutputCandidates()` 用 `ctx.session.list` 按 location + 非归档 + 顶层 + 非 fork + 无已完成 execution 预筛后补进内存候选，并跳过已接管会话。候选命中 `first-token` 时消费一次：若有存储记录、非顶层/fork/不同 location/已归档、模型不满足 `allow && warmOnFirstOutput`，或 `context` 中存在除当前 `assistantMessageID` 外的 assistant / compaction / idle 历史，则跳过；否则执行自动开启。候选不落盘，未命中候选的 `first-token` 只有内存 `Set.has` 开销；归档/删除/移出 location/手动开停在入口层统一清候选。
-- **生命周期与内部事件**同一队列、同一 handler 入口；插件不注册 session hook，请求生命周期来自 step 事件集，compaction 只订阅压缩开始事件。
-- **fork / 取消归档**在适配器直接处理，不进队列：未管理会话剥离标题残留；取消归档在存储仍为开启记录时补写 disabled tombstone。
-- **intent 命令**用 `reply` Deferred 结果通道：handler 结束（成功或失败）时结算，命令侧等待结果，不直接改运行时状态。
-- **故障隔离**：每条事件在 worker 里单独捕获失败，只记日志，不打断后续事件与其他会话。
-- **串行与回收**：每个实例每个会话一条 FIFO、一个 worker；跨会话、跨实例在 `yield*` 处交错。会话表里有该会话表示本实例负责其运行时；没有运行时的队列处理完当前事件后回收。
-- **关闭**：撤销会话只清 timer、使旧 ping 结果失效、从会话表删除；外部事实不再入队，已入队事件和在途 ping 继续处理。worker 在 drain 下等队列空、在途 ping 结束且没有运行时后才回收队列。
-- **代际**：过期 timer / ping 结果按数字代际 ID 丢弃；只允许一个 ping，有在途 ping 时 timer 直接跳过；最近一次 ping fiber 保留到队列回收，drain 会等它落地。
-
-实现见 `core.ts`、`index.ts`、`handlers.ts`、`ping.ts`、`request.ts`、`intent.ts`、`session/lifecycle.ts`。
+- 命令 intent、外部事实、内部事件统一进 setup 缓冲或每会话 FIFO 队列，由每个会话的 worker 顺序处理。
+- 投递是纯内存操作（补齐 `at`、`id`）；setup 期间入缓冲，restore 后一次性入队。
+- 按所有权准入：已关闭实例拒绝新队列；队列与在途 ping 跑完后才回收。生命周期事件先按需建队列，普通事实只在 setup 缓冲期或已接管会话时入队。
+- `session.step.first-token` 走直通动作，不进队列：只对内存候选会话检查历史，满足 `warmOnFirstOutput` 时触发一次 `/keep-warm` intent。候选由 `first-output.ts` / `WarmCore.firstOutputCandidates` 管理，启动时用 `restoreFirstOutputCandidates()` 预筛补入，不落盘。
+- 每条事件单独捕获失败，只记日志；fork / 取消归档在适配器直接处理，不进队列。
+- timer / ping 结果按代际 ID 丢弃；同一会话只允许一个在途 ping。
+- 请求生命周期用 step 事件，不注册 session hook；compaction 只订阅压缩开始事件。
 
 ## 会话状态与持久化设计
 
-- **会话存在性**：会话对象存在 ⇔ 归本实例管理且已开启；当前模型不允许的会话也保留 dormant 运行时（标题 💤，不排期、不 ping），以接收后续模型与请求事件。
-- **状态来源**：请求锚点不持久化，从会话上下文重建；运行时锚点、流式标记、命中率统计等由事件更新；stop reason 只进内存。
-- **持久化范围**：只持久化两类信息——是否开启保温、最后一次成功 ping 的时间锚点及其所属模型（成对写入）。是否开启必须显式存储，不靠 key 是否存在推断。
-- **不持久化**：请求锚点、当前模型、stop reason、窗口锚点、usage 明细、事件日志。
-- **失败语义**：用户意图写透失败会让命令失败、运行时保持原状；派生证据（ping 锚点、标题）写失败只记日志。
-- **关闭/归档**：保留 tombstone（关闭记录 + ping 证据）；归档与 restore 发现已归档会话写关闭记录并剥离标题标记；取消归档不自动恢复保温，发现残留的开启记录补写 disabled tombstone；删除清理记录并结束 timer。
-- **证据校验**：ping 证据模型必须匹配当前模型；缺少模型信息的旧记录等价于没有 ping 锚点。
-- **启动清理**：disabled tombstone 只在启动扫描清理——缺 ping 证据直接删；否则按证据模型对应的 `interval` 判断，已过期删除、未过期保留。清理不读会话上下文、不比较当前模型。
-- **读取错误**：读取会话信息只在“会话不存在”时删记录，其他错误保留，避免误删有效数据。
+- 只持久化是否开启，以及最后一次成功 ping 的时间锚点与模型；stop reason、请求锚点、统计等不持久化或从会话上下文重建。
+- ping 证据模型必须匹配当前模型；缺少模型信息的旧记录等价于没有 ping 锚点。
+- 关闭 / 归档保留 tombstone；取消归档不恢复保温；删除清理记录。
+- 启动时清理已过期或缺证据的 tombstone；读取会话仅在「会话不存在」时删除记录，其他错误保留。
 
-字段定义与读写见 `server/session/store.ts`、`server/session/state.ts`。
+## 实例交接
 
-## 实例与交接设计
+- 同一 data dir 单 server；`opencode reload` 时新旧实例可能短暂重叠。新实例登记后向同 location 的旧实例发停止信号并等它 drain；超时允许重叠，旧实例不再创建新运行时。
+- 交接期 restore 给短 grace，避免错过一次 ping 被判 expired。
 
-前提：同一 data dir 只有一个 server 进程；实例身份是 `(进程, location)`，location 为 `directory + workspaceID`。命令入口信任 OpenCode 的位置路由。
+## RPC 与日志
 
-- **重叠来源**：`opencode reload` 的 location 重建先 evict 再重建，被 step / shell 借用的旧实例要等交还后才 cleanup，新旧实例重叠；改配置 / 插件文件走 `Plugin.activate`，严格串行。
-- **实例目录**：进程级实例目录挂在 `globalThis`，只存普通记录（协议版本、实例标识、位置、登记顺序、停止/完成信号），不含类实例；协议不匹配时新建 registry，接受一次不交接的 reload。
-- **新实例 setup**：注册命令 → 启动订阅（事件进 setup 缓冲）→ 登记实例 → 对同 location、更旧的实例发停止信号并等完成（短超时）→ restore（短 grace）→ 冲入缓冲事件。
-- **旧实例 drain**：收到停止信号后置关闭标记，释放命令 → 中断订阅 → 清 timer → 排空队列和在途 ping → 清空会话表 → 注销，最后通知完成；takeover 幂等。
-- **交接期间**：已排队的事实和 intent 正常执行；旧实例的标题 / ping 锚点写入允许发生，新实例 restore 后 reconcile；在途生成请求会被 drain 等到结果；超时后允许重叠，旧实例停止创建新运行时。
-- **所有权**：不需要跨实例协商；会话表里有该会话就表示本实例负责它。没有新实例时旧实例正常运转到 cleanup；旧实例不订阅 `location.shutdown`。
-
-实现见 `server/plugin.ts`；多进程共享 data dir 不由插件处理。
-
-## RPC、GUI 与日志设计
-
-- **RPC**（`server/rpc.ts`、`server/view.ts`）：随插件 scope 注册与释放，是 GUI / TUI 唯一数据源。入口用 `status` / `changed` 推轻量状态（live-only）；面板打开时按需拉取完整 `snapshot`，逐条请求摘要现读会话上下文计算。已管理会话的入口状态读内存统计；Off / 未管理会话从上下文计算命中率。`changed` 在状态相关事件后统一推送，取消归档清理后单独推送。
-- **GUI**（`gui/`）：入口只加载轻量状态/格式化/header，面板与趋势首次渲染时加载。趋势滑条由固定宽度的滑轨容器统一处理拖动，按 thumb 中心对齐指针，thumb 自身不绑定指针事件；柱色方案见 ADR。交互与视觉细节以 GUI 源码与测试为准。
-- **日志**（`server/log.ts`）：message 用事件名，细节放字段，便于按字段 grep；统一带插件 annotation，handler 内再加会话标注。高频 / 调度细节用 debug，状态迁移、ping 结果、交接与错误用 info；真实请求命中率不另记日志，直接读会话消息里的 assistant tokens；关键操作包 span。
+- RPC 随插件 scope 注册与释放，是 GUI / TUI 的唯一数据源；`status` 是 RPC 方法，唯一推送事件是 `changed`，面板打开时按需拉完整 `snapshot`。
+- 日志用事件名加字段，细节见 `server/rpc.ts`、`server/view.ts`、`server/log.ts`、`gui/`。
 
 ## ADR
 

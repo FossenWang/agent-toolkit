@@ -1,6 +1,6 @@
 # warm-sessions 功能设计
 
-> 实现方案见 [implementation.md](implementation.md)；验证方法见 [verification-guide.md](verification-guide.md)。关键决策见各文档末尾的 ADR 章节。
+> 安装见 [插件开发](../developing.md)，配置见本文「配置」节；实现方案见 [implementation.md](implementation.md)；验证方法见 [verification-guide.md](verification-guide.md)。关键决策见 design.md 与 implementation.md 末尾的 ADR 章节。
 
 ## 目标
 
@@ -61,6 +61,8 @@
 
 | 条件 | 结果 |
 | --- | --- |
+| 没有真实请求锚点 | Stopped(`no_request`) |
+| 缓存超过寿命（`cacheAt + interval + grace`） | Stopped(`expired`) |
 | 保温窗口结束 | Stopped(`idle`) |
 | compaction | Stopped(`compacted`) |
 | 连续 2 次命中率不足（含 `read == 0`） | 第 1 次容忍并把该 ping 当作新锚点，第 2 次 Stopped(`cache_miss`) |
@@ -92,7 +94,7 @@ hit = read / total
 miss = hit < minHitRate
 ```
 
-`total == 0` 按 `no_request` 保守停止，`read == 0` 由同一判据覆盖；`minHitRate` 默认值见配置。停止是保守策略：不是断言缓存一定失效，而是没有足够证据继续保温。官方 `write > read` 写法的问题与最终选择见末尾 ADR。
+`total == 0` 按 `no_request` 保守停止，`read == 0` 由同一判据覆盖；`minHitRate` 默认值 0.8，见下方示例。停止是保守策略：不是断言缓存一定失效，而是没有足够证据继续保温。官方 `write > read` 写法的问题与最终选择见末尾 ADR。
 
 ## 配置
 
@@ -104,7 +106,7 @@ miss = hit < minHitRate
   "warming": false,
   "plugins": [
     {
-      "package": "/home/opencode/.config/opencode/plugins/warm-sessions",
+      "package": "/Path/to/agent-toolkit/opencode/plugins/warm-sessions",
       "options": {
         "allow": false,
         "warmOnFirstOutput": false,
@@ -124,6 +126,8 @@ miss = hit < minHitRate
 }
 ```
 
+示例里的 `"warming": false` 是关闭官方 warming 用的，不是本插件读取的配置项。
+
 | 字段 | 说明 |
 | --- | --- |
 | `prompt` | ping 使用的提示词，仅全局配置 |
@@ -134,25 +138,20 @@ miss = hit < minHitRate
 | `minHitRate` | ping 自身缓存命中率阈值 |
 | `models` | `providerID/modelID` 级覆盖全局策略 |
 
-- 读取时机：enable、restore、timer 触发和模型切换时直接查插件配置，不访问模型列表；模型级未写字段回退全局，再回退默认值。
+- 读取时机：enable、restore、timer 触发、请求开始和模型切换时直接查插件配置，不访问模型列表；模型级未写字段回退全局，再回退默认值。
 - 当前模型不允许时 `/keep-warm` 明确拒绝；已开启会话切到不允许的模型时保留开启状态，停在 Stopped（💤）。
 - `prompt` / `minHitRate` 只支持全局配置；配置非法时插件加载失败，不静默回退默认值。
 - 不复用官方 warming 配置项，避免与官方插件重复 ping。
 
 ### 保温时长与成本估算
 
-选择 `duration` 时可用单次 ping 与冷请求的 prompt 成本对比（以下为 2026-12 基于模型目录的估算，价格会变，只作参考）：
+选择 `duration` 时可用单次 ping 与冷请求的 prompt 成本对比（按当前模型目录价格代入，下面的公式只作推导）：
 
 - 设 `r = cacheReadPrice / inputPrice`，一次命中缓存的 ping 成本约是同规模冷请求的 `r`。
 - 回本次数 `N ≈ 1 / r`，固定 `interval` 下经济上限 `T_max ≈ N × interval = interval / r`。
 - 一个 `duration` 内最多大约 `floor(duration / interval)` 次 ping；`duration` 不应逼近 `T_max`。
 - 若 `duration / interval > N`，最坏情况累计 ping 成本会超过一次冷请求；提前停止时实际支出低于上限。
 - `interval` 也参与 `T_max`：缩短 interval 虽单次更便宜，但同样时长内 ping 更多，经济窗口反而更短。
-
-| 模型 | input | cache read | `r` | `N` | 实测缓存边界 | 配置 `interval` | `T_max` | 推荐 `duration` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `deepseek-v4.1-flash` | 0.15 | 0.003 | 2.00% | 50 | (35, 40] 分钟 | 30 分钟 | 25h | `12 hours`（约 24 次 ping，0.48 次冷请求成本） |
-| `hy4-flash` | 0.07 | 0.003 | 4.29% | 约 23.3 | (10, 12] 分钟 | 8 分钟 | 约 3h6m | `2 hours`（约 15 次 ping，0.64 次冷请求成本） |
 
 ## 范围外
 
@@ -189,9 +188,9 @@ compaction 之后前缀已经换了一轮，旧缓存不再代表当前上下文
 
 ### 模型绑定与证据校验
 
-前缀缓存属于具体模型，但“用户切了模型”这个本地选择动作本身并不证明缓存已经过期。实测过切到别的模型再切回来、中间没有真实请求时，原模型缓存仍然有效。所以模型选择事件只刷新运行时窗口，不立即停止或丢锚点；等下一次 timer 触发时，用当前会话模型对照证据模型——请求证据不匹配才停止、丢弃锚点并落盘；只有 ping 证据不匹配，就清掉 ping 证据和 miss 计数后继续。请求锚点记的是请求开始事件里的实际请求模型，不看当前选择模型；判 `allow` 也只在请求开始时做一次。
+前缀缓存属于具体模型，但“用户切了模型”这个本地选择动作本身并不证明缓存已经过期。实测过切到别的模型再切回来、中间没有真实请求时，原模型缓存仍然有效。所以模型选择事件只刷新运行时窗口，不立即停止或丢锚点；等下一次 timer 触发时，用当前会话模型对照证据模型——请求证据不匹配才停止、丢弃锚点并落盘；只有 ping 证据不匹配，就清掉 ping 证据和 miss 计数后继续。请求锚点记的是请求开始事件里的实际请求模型，不看当前选择模型；`allow` 在 enable、timer、请求开始和 `warmOnFirstOutput` 时都会检查。
 
-### 配置来自插件 options，`interval` 必须显式配置
+### 配置来自插件 options，不读模型目录
 
 插件配置不读模型目录，只来自插件 options。restore 时模型列表可能还没加载完，从目录读配置会把启动时序带进保温判定；而且当前模型目录没有可用的 `cache.ttl`，写成 `auto` 最后也只是回退到固定值。所以全局默认值和模型级覆盖都放 options，模型目录只提供运行时信息。
 
