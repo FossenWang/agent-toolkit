@@ -2704,4 +2704,21 @@ describe("warm-sessions", () => {
     await run(warm.drainQueues())
     expect(warm.queues.size).toBe(0)
   })
+
+  test("worker dispatch 异常后仍清理队列，drain 不阻塞", async () => {
+    const { warm, run } = createQueueWarm()
+    let calls = 0
+    warm.dispatch = () => {
+      calls += 1
+      return calls === 1 ? Effect.die(new Error("boom")) : Effect.void
+    }
+    await run(warm.ensureQueue("s1"))
+    warm.pending = undefined
+    await run(warm.emit({ type: "session.deleted", sessionId: "s1" }))
+    const result = await run(warm.drainQueues().pipe(Effect.timeoutOption(500)))
+    expect(Option.isSome(result)).toBe(true)
+    expect(warm.queues.size).toBe(0)
+    expect(calls).toBeGreaterThanOrEqual(1)
+    expect(warm.queues.get("s1")).toBeUndefined()
+  })
 })

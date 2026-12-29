@@ -48,6 +48,9 @@ const NOTIFY_EVENTS: Record<EventType, boolean> = {
 export function handleEvent(event: Event): WarmEffect<void> {
   const handler = handlers[event.type] as Handler<Event>
   const handled = Effect.suspend(() => handler(event)).pipe(
+    Effect.andThen(NOTIFY_EVENTS[event.type] ? notifyChanged(event.sessionId) : Effect.void),
+  )
+  return handled.pipe(
     Effect.catchCause((cause) =>
       logInfo("handler_failed", {
         id: event.id,
@@ -57,9 +60,6 @@ export function handleEvent(event: Event): WarmEffect<void> {
     ),
     Effect.annotateLogs({ sessionID: event.sessionId }),
   )
-  return NOTIFY_EVENTS[event.type]
-    ? handled.pipe(Effect.andThen(notifyChanged(event.sessionId)))
-    : handled
 }
 
 const handlers: HandlerTable = {

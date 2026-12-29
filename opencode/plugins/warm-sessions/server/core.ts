@@ -157,6 +157,9 @@ export class WarmCore {
           (queue) => Fiber.await(queue.worker),
           { discard: true },
         )
+        for (const queue of [...warm.queues.values()]) {
+          if (queue.worker.pollUnsafe() !== undefined) warm.endQueue(queue)
+        }
         if (warm.queues.size > 0) yield* warm.signalQueues()
       }
     })
@@ -248,7 +251,8 @@ export class WarmCore {
   }
 
   endQueue(queue: SessionQueue): void {
-    if (this.queues.get(queue.id) === queue) this.queues.delete(queue.id)
+    if (this.queues.get(queue.id) !== queue) return
+    this.queues.delete(queue.id)
     Queue.endUnsafe(queue.events)
   }
 }
@@ -261,7 +265,7 @@ export class WarmCoreService extends Context.Service<WarmCoreService, WarmCore>(
 export type WarmEffect<A, E = never> = Effect.Effect<A, E, WarmCoreService>
 
 function runQueueWorker(queue: SessionQueue): WarmEffect<void> {
-  return Effect.gen(function* () {
+  const loop = Effect.gen(function* () {
     const warm = yield* WarmCoreService
     while (true) {
       // 只有队列正常 end 才返回；fiber 中断继续向上抛。
@@ -278,5 +282,13 @@ function runQueueWorker(queue: SessionQueue): WarmEffect<void> {
         return
       }
     }
+  })
+
+  return Effect.gen(function* () {
+    const warm = yield* WarmCoreService
+    yield* Effect.ensuring(
+      loop,
+      Effect.sync(() => warm.endQueue(queue)),
+    )
   })
 }
