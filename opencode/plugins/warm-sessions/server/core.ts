@@ -1,4 +1,4 @@
-import { Cause, Context, Effect, Fiber, Queue, type Scope } from "effect"
+import { Cause, Context, Effect, Fiber, Queue, Semaphore, type Scope } from "effect"
 import { readConfig, type IntervalSource, type WarmConfig, type WarmSettings } from "./config.ts"
 import type { Plugin } from "@opencode/plugin/effect"
 import type { RpcRegistration } from "@opencode/plugin/effect/rpc"
@@ -33,6 +33,7 @@ export class WarmCore {
   /** 已在 drain：停止接收新命令/事件，等在途工作。 */
   private drainingState = false
   private opSeq = 0
+  private queueLock = Semaphore.makeUnsafe(1)
   /** 队列 worker 的宿主 scope；worker 在队列结束后自行退出。 */
   readonly queueScope: Scope.Scope
   /** 队列事件分发；由 setup 注入，core 不依赖 handler 聚合。 */
@@ -79,17 +80,19 @@ export class WarmCore {
   /** 幂等创建会话队列；不看 `sessions`，没有 WarmSession 也能接收事件。drain 后拒绝新建。 */
   ensureQueue(sessionId: string): WarmEffect<SessionQueue, Error> {
     const warm = this
-    return Effect.gen(function* () {
-      const existing = warm.queues.get(sessionId)
-      if (existing !== undefined) return existing
-      if (warm.draining) return yield* Effect.fail(new Error("实例已关闭"))
+    return warm.queueLock.withPermits(1)(
+      Effect.gen(function* () {
+        const existing = warm.queues.get(sessionId)
+        if (existing !== undefined) return existing
+        if (warm.draining) return yield* Effect.fail(new Error("实例已关闭"))
 
-      const events = yield* Queue.unbounded<Event, Cause.Done>()
-      const queue: SessionQueue = { id: sessionId, events, worker: undefined as never, ping: warm.idlePing, pingId: undefined }
-      queue.worker = yield* runQueueWorker(queue).pipe(Effect.forkIn(warm.queueScope))
-      warm.queues.set(sessionId, queue)
-      return queue
-    })
+        const events = yield* Queue.unbounded<Event, Cause.Done>()
+        const queue: SessionQueue = { id: sessionId, events, worker: undefined as never, ping: warm.idlePing, pingId: undefined }
+        queue.worker = yield* runQueueWorker(queue).pipe(Effect.forkIn(warm.queueScope))
+        warm.queues.set(sessionId, queue)
+        return queue
+      }),
+    )
   }
 
   /** 生产者唯一入口：补齐 at / id，按需入队。 */

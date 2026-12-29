@@ -2690,4 +2690,18 @@ describe("warm-sessions", () => {
       },
     )
   })
+
+  test("ensureQueue 并发调用只创建一个队列", async () => {
+    const { warm, run } = createQueueWarm()
+    const queues = await run(
+      Effect.all(
+        Array.from({ length: 8 }, () => warm.ensureQueue("s1")),
+        { concurrency: "unbounded" },
+      ),
+    )
+    expect(new Set(queues).size).toBe(1)
+    expect(warm.queues.size).toBe(1)
+    await run(warm.drainQueues())
+    expect(warm.queues.size).toBe(0)
+  })
 })
