@@ -238,7 +238,8 @@ export class WarmCore {
         ),
       )
       yield* warm.clearTimer(queue)
-      const forked = yield* fiber.pipe(Effect.forkDetach)
+      if (warm.draining || !warm.ownsSession(session)) return
+      const forked = yield* fiber.pipe(Effect.forkIn(warm.queueScope))
       queue.timer = { fiber: forked, id, at }
     })
   }

@@ -2721,4 +2721,31 @@ describe("warm-sessions", () => {
     expect(calls).toBeGreaterThanOrEqual(1)
     expect(warm.queues.get("s1")).toBeUndefined()
   })
+
+  test("setTimer 在 clearTimer 后遇到 drain 不再新建 timer", async () => {
+    const fake = await createFake({ messages: [assistant(Date.now())], interval: "1h", duration: "2h" })
+    try {
+      await fake.command()
+      await waitFor(() => fake.warm.sessions.has(sessionID))
+      const session = fake.warm.sessions.get(sessionID)!
+      const queue = fake.warm.queues.get(sessionID)!
+      const original = fake.warm.clearTimer.bind(fake.warm)
+      let triggered = false
+      fake.warm.clearTimer = (q) =>
+        Effect.gen(function* () {
+          yield* original(q)
+          if (!triggered) {
+            triggered = true
+            fake.warm.beginDrain()
+          }
+        })
+      await Effect.runPromise(
+        fake.warm.setTimer(session, Date.now() + 1_000).pipe(Effect.provideService(WarmCoreService, fake.warm)),
+      )
+      expect(triggered).toBe(true)
+      expect(queue.timer).toBeUndefined()
+    } finally {
+      await fake.cleanup()
+    }
+  })
 })
