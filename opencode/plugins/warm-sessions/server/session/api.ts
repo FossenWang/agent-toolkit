@@ -8,3 +8,9 @@ export type TokenUsageInfo = Effect.Success<ReturnType<Plugin.Context["session"]
 
 /** session API 用品牌 ID；内部事件里是普通 string。 */
 export const sid = (sessionID: string): SessionID => sessionID as SessionID
+
+export function isSessionMissing(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false
+  const record = error as Record<string, unknown>
+  return record._tag === "Session.NotFoundError" || record.name === "SessionNotFoundError"
+}

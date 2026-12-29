@@ -4,7 +4,7 @@ import { WarmCoreService, type WarmEffect } from "./core.ts"
 import { runIntent } from "./intent.ts"
 import { logInfo } from "./log.ts"
 import { sid, type ContextMessage, type SessionInfo } from "./session/api.ts"
-import { readStoredSafe } from "./session/store.ts"
+import { readStored } from "./session/store.ts"
 import { modelFieldsOf } from "./warmth.ts"
 
 /** session.created 时登记首次输出候选；子会话不登记。 */
@@ -78,7 +78,16 @@ export function maybeAutoEnableOnFirstOutput(
     const warm = yield* WarmCoreService
     if (!warm.firstOutputCandidates.delete(sessionID)) return
     if (warm.draining || warm.sessions.has(sessionID)) return
-    if ((yield* readStoredSafe(sessionID)) !== undefined) return
+    const skipAutoEnable = yield* readStored(sessionID).pipe(
+      Effect.map((stored) => stored !== undefined),
+      Effect.catchCause((cause) =>
+        logInfo("auto_enable_record_read_failed", {
+          sessionID,
+          error: String(Cause.squash(cause)),
+        }).pipe(Effect.as(true)),
+      ),
+    )
+    if (skipAutoEnable) return
 
     const info = yield* warm.ctx.session.get({ sessionID: sid(sessionID) })
     if (info.parentID || info.fork || !warm.sameLocation(info) || info.time.archived != null) return

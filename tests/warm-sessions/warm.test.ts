@@ -2449,4 +2449,218 @@ describe("warm-sessions", () => {
       expect(() => readConfig({ models: { "p/m": { duration: bad } } })).toThrow()
     }
   })
+
+  test("归档 restore 标题清理失败不阻断 setup", async () => {
+    const created = Date.now()
+    let fake: Fake | undefined
+    try {
+      fake = await createFake({
+        messages: [assistant(created)],
+        title: "🌞 Test",
+        initial: { [key]: { enabled: true, pingAnchorAt: anchorOf(created), pingModel: defaultModel } },
+        archived: Date.now(),
+        titleUpdateError: new Error("title write failed"),
+      })
+      expect((await stored(fake))?.enabled).toBe(false)
+      expect(fake.logs.some(({ message }) => message[0] === "strip_title_failed")).toBe(true)
+    } finally {
+      await fake?.cleanup()
+    }
+  })
+
+  test("fork / unarchive 清理失败不终止事件订阅", async () => {
+    const created = Date.now()
+    const shared = createStorage()
+    await withFake(
+      { messages: [assistant(created)], title: "🌞 Test", interval: "1h", duration: "2h", storage: shared },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.warm.sessions.has(sessionID))
+
+        fake.setTitleUpdateError(new Error("title write failed"))
+        await fake.run({
+          id: eventID(),
+          type: "session.forked",
+          data: { sessionID: "ses_forked", parentID: sessionID },
+        })
+
+        const originalGet = shared.get
+        shared.get = () => Effect.fail(new Error("storage down"))
+        await fake.run({ id: eventID(), type: "session.unarchived", data: { sessionID: "ses_unarchived" } })
+        shared.get = originalGet
+
+        await fake.run({ id: eventID(), type: "session.archived", data: { sessionID } })
+        await waitFor(() => !fake.warm.sessions.has(sessionID))
+        expect(fake.logs.some(({ message }) => message[0] === "unarchive_cleanup_failed")).toBe(true)
+      },
+    )
+  })
+
+  test("首次输出自动开启遇到存储读取失败时保守跳过", async () => {
+    const shared = createStorage()
+    const fake = await createFake({ messages: [], warmOnFirstOutput: true, storage: shared })
+    try {
+      await sessionCreated(fake)
+      shared.get = () => Effect.fail(new Error("storage down"))
+      await firstToken(fake)
+      await Bun.sleep(50)
+      expect(fake.warm.sessions.has(sessionID)).toBe(false)
+      expect(fake.logs.some(({ message }) => message[0] === "auto_enable_record_read_failed")).toBe(true)
+    } finally {
+      await fake.cleanup()
+    }
+  })
+
+  test("keep-warm 读取旧记录失败时命令失败且不创建会话", async () => {
+    const shared = createStorage()
+    const fake = await createFake({ messages: [assistant(Date.now())], interval: "1h", storage: shared })
+    try {
+      shared.get = () => Effect.fail(new Error("storage down"))
+      await expect(fake.command()).rejects.toThrow("storage down")
+      expect(fake.warm.sessions.has(sessionID)).toBe(false)
+    } finally {
+      await fake.cleanup()
+    }
+  })
+
+  test("ping 成功但 persist 失败仍继续排期与同步标题", async () => {
+    const shared = createStorage()
+    const fake = await createFake({
+      messages: [assistant(Date.now())],
+      interval: "30ms",
+      duration: "1h",
+      storage: shared,
+    })
+    try {
+      await fake.command()
+      await waitFor(() => fake.warm.sessions.has(sessionID))
+      shared.set = () => Effect.fail(new Error("storage down"))
+      fake.setTitle("Renamed")
+      fake.warm.sessions.get(sessionID)!.appliedMark = undefined
+      await waitFor(() => fake.generated >= 2)
+      await waitFor(() => fake.title === "🌞 Renamed")
+      expect(fake.logs.some(({ message }) => message[0] === "persist_failed")).toBe(true)
+    } finally {
+      await fake.cleanup()
+    }
+  })
+
+  test("model_changed 分支 persist 失败仍同步标题", async () => {
+    const created = Date.now()
+    const shared = createStorage()
+    const fake = await createFake({
+      messages: [assistant(created)],
+      interval: "60ms",
+      duration: "1h",
+      storage: shared,
+    })
+    try {
+      await fake.command()
+      await waitFor(() => fake.title === "🌞 Test")
+      shared.set = () => Effect.fail(new Error("storage down"))
+      fake.setTitle("Renamed")
+      fake.setModel({ providerID: "provider", id: "m2" })
+      await waitFor(() => fake.title === "💤 Renamed")
+      expect(fake.logs.some(({ message }) => message[0] === "persist_failed")).toBe(true)
+    } finally {
+      await fake.cleanup()
+    }
+  })
+
+  test("timer 读取会话失败时记日志并保守停止", async () => {
+    const fake = await createFake({ messages: [assistant(Date.now())], interval: "40ms", duration: "1h" })
+    try {
+      await fake.command()
+      await waitFor(() => fake.warm.sessions.has(sessionID))
+      fake.setGetError(new Error("database busy"))
+      await waitFor(() => fake.warm.sessions.get(sessionID)?.state.stopped === true)
+      expect(fake.warm.sessions.get(sessionID)?.state.stopReason).toBe("ping_failed")
+      expect(fake.generated).toBe(0)
+      expect(fake.logs.some(({ message }) => message[0] === "timer_get_failed")).toBe(true)
+    } finally {
+      await fake.cleanup()
+    }
+  })
+
+  test("timer 读取会话 NotFound 时关闭会话", async () => {
+    const fake = await createFake({ messages: [assistant(Date.now())], interval: "40ms", duration: "1h" })
+    try {
+      await fake.command()
+      await waitFor(() => fake.warm.sessions.has(sessionID))
+      fake.setGetError({ _tag: "Session.NotFoundError", sessionID })
+      await waitFor(() => !fake.warm.sessions.has(sessionID))
+      expect(fake.generated).toBe(0)
+    } finally {
+      await fake.cleanup()
+    }
+  })
+
+  test("孤立在途 ping 不阻塞后续 timer", async () => {
+    const created = Date.now()
+    await withFake(
+      { messages: [assistant(created)], interval: "20ms", duration: "1h", generateDelayMs: 150 },
+      async (fake) => {
+        await fake.command()
+        await waitFor(() => fake.generated >= 1)
+        const session = fake.warm.sessions.get(sessionID)!
+        const queue = fake.warm.queues.get(sessionID)!
+        queue.pingId = undefined
+        await Effect.runPromise(
+          fake.warm.setTimer(session, Date.now()).pipe(Effect.provideService(WarmCoreService, fake.warm)),
+        )
+        await waitFor(() => fake.generated >= 2, 1000)
+        expect(fake.generated).toBeGreaterThanOrEqual(2)
+      },
+    )
+  })
+
+  test("孤立 ping 完成时按当前锚点补排 timer", async () => {
+    const created = Date.now()
+    await withFake({ messages: [assistant(created)], interval: "1h", duration: "2h" }, async (fake) => {
+      await fake.command()
+      await waitFor(() => fake.warm.sessions.has(sessionID))
+      const queue = fake.warm.queues.get(sessionID)!
+      await Effect.runPromise(
+        fake.warm.clearTimer(queue).pipe(Effect.provideService(WarmCoreService, fake.warm)),
+      )
+      queue.pingId = undefined
+      expect(queue.timer).toBeUndefined()
+      const event = {
+        id: "evt_orphan_ping",
+        sessionId: sessionID,
+        at: Date.now(),
+        type: "ping.succeeded",
+        pingId: 999,
+        model: defaultModel,
+        usage,
+        durationMs: 1,
+      }
+      await Effect.runPromise(
+        handleEvent(event as never).pipe(Effect.provideService(WarmCoreService, fake.warm)),
+      )
+      expect(queue.timer).toBeDefined()
+    })
+  })
+
+  test("step.started 缺 model 时仍进入 requestStreaming 并清 timer", async () => {
+    const created = Date.now()
+    await withFake({ messages: [assistant(created)], interval: "30ms", duration: "1h" }, async (fake) => {
+      await fake.command()
+      await waitFor(() => fake.warm.sessions.has(sessionID))
+      const session = fake.warm.sessions.get(sessionID)!
+      const queue = fake.warm.queues.get(sessionID)!
+      expect(queue.timer).toBeDefined()
+
+      await fake.run({
+        id: eventID(),
+        type: "session.step.started",
+        data: { sessionID, assistantMessageID: "msg_assistant", started: Date.now() },
+      })
+      expect(session.state.requestStreaming).toBe(true)
+      expect(session.state.lastRequestAt).toBeDefined()
+      expect(queue.timer).toBeUndefined()
+      await Bun.sleep(80)
+      expect(fake.generated).toBe(0)
+    })
+  })
 })

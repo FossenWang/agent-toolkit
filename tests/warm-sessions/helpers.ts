@@ -40,6 +40,7 @@ export type FakeOptions = {
   initial?: Record<string, unknown>
   getDelayMs?: number
   generateDelayMs?: number
+  titleUpdateError?: unknown
   model?: { providerID: string; id: string; variant?: string }
   models?: Record<string, unknown>
   storage?: FakeStorage
@@ -118,7 +119,7 @@ export const createFake = async (options: FakeOptions = {}) => {
   let generated = 0
   let gets = 0
   let sessionGetError = options.getError
-  let titleUpdateError: unknown
+  let titleUpdateError: unknown = options.titleUpdateError
   let sessionUpdateError: unknown
   let title = options.title === undefined ? "Test" : (options.title ?? undefined)
 

@@ -1,6 +1,6 @@
 import { Deferred, Effect } from "effect"
 import { sid } from "./session/api.ts"
-import { closeSession, readStored, readStoredSafe, writeStored } from "./session/store.ts"
+import { closeSession, readStored, writeStored } from "./session/store.ts"
 import { syncTitle } from "./session/title.ts"
 import { pingEvidenceOf, validPingEvidence } from "./warmth.ts"
 import { WarmCoreService, type WarmEffect } from "./core.ts"
@@ -42,7 +42,7 @@ function runIntentEnable(event: EventOf<"intent.enable">): WarmEffect<void, unkn
       return
     }
 
-    const previous = yield* readStoredSafe(sessionID)
+    const previous = yield* readStored(sessionID)
     const info = yield* warm.ctx.session.get({ sessionID: sid(sessionID) })
     if (info.parentID) return
     if (info.time.archived != null) {

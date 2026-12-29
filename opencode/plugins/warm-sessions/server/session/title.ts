@@ -1,6 +1,7 @@
-import { DateTime, Effect } from "effect"
+import { Cause, DateTime, Effect } from "effect"
 import { sid, type SessionInfo } from "./api.ts"
 import { WarmCoreService, type WarmEffect } from "../core.ts"
+import { logInfo } from "../log.ts"
 import type { EventOf } from "../events.ts"
 import type { SessionState, TitleMark, WarmSession } from "./state.ts"
 
@@ -56,7 +57,7 @@ export function syncTitle(session: WarmSession, force = false): WarmEffect<void>
 }
 
 /** 剥离未管理会话标题上的插件标记；失败只记日志。 */
-export function stripTitleMark(sessionID: string, current?: SessionInfo): WarmEffect<void, unknown> {
+export function stripTitleMark(sessionID: string, current?: SessionInfo): WarmEffect<void> {
   return Effect.gen(function* () {
     const warm = yield* WarmCoreService
     const info = current ?? (yield* warm.ctx.session.get({ sessionID: sid(sessionID) }))
@@ -66,7 +67,11 @@ export function stripTitleMark(sessionID: string, current?: SessionInfo): WarmEf
     if (markIn(title) === undefined) return
     const desired = title.replace(MARKS, "").trim()
     yield* warm.ctx.session.update({ sessionID: sid(sessionID), title: desired })
-  })
+  }).pipe(
+    Effect.catchCause((cause) =>
+      logInfo("strip_title_failed", { sessionID, error: String(Cause.squash(cause)) }),
+    ),
+  )
 }
 
 export function onTitleChanged(event: EventOf<"title.changed">): WarmEffect<void> {

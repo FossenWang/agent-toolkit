@@ -1,6 +1,6 @@
 import { Cause, Effect } from "effect"
 import { logDebug, logInfo } from "./log.ts"
-import { sid } from "./session/api.ts"
+import { isSessionMissing, sid } from "./session/api.ts"
 import { dropEvidence, type WarmSession } from "./session/state.ts"
 import { closeSession, persist } from "./session/store.ts"
 import { syncTitle } from "./session/title.ts"
@@ -141,17 +141,33 @@ export function onTimerFired(event: EventOf<"timer.fired">): WarmEffect<void, un
       yield* logInfo("ping_skipped", { reason: "timer_stale" })
       return
     }
+    if (queue !== undefined) queue.timer = undefined
     if (state.requestStreaming) {
       yield* logInfo("ping_skipped", { reason: "streaming" })
       return
     }
 
-    if (queue !== undefined && queue.ping.pollUnsafe() === undefined) {
+    if (queue !== undefined && queue.pingId !== undefined && queue.ping.pollUnsafe() === undefined) {
       yield* logInfo("ping_skipped", { reason: "in_flight" })
       return
     }
 
-    const info = yield* warm.ctx.session.get({ sessionID: sid(session.id) })
+    const infoResult = yield* warm.ctx.session.get({ sessionID: sid(session.id) }).pipe(
+      Effect.map((info) => ({ kind: "ok" as const, info })),
+      Effect.catchCause((cause) => Effect.succeed({ kind: "failed" as const, cause })),
+    )
+    if (infoResult.kind === "failed") {
+      const error = Cause.squash(infoResult.cause)
+      if (isSessionMissing(error)) {
+        yield* closeSession(session)
+      } else {
+        yield* logInfo("timer_get_failed", { sessionID: session.id, error: String(error) })
+        yield* stop(session, "ping_failed", event.at, { error: String(error), phase: "timer_get" })
+        yield* syncTitle(session)
+      }
+      return
+    }
+    const info = infoResult.info
     if (!warm.sameLocation(info)) {
       yield* logInfo("ping_skipped", {
         reason: "location_changed",
@@ -167,7 +183,7 @@ export function onTimerFired(event: EventOf<"timer.fired">): WarmEffect<void, un
     if (evidenceModel !== undefined && !sameModel(evidenceModel, info.model)) {
       yield* stop(session, "model_changed", event.at)
       dropEvidence(session)
-      yield* persist(session)
+      yield* persistBestEffort(session)
       yield* syncTitle(session)
       return
     }
@@ -201,13 +217,39 @@ export function onTimerFired(event: EventOf<"timer.fired">): WarmEffect<void, un
     })
   })
 }
+function persistBestEffort(session: WarmSession): WarmEffect<void> {
+  return persist(session).pipe(
+    Effect.catchCause((cause) =>
+      logInfo("persist_failed", { sessionID: session.id, error: String(Cause.squash(cause)) }),
+    ),
+  )
+}
+
+/** 孤立 ping 完成时不再推进证据；若会话仍在保温且没有 timer，按当前锚点补排。 */
+function handleOrphanPing(session: WarmSession, event: { at: number }): WarmEffect<void> {
+  return Effect.gen(function* () {
+    const warm = yield* WarmCoreService
+    if (!warm.ownsSession(session)) return
+    const queue = warm.queues.get(session.id)
+    if (queue === undefined || queue.pingId !== undefined || queue.timer !== undefined) return
+    const { state } = session
+    if (!state.enabled || state.stopped) return
+    const anchor = state.lastRequestAt ?? state.requestAnchorAt
+    if (anchor === undefined) return
+    yield* armNext(session, Math.max(event.at, anchor))
+  })
+}
+
 export function onPingSucceeded(event: EventOf<"ping.succeeded">): WarmEffect<void, unknown> {
   return Effect.gen(function* () {
     const warm = yield* WarmCoreService
     const session = warm.sessions.get(event.sessionId)
     if (session === undefined) return
     const queue = warm.queues.get(session.id)
-    if (queue?.pingId !== event.pingId) return
+    if (queue?.pingId !== event.pingId) {
+      yield* handleOrphanPing(session, event)
+      return
+    }
     const { state } = session
     const fields = pingLogFields(event.usage, warm.config.minHitRate)
     if (yield* stalePing(session, event)) {
@@ -248,7 +290,7 @@ export function onPingSucceeded(event: EventOf<"ping.succeeded">): WarmEffect<vo
     state.stopped = false
     state.stopReason = undefined
     if (queue !== undefined) queue.pingId = undefined
-    yield* persist(session)
+    yield* persistBestEffort(session)
     yield* armNext(session, Math.max(event.at, state.lastRequestAt ?? event.at))
     yield* syncTitle(session)
   })
@@ -259,7 +301,10 @@ export function onPingFailed(event: EventOf<"ping.failed">): WarmEffect<void> {
     const session = warm.sessions.get(event.sessionId)
     if (session === undefined) return
     const queue = warm.queues.get(session.id)
-    if (queue?.pingId !== event.pingId) return
+    if (queue?.pingId !== event.pingId) {
+      yield* handleOrphanPing(session, event)
+      return
+    }
     if (yield* stalePing(session, event)) {
       yield* logInfo("ping_stale", {
         ...modelFieldsOf(event.model),

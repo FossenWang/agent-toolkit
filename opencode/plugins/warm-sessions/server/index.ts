@@ -194,7 +194,17 @@ function* activateFlow(warmPlugin: WarmPlugin) {
       types: [...SUBSCRIBED_EVENT_TYPES],
     })
     .pipe(
-      Stream.runForEach((event) => handleBusEvent(event as never)),
+      Stream.runForEach((event) =>
+        handleBusEvent(event as never).pipe(
+          Effect.catchCause((cause) =>
+            logInfo("event_failed", {
+              type: event.type,
+              sessionID: event.data.sessionID,
+              error: String(Cause.squash(cause)),
+            }),
+          ),
+        ),
+      ),
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.void

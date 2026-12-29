@@ -1,6 +1,6 @@
 import { Cause, Effect } from "effect"
 import { logInfo } from "../log.ts"
-import { sid, type SessionInfo } from "./api.ts"
+import { isSessionMissing, sid, type SessionInfo } from "./api.ts"
 import {
   modelFieldsOf,
   pingEvidenceOf,
@@ -17,7 +17,7 @@ import { readRequestAnchors } from "../request.ts"
 import type { EventOf } from "../events.ts"
 
 /** 启动时清理 disabled tombstone：只按 ping 证据判断缓存是否过期。 */
-function cleanupTombstone(sessionID: string, stored: StoredState): WarmEffect<void, unknown> {
+function cleanupTombstone(sessionID: string, stored: StoredState): WarmEffect<void> {
   return Effect.gen(function* () {
     const warm = yield* WarmCoreService
     const ping = pingEvidenceOf(stored)
@@ -25,13 +25,11 @@ function cleanupTombstone(sessionID: string, stored: StoredState): WarmEffect<vo
     if (Date.now() >= ping.at + warm.resolveWindow(ping.model).intervalMs) {
       return yield* warm.ctx.storage.remove(keyOf(sessionID))
     }
-  })
-}
-
-const isSessionMissing = (error: unknown): boolean => {
-  if (typeof error !== "object" || error === null) return false
-  const record = error as Record<string, unknown>
-  return record._tag === "Session.NotFoundError" || record.name === "SessionNotFoundError"
+  }).pipe(
+    Effect.catchCause((cause) =>
+      logInfo("cleanup_tombstone_failed", { sessionID, error: String(Cause.squash(cause)) }),
+    ),
+  )
 }
 
 function* restoreGetFailureFlow(sessionID: string, cause: Cause.Cause<unknown>) {
@@ -216,14 +214,18 @@ export function onModelChanged(event: EventOf<"model.changed">): WarmEffect<void
   })
 }
 /** 取消归档：保持 Off，修正可能残留的 enabled:true 并剥离标题标记。 */
-export function handleUnarchived(sessionID: string): WarmEffect<void, unknown> {
+export function handleUnarchived(sessionID: string): WarmEffect<void> {
   return Effect.gen(function* () {
     const warm = yield* WarmCoreService
     if (warm.sessions.has(sessionID)) return
     const stored = yield* readStored(sessionID)
     if (stored?.enabled === true) yield* settleDisabled(sessionID, pingEvidenceOf(stored))
     yield* stripTitleMark(sessionID)
-  })
+  }).pipe(
+    Effect.catchCause((cause) =>
+      logInfo("unarchive_cleanup_failed", { sessionID, error: String(Cause.squash(cause)) }),
+    ),
+  )
 }
 export function archiveSession(sessionID: string): WarmEffect<void, unknown> {
   return Effect.gen(function* () {

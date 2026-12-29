@@ -22,6 +22,7 @@ export const readStored = (sessionID: string): WarmEffect<StoredState | undefine
     )
   })
 
+/** 仅用于展示容错；调用方需要区分缺失与失败时直接用 readStored 处理错误。 */
 export const readStoredSafe = (sessionID: string): WarmEffect<StoredState | undefined> =>
   readStored(sessionID).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
 
