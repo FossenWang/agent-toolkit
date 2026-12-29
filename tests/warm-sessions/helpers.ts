@@ -110,6 +110,7 @@ export const createFake = async (options: FakeOptions = {}) => {
   const commands = new Map<string, (input: any) => Effect.Effect<void, unknown>>()
   const rpcDefinitions = new Map<string, { definition: any; handlers: Record<string, Function> }>()
   const rpcEmits: { name: string; data: any }[] = []
+  let rpcDisposed = false
   let markDisposed!: () => void
   /** drain 开始时会 dispose 命令；用它代替轮询等待。 */
   const disposeStarted = new Promise<void>((resolve) => {
@@ -222,7 +223,9 @@ export const createFake = async (options: FakeOptions = {}) => {
           Effect.sync(() => {
             rpcDefinitions.set(definition.id, { definition, handlers })
             return {
-              dispose: Effect.void,
+              dispose: Effect.sync(() => {
+                rpcDisposed = true
+              }),
               events: {
                 emit: (name: string, data: any) =>
                   Effect.sync(() => {
@@ -313,6 +316,9 @@ export const createFake = async (options: FakeOptions = {}) => {
     command,
     rpcCall,
     rpcEmits,
+    get rpcDisposed() {
+      return rpcDisposed
+    },
     run,
     disposeStarted,
     get warmPlugin() {

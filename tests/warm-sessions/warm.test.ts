@@ -2763,4 +2763,11 @@ describe("warm-sessions", () => {
     expect(Effect.runSync(Deferred.isDone(stop1))).toBe(true)
     await Effect.runPromise(Fiber.interrupt(fiber))
   })
+
+  test("drain 释放 RPC 注册", async () => {
+    const fake = await createFake({ messages: [], allow: true })
+    expect(fake.rpcDisposed).toBe(false)
+    await fake.cleanup()
+    expect(fake.rpcDisposed).toBe(true)
+  })
 })

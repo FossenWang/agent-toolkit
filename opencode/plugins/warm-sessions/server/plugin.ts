@@ -136,6 +136,9 @@ export function runDrain(warmPlugin: WarmPlugin): WarmEffect<void> {
     const dispose = warmPlugin.commandDispose
     warmPlugin.commandDispose = undefined
     if (dispose !== undefined) yield* dispose.pipe(Effect.catchCause(() => Effect.void))
+    const rpc = warm.rpc
+    warm.rpc = undefined
+    if (rpc !== undefined) yield* rpc.dispose.pipe(Effect.catchCause(() => Effect.void))
     if (warmPlugin.subscription !== undefined) yield* Fiber.interrupt(warmPlugin.subscription)
     for (const queue of warm.queues.values()) yield* warm.clearTimer(queue)
 
